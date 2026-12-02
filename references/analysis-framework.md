@@ -247,6 +247,8 @@
 
 ### 11.1 否定词的底层机制与不可逆风险
 - **广告匹配的永久切断**：在广告活动/广告组层级添加否定词后，亚马逊广告算法会立即**永久阻断**该广告单元对该搜索词的竞价匹配。
+- **单复数与标点近义自锁红线（Amazon Exact / Negative Exact 等价机制）**：亚马逊 Sponsored Products 对 Exact Match 与 Negative Exact Match 均启用形态归一化——**单复数（如 `widget holder` ↔ `widget holders`、`spice mill` ↔ `spices mill`）、连字符（`widget-holder`）、撇号/标点（`widget holder'`）均被视为同一词组**。在包含启用关键词 `widget holder [exact]` 的同一活动/广告组内添加 `Negative_Exact: widget holders`（或对 `Example Maker` 的广泛仓添加 `Negative_Phrase: makers`），会直接**把在投核心关键词的曝光锁死归零**！
+  - **全链路代码硬保护（v2.1 `BUGFIX-1`）**：`v2_policy.py` 提供统一形态归一化引擎（`singularize_token` / `normalize_close_variant` / `is_exact_close_variant_collision` / `is_phrase_negative_blocking_kw`）；`analyze_ads_bundle.py` 在搜索词生成（Branch B/C/C-else，含活动结构化纯精准仓识别与 `match_type == exact` 拦截）、N-Gram 词组否定保护、§11.7b 记忆继承销账、`resolve_entity_action_conflicts` 终审仲裁全面拦截自锁否定；`audit_active_negatives` 反向体检发现后台已有同活动自锁否定时标记 `SELF_BLOCKING_NEGATIVE` 并输出 `Remove_Negative`；`validate_playbook_report.py` 在交付硬门禁执行 `BULK_NEGATIVE_BLOCKS_ACTIVE_KEYWORD` 一票否决。
 - **流量彻底消失**：该词从此在该广告活动中绝迹。如果广泛/自动仓被词组否定（Negative Phrase），则包含该词根衍生出的数以百计的长尾词也将全部被阻断。
 - **自然搜索连带伤害**：亚马逊的飞轮效应依赖“广告出单 -> 增加关键词出单频次与销售速度 -> 提升自然搜索排位（BSR）”。若将核心品类大词或强相关词盲目否定，会导致广告不再喂养该词的转化权重，连带拉低自然位和小类排名！
 - **恢复成本极高**：一旦误伤核心词，必须人工到后台（领星或亚马逊 Seller Central）找到该否定记录并归档（Archive）。算法重新识别和学习需要数天到数周。
@@ -277,6 +279,7 @@
 
 | 否定词审计状态 | 判定条件 | 业务本质 | 处理建议与动作 |
 | :--- | :--- | :--- | :--- |
+| **同活动自锁误杀 (`SELF_BLOCKING_NEGATIVE`)** | 同活动已生效否定词与同活动 `enabled` 在投词构成单复数/标点近义等价（且非违禁/错品） | **P0 自锁事故**：亚马逊 Exact/Negative Exact 将单复数视为一体，直接把在投核心词曝光锁死归零 | **立即移除否定（`Remove_Negative`）**，并严禁对该断流活动误发 `Probe_Bid_Recovery` 加价回踩。 |
 | **已移词受保护 (`PROMOTED_MIGRATED_PROTECTED`)** | 在广泛仓已否定，但在精准仓处于 `enabled` 正常投放（且有出单） | **正常移词漏斗**：精准仓在高效承接流量，广泛否定用于防内耗 | **保持否定（Keep_Negated_Migrated）**。严禁在广泛仓解否！否则会引发广泛与精准内耗、拉高 CPC、破坏漏斗层级。 |
 | **移词后断流误杀 (`MIGRATED_BUT_PAUSED_IN_EXACT`)** | 在广泛仓已否定，精准仓有此词但处于 `paused` 暂停状态，且前置穿过 `IS NOT`/违禁词免疫防火墙无物理冲突 | **全账户完全断流**：广泛被否 + 精准被停，导致该转化核心词在全账户彻底死亡 | **在精准仓重新开启（`Unpause_Keyword`，基础竞价严格按 11.5 节倒推公式 `Anchor CPC / (1 + Target TOS%)` 测算）**；广泛仓继续保持否定防内耗。严禁在广泛仓解否！命中物理冲突者判 `INTENTIONAL_PAUSE_CONFLICT` 严禁复活。 |
 | **全账户未投放孤儿词 (`TRUE_ORPHAN_NEGATIVE`)** | 在广泛/自动仓被否定，全账户未投放，且同时满足：① 非 `IS NOT`/非物理冲突；② 历史真实出单（`orders ≥ 1`）；③ 命中核心品类词根 | **真正误杀的核心资产**：人工误操作否定或移词漏斗遗漏 | **收割进精准仓（`Harvest_To_Exact`，基础竞价按 11.5 节倒推公式精确核算为纯美元数值）**。优先移入 `exact-prove` 精准仓干净承接。 |
@@ -826,13 +829,14 @@ flowchart LR
 
 ### 37.1 两阶段移词完整闭环与防自碰撞规则清洗
 - **自相矛盾 `IS NOT` 规则前置隔离 (`sanitize_product_rules`)**：加载自定义 `product_rules.json` 时，自动剥离与本品自身标题正向核心名词重合的错误 `is_not_patterns`（同时保留标题中 `plastic free` / `no burr` 等否定声明对应的正向排他拦截），从源头杜绝误把本品核心大词整批暂停的灾难。
-- **两阶段移词闭环**：第 1 阶段在精准主仓启用（若精准仓已启用同词则跳过重复收割；若已存在但暂停则输出 `Unpause_Keyword`）；第 2 阶段当精准仓该词已跑出真实订单（`orders >= 1`）而原广泛/自动仓仍在无单耗血或高 ACOS 竞蚀时，自动在源仓生成 `Negative_Exact` 完成物理隔离闭环。
+- **两阶段移词闭环**：第 1 阶段在精准主仓启用（若精准仓已启用同词则跳过重复收割；若已存在但暂停则输出 `Unpause_Keyword`）；第 2 阶段**仅限同广告类型（`SP → SP`，严禁向 `SB/SBV/SD` 写入 SP 精准否定）且仅限非纯精准活动（按实际关键词结构判定，含单复数/标点近义自锁硬拦截，且 `PEAK_DAY` 暂缓非 P0 隔离）**，当精准仓该词已跑出真实订单（`orders >= 1`）而原广泛/自动仓仍在无单耗血或超 `eval_target_acos × 1.25` 竞蚀时，自动在源仓生成 `Negative_Exact` 完成物理隔离闭环。
 
 ### 37.2 单实体唯一胜出仲裁矩阵
-`resolve_entity_action_conflicts` 在导出 `bulk_adjustments.tsv` 前执行三道确定性消解：
-1. **跨仓错品一票否决**：凡被 `Pause_Keyword` 判定为物理冲突或命中 `Negative_Phrase` 流血词根的词条，全组合一票否决一切 `Harvest_To_Exact` / `Elevate_To_TOS` / `Unpause_Keyword` 提权收割动作；
-2. **归档活动净空**：凡命中 `Archive_Fragmented_Campaign` 归档收敛的孤岛活动，自动清除其内部冗余的改溢价或调价行；
-3. **同 `(campaign, match_type, target_entity)` 最高优先级唯一胜出**：按安全优先级权重（断货/低库存保护 > 违禁与物理冲突暂停 > 休克科学回踩/首屏黄金位冷却/自然位滑坡保护/双重抑制锁 > 竞价策略与位置溢价校准 > 精准/词组否定 > 动态降竞价/收割提权 > 分时微调）严格保留唯一一条胜出指令，确保交付的 TSV 100% 零冲突、零重复，同时保持同活动 `Negative_Exact` 与 `broad`/`phrase` 降价共存互不吞单。
+`resolve_entity_action_conflicts` 在导出 `bulk_adjustments.tsv` 前执行四道确定性消解：
+1. **单复数/标点近义自锁否定终审否决（`BUGFIX-1`）**：凡 `Negative_Exact` 与同活动任一启用关键词满足 `is_exact_close_variant_collision`，或非 P0 `Negative_Phrase` 与目标范围启用关键词满足 `is_phrase_negative_blocking_kw`，一律终审拦截剔除；
+2. **跨仓错品一票否决**：凡被 `Pause_Keyword` 判定为物理冲突或命中 `Negative_Phrase` 流血词根的词条，全组合一票否决一切 `Harvest_To_Exact` / `Elevate_To_TOS` / `Unpause_Keyword` 提权收割动作；
+3. **归档活动净空**：凡命中 `Archive_Fragmented_Campaign` 归档收敛的孤岛活动，自动清除其内部冗余的改溢价或调价行；
+4. **同 `(campaign, match_type, target_entity)` 最高优先级唯一胜出**：按安全优先级权重（断货/低库存保护 > 违禁与物理冲突暂停 > 休克科学回踩/首屏黄金位冷却/自然位滑坡保护/双重抑制锁 > 竞价策略与位置溢价校准 > 精准/词组否定 > 动态降竞价/收割提权 > 分时微调）严格保留唯一一条胜出指令，确保交付的 TSV 100% 零冲突、零重复，同时保持同活动 `Negative_Exact` 与 `broad`/`phrase` 降价共存互不吞单。
 
 ---
 

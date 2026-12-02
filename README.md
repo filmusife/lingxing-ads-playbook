@@ -1,4 +1,4 @@
-# lingxing-ads-playbook (v2)
+# lingxing-ads-playbook (v2.1)
 
 亚马逊广告全链路智能诊断与实操调优 Skill（v2 阶段驱动 · 利润约束 · 自然排名导向）：深度融合 **领星 OpenMCP (`LingXing-MCP`)** 多时间切片活数据（30d/14d/7d/3d 切片、真实四展位报表、订单级财务毛利、全域业务报告流量与后台操作审计日志）与 **西柚洞察 (`xydc-mcp`)** 六维全域搜索情报（自然位 vs 广告位排名、本品与竞品 7d 自然/广告流量护城河、父体四渠道占比、14d 收录词数趋势、大小类 BSR 走势与每日秒杀/价格轨迹），先定产品阶段与经营目标，再执行 **TCPA/CVR 动态缩放、双向单杠杆变更纪律、全局变更预算与北极星预期闭环对账**，输出完整 **13 节（`## 0` ~ `## 12`，含必选 `0.0` 阶段目标卡）专业操盘手册** 与 **零冲突可直接上传的 7 列批量操作表**。
 
@@ -21,7 +21,8 @@
    - 同步拉取截至昨天（`T-1`）的 30d / 14d / 7d / 3d 鲜活切片及 `get_sp_campaign_placement_report` 真实 `TOS / PP / ROS / OFF AMAZON` 全展位表现 (`real_placement_performance.tsv`，单活动 100% 归一化)，保护高投产真实商品页/其余位/站外流量，对高耗低效站外失血差异化止血，并精准识别 `动态竞价 - 提高和降低` 的 `2.0x` 顶展叠加失血。
 4. **跨会话实体全量记忆与防滑坡/防左右横跳 (`db/ledger/` & `db/entity_memory/`)**：
    - 永久追踪每个活动、关键词与 ASIN 投放的前次调整动作、调后 `ΔCPC%` / `ΔImp%` 以及跨期自然位/广告位进退 (`entity_full_context.tsv`)；核心出单词自然位下滑 `≥ 4` 名时自动触发 `Rank_Slide_Protection_Hold` 严禁顺周期叠砍竞价。
-5. **两阶段移词闭环与零冲突批量表仲裁 (`resolve_entity_action_conflicts`)**：
+5. **两阶段移词闭环、单复数/标点否定防自锁与零冲突批量表仲裁 (`resolve_entity_action_conflicts`)**：
+   - 内置亚马逊 Exact / Negative Exact 单复数与连字符/标点近义形态防自锁引擎，全链路拦截误杀在投精准词的否定建议，自动体检后台已有自锁否定并输出 `Remove_Negative`，并由交付校验器执行硬门禁拦截；
    - 完整覆盖第 1 阶段倒推竞价软交接与第 2 阶段源仓精准否定隔离，代码底层对同一 `(campaign, match_type, target_entity)` 严格执行优先级唯一胜出仲裁，确保 `bulk_adjustments.tsv` 零重复冲突、严格 7 列纯绝对美元数值。
 6. **完整 13 节 (`## 0` ~ `## 12`) 高信息密度手册交付**：
    - 严格保持 `## 0` 产品对标与财务北极星底线 → `## 1` 多窗口大盘与西柚全域双轨协同 → `## 2` 历史调控台账对账 → `## 3` 执行时序 → `## 4` 位置溢价一套数总表 → `## 5` 全活动分仓逐词四行卡片 → `## 6` 目标架构 → `## 7` 否定词全生命周期 → `## 8` 因果逻辑 → `## 9` Listing 协同 → `## 10` 熔断与 7 天量化验收 → `## 11` 今日可勾选清单 → `## 12` 配套批量表索引。
@@ -60,7 +61,8 @@ lingxing-ads-playbook/
 ├── agents/
 │   └── openai.yaml                   # LingXing-MCP + xydc-mcp 双引擎依赖声明
 ├── references/
-│   ├── analysis-framework.md         # 全量深度分析框架（含 §40 v2 阶段引擎、TCPA缩放、单杠杆与持续校准）
+│   ├── analysis-framework.md         # 全量深度分析框架（含 §40 v2 阶段引擎、单复数防自锁、TCPA缩放、单杠杆与持续校准）
+│   ├── hypothesis-registry.md        # 策略假设观察台账与 26 规则校准门禁记录
 │   ├── mcp-connection.md             # 领星 MCP 与西柚洞察 MCP 连接与鉴权规范
 │   ├── product-rules-template.json   # v2 全品类通用规则与附录A参数覆盖模板（向下兼容旧版）
 │   ├── report-template.md            # 13 节（## 0 ~ ## 12，含必选 ### 0.0 阶段目标卡）全量深度手册模板

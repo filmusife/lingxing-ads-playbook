@@ -17,6 +17,7 @@ from typing import Any, Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import lx_client as lx
+import v2_policy as v2p
 
 COUNTRY_ALIASES = {
     "美国": "US", "usa": "US", "us": "US", "amazon.com": "US",
@@ -48,15 +49,17 @@ def normalize_country(raw: str) -> str:
     return COUNTRY_ALIASES.get(key.lower(), key.upper())
 
 
-def report_window(days: int) -> str:
-    end = date.today() - timedelta(days=1)
+def report_window(days: int, country: str = "US", now_utc: datetime | None = None) -> str:
+    """BUGFIX-3: Compute report window ending at T-1 in the marketplace's local timezone (never host UTC+8)."""
+    end = v2p.marketplace_yesterday_date(country=country, now_utc=now_utc)
     start = end - timedelta(days=days - 1)
     return f"{start.isoformat()} - {end.isoformat()}"
 
 
-def get_multi_windows(macro_days: int = 30) -> dict[str, str]:
-    """Calculate date windows for macro 30d baseline, 14d/7d conversion windows, and 3d micro slice (all ending T-1)."""
-    yesterday = date.today() - timedelta(days=1)
+def get_multi_windows(macro_days: int = 30, country: str = "US", now_utc: datetime | None = None) -> dict[str, str]:
+    """Calculate date windows for macro 30d baseline, 14d/7d conversion windows, and 3d micro slice
+    (all ending T-1 in the marketplace's local timezone, e.g. America/Los_Angeles for US)."""
+    yesterday = v2p.marketplace_yesterday_date(country=country, now_utc=now_utc)
     return {
         "macro_30d": f"{(yesterday - timedelta(days=macro_days - 1)).isoformat()} - {yesterday.isoformat()}",
         "recent_14d": f"{(yesterday - timedelta(days=13)).isoformat()} - {yesterday.isoformat()}",
@@ -914,9 +917,18 @@ def _paginate_cursor(tool_id: str, base_params: dict[str, Any], max_pages: int =
     params.setdefault("offset", 0)
 
     seen_tokens: set[str] = set()
-    for _ in range(max_pages):
+    for page_idx in range(max_pages):
         payload = lx.action(tool_id, params)
+        api_err = lx.extract_api_error(payload)
         chunk = lx.rows(payload)
+        if api_err:
+            print(
+                f"Warning: {tool_id} page {page_idx + 1} returned API error ({api_err}); "
+                f"params_keys={sorted(params.keys())} rows_extracted={len(chunk)}",
+                file=sys.stderr,
+            )
+            if not chunk:
+                break
         if not chunk:
             break
         all_rows.extend(chunk)
@@ -1101,6 +1113,28 @@ def fetch_sp_static_negatives(
                         seen_tg_ids.add(tid_str)
                         enriched["target_text"] = str(r.get("negative_text") or "")
                         neg_targets.append(enriched)
+
+    if sp_camp_by_id and not neg_keywords and not neg_targets:
+        st_neg_cnt = 0
+        st_path = outdir / "search_terms.json"
+        if st_path.exists():
+            try:
+                st_data = json.loads(st_path.read_text(encoding="utf-8"))
+                if isinstance(st_data, list):
+                    for sr in st_data:
+                        if isinstance(sr, dict):
+                            nv = str(sr.get("st_negative") or sr.get("kw_negative") or "").strip()
+                            if nv and nv not in ("--", "0", "null", "None"):
+                                st_neg_cnt += 1
+            except Exception:
+                pass
+        if st_neg_cnt > 0:
+            print(
+                f"Warning: [D3 Static Negative Gap] ad_sp_negative_target_list returned 0 rows across "
+                f"{len(sp_camp_by_id)} SP campaigns, while search_terms.json contains {st_neg_cnt} negated rows. "
+                "Static negative coverage may be incomplete; falling back to search_terms st_negative/kw_negative.",
+                file=sys.stderr,
+            )
 
     save(outdir / "sp_negative_keywords.json", neg_keywords)
     save(outdir / "sp_negative_targets.json", neg_targets)
@@ -1541,8 +1575,10 @@ def main() -> int:
     outdir = Path(args.outdir)
     outdir.mkdir(parents=True, exist_ok=True)
 
-    multi_win = get_multi_windows(args.days)
+    multi_win = get_multi_windows(args.days, country=country)
     window = multi_win["macro_30d"]
+    mkt_today = v2p.marketplace_today_date(country=country).isoformat()
+    mkt_tz = v2p.MARKETPLACE_IANA_TZ.get(country, "America/Los_Angeles")
 
     resolved = resolve_shop(asin, country, args.shop, portfolio=args.portfolio, window=window)
     shop = resolved["shop"]
@@ -1734,6 +1770,8 @@ def main() -> int:
         "portfolio_id": portfolio_id,
         "portfolio_name": args.portfolio,
         "fetched_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "marketplace_timezone": mkt_tz,
+        "marketplace_today": mkt_today,
         "window": window,
         "days": args.days,
         "windows": multi_win,

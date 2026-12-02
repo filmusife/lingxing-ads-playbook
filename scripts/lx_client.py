@@ -244,6 +244,41 @@ def action(tool_id: str, params: dict | None = None) -> Any:
     return res
 
 
+def extract_api_error(obj: Any) -> str | None:
+    """BUGFIX-9 (D3): Detect non-success API error payloads that would otherwise be silently unwrapped as [].
+
+    Never returns raw auth headers or secrets; truncates diagnostic message cleanly.
+    """
+    if obj is None:
+        return "empty_none_payload"
+    if isinstance(obj, str):
+        s = obj.strip()
+        if any(tok in s.lower() for tok in ("error", "exception", "invalid", "failed", "status: 4", "status: 5", "unauthorized", "forbidden")):
+            return s[:240]
+        return None
+    if not isinstance(obj, dict):
+        return None
+    if obj.get("isError") is True:
+        return str(obj.get("msg") or obj.get("message") or obj.get("error") or "mcp_isError=true")[:240]
+    for key in ("error", "err_msg", "error_message"):
+        val = obj.get(key)
+        if val not in (None, "", False, 0):
+            return f"{key}={str(val)[:200]}"
+    code = obj.get("code")
+    if code is not None and str(code).strip() not in ("", "0", "200", "000000", "200000", "success", "ok"):
+        msg = obj.get("msg") or obj.get("message") or obj.get("detail") or ""
+        return f"code={code} msg={str(msg)[:200]}".strip()
+    data = obj.get("data")
+    if isinstance(data, dict):
+        d_code = data.get("code")
+        if d_code is not None and str(d_code).strip() not in ("", "0", "200", "000000", "200000", "success", "ok"):
+            d_msg = data.get("msg") or data.get("message") or data.get("detail") or ""
+            return f"data.code={d_code} msg={str(d_msg)[:200]}".strip()
+        if data.get("error") not in (None, "", False, 0):
+            return f"data.error={str(data.get('error'))[:200]}"
+    return None
+
+
 def unwrap(obj: Any) -> Any:
     cur = obj
     for _ in range(6):

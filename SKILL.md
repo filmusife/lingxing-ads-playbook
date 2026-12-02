@@ -3,7 +3,7 @@ name: lingxing-ads-playbook
 description: 用领星 MCP (LingXing-MCP) + 西柚洞察 MCP (xydc-mcp) 按 ASIN+站点拉取 30d/14d/7d/3d 广告、真实四展位、财务毛利、库存、自然/广告双轨排名与竞品流量活数据，先定产品阶段与经营目标，再做产品匹配优先的 SP/SB/SBV/SD 深度诊断，输出 13 节广告调整手册（含 0.0 阶段目标卡）与零冲突批量表。用户给 ASIN+国家/站点、提到领星广告、广告组合、SP 优化、搜索词否定、基础竞价、位置溢价、分时、或输入 /lingxing-ads、/广告调整 时使用。不用于写 Listing 文案、选品，或没有活数据的空泛广告理论。
 metadata:
   short-description: Stage-aware Lingxing + Xiyou Amazon ads audit and adjustment playbook (v2)
-  version: 2.0
+  version: 2.1.0
 ---
 
 # 领星广告调整手册 v2（阶段驱动 · 利润约束 · 自然排名导向）
@@ -248,9 +248,10 @@ TOS/PP/ROS 作用于整个活动内全部词。针对单个核心词的展位策
 
 ### 7.7 搜索词、否定与两阶段移词
 
-- 意图分桶 + N-Gram 出血词根词组否定（TCPA/CVR 缩放阈值，P0 零冷静期，保护核心功能词根）。
-- 两阶段移词软交接：第 1 阶段按倒推竞价入精准仓（已存在但暂停则 `Unpause_Keyword`），源仓保留 3~5 天软过渡；第 2 阶段精准仓出单稳态后再在源仓 `Negative_Exact`。
-- 同步 SP 静态否定（`ad_sp_negative_target_list`，不传 `state`）与 HSA 静态否定，新否定 100% 去重；严格执行四态否定审计。
+- 意图分桶 + N-Gram 出血词根词组否定（TCPA/CVR 缩放阈值，P0 零冷静期，保护核心功能词根及非精准仓在投关键词词干/单复数）。
+- **单复数/标点近义精确否定防自锁铁律（P0 硬红线）**：亚马逊 Exact Match 与 Negative Exact Match 对**单复数（如 `widget holder` ↔ `widget holders`、`spice mill` ↔ `spices mill`）、连字符（`widget-holder`）、撇号/标点（`widget holder'`）及近义词形视为同一词组**；在同一活动/广告组内对在投关键词的单复数或标点近义搜索词添加 `Negative_Exact` 会直接**把该在投关键词的曝光锁死归零**！系统在生成端（Branch B/C/C-else、N-Gram）、继承端（§11.7b）与冲突仲裁端（`resolve_entity_action_conflicts`）全链路强制拦截自锁否定；同时 `audit_active_negatives` 反向体检若发现后台已存在同活动自锁否定，立即标记 `SELF_BLOCKING_NEGATIVE` 并输出 `Remove_Negative`（且禁止对自锁断流词误触发 `Probe_Bid_Recovery`）。
+- 两阶段移词软交接：第 1 阶段按倒推竞价入精准仓（已存在但暂停则 `Unpause_Keyword`），源仓保留 3~5 天软过渡；第 2 阶段仅限同广告类型（`SP → SP`，严禁跨类型将 SP 精准词否定写入 `SB/SBV/SD`）且仅限非精准活动（按实际关键词结构判定，而非仅看活动名称），精准仓出单稳态后再在源仓 `Negative_Exact`（`PEAK_DAY` 期间暂缓非 P0 常规隔离）。
+- 同步 SP 静态否定（`ad_sp_negative_target_list`，不传 `state`）与 HSA 静态否定，新否定 100% 去重；严格执行含 `SELF_BLOCKING_NEGATIVE` 的五态否定审计。
 
 ### 7.8 熔断、观察期与台账闭环
 
@@ -309,7 +310,7 @@ TOS/PP/ROS 作用于整个活动内全部词。针对单个核心词的展位策
 
 ### 9.3 交付硬门禁（不参与动作裁决）
 
-- 第 4 节、第 5 节与 `bulk_adjustments.tsv` 三方 100% 一致；`bulk_adjustments.tsv` 严格 7 列、无制表符污染、竞价与预算为纯美元绝对值、零同实体冲突、零单杠杆违规、零超步长溢价跳变、零违禁正向词。
+- 第 4 节、第 5 节与 `bulk_adjustments.tsv` 三方 100% 一致；`bulk_adjustments.tsv` 严格 7 列、无制表符污染、竞价与预算为纯美元绝对值、零同实体冲突、零单杠杆违规、零超步长溢价跳变、零违禁正向词、**零自锁在投关键词的单复数/标点近义否定（`BULK_NEGATIVE_BLOCKS_ACTIVE_KEYWORD`）**。
 - 交付前必跑校验器直至返回码 `0`：
   ```bash
   python ~/.gemini/config/skills/lingxing-ads-playbook/scripts/validate_playbook_report.py \

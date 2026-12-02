@@ -20,6 +20,9 @@ import sys
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import v2_policy as v2p
+
 
 EXPECTED_BULK_HEADER = [
     "action_type",
@@ -442,7 +445,41 @@ def _load_custom_restricted_re(rules_path: Path | None) -> re.Pattern[str] | Non
     return re.compile("|".join(parts), re.IGNORECASE)
 
 
-def validate_bulk_tsv(bulk_path: Path, rules_path: Path | None = None) -> list[dict[str, Any]]:
+def _load_enabled_keywords_for_negative_guard(
+    keywords_tsv: Path | None,
+) -> tuple[dict[str, list[tuple[str, str]]], list[tuple[str, str, str]]]:
+    """BUGFIX-1: Load enabled keywords from keywords.tsv keyed by campaign_low -> [(match_low, text)],
+    plus enabled non-exact (broad/phrase) keywords [(campaign, match_low, text)] for ALL_NON_EXACT checks.
+    """
+    by_camp: dict[str, list[tuple[str, str]]] = {}
+    non_exact: list[tuple[str, str, str]] = []
+    if not keywords_tsv or not keywords_tsv.exists():
+        return by_camp, non_exact
+    try:
+        with keywords_tsv.open("r", encoding="utf-8", errors="replace", newline="") as fh:
+            reader = csv.DictReader(fh, delimiter="\t")
+            for row in reader:
+                state = str(row.get("state") or "").strip().lower()
+                if state != "enabled":
+                    continue
+                camp = str(row.get("campaign") or "").strip()
+                mt = str(row.get("match") or row.get("match_type") or "").strip().lower()
+                txt = v2p.strip_invisible_unicode(row.get("text") or row.get("keyword") or "").strip()
+                if not camp or not txt:
+                    continue
+                by_camp.setdefault(camp.lower(), []).append((mt, txt))
+                if mt in ("broad", "phrase"):
+                    non_exact.append((camp, mt, txt))
+    except Exception:
+        return {}, []
+    return by_camp, non_exact
+
+
+def validate_bulk_tsv(
+    bulk_path: Path,
+    rules_path: Path | None = None,
+    keywords_tsv: Path | None = None,
+) -> list[dict[str, Any]]:
     violations: list[dict[str, Any]] = []
     raw_lines = bulk_path.read_text(encoding="utf-8", errors="replace").splitlines()
     if not raw_lines:
@@ -464,6 +501,7 @@ def validate_bulk_tsv(bulk_path: Path, rules_path: Path | None = None) -> list[d
         )
 
     custom_restricted_re = _load_custom_restricted_re(rules_path)
+    enabled_kws_by_camp, enabled_non_exact_kws = _load_enabled_keywords_for_negative_guard(keywords_tsv)
     seen_exact_action_keys: dict[tuple[str, str, str, str], int] = {}
     seen_entity_keys: dict[tuple[str, str, str], tuple[int, str]] = {}
     camp_levers: dict[str, dict[str, tuple[int, str]]] = {}
@@ -603,6 +641,52 @@ def validate_bulk_tsv(bulk_path: Path, rules_path: Path | None = None) -> list[d
                 )
         else:
             seen_entity_keys[entity_key] = (idx, action_type)
+
+        # BUGFIX-1 Hard Quality Gate: Negative_Exact / Negative_Phrase MUST NOT self-block an active enabled keyword
+        # in the same campaign via Amazon singular/plural/punctuation close-variant equivalence!
+        if action_type == "Negative_Exact" and enabled_kws_by_camp:
+            same_camp_kws = enabled_kws_by_camp.get(norm_camp, [])
+            for kw_mt, kw_txt in same_camp_kws:
+                if v2p.is_exact_close_variant_collision(target_entity, kw_txt):
+                    violations.append(
+                        make_violation(
+                            bulk_path,
+                            idx,
+                            "BULK_NEGATIVE_BLOCKS_ACTIVE_KEYWORD",
+                            f"活动 '{campaign}' 中 Negative_Exact '{target_entity}' 与同活动启用关键词 '{kw_txt}' [{kw_mt}] 构成单复数/标点近义等价自锁（亚马逊 Exact 与 Negative Exact 对单复数视为同一词组，添加后将导致在投词曝光归零）",
+                            raw_line,
+                        )
+                    )
+                    break
+        elif action_type == "Negative_Phrase" and (enabled_non_exact_kws or enabled_kws_by_camp):
+            is_prohib_np = bool(PROHIBITED_TERMS_RE.search(target_entity) or (custom_restricted_re and custom_restricted_re.search(target_entity)))
+            if not is_prohib_np:
+                if norm_camp == "all_non_exact":
+                    for kw_c, kw_mt, kw_txt in enabled_non_exact_kws:
+                        if v2p.is_phrase_negative_blocking_kw(target_entity, kw_txt):
+                            violations.append(
+                                make_violation(
+                                    bulk_path,
+                                    idx,
+                                    "BULK_NEGATIVE_BLOCKS_ACTIVE_KEYWORD",
+                                    f"ALL_NON_EXACT 词组否定 Negative_Phrase '{target_entity}' 命中启用非精准活动 '{kw_c}' 在投关键词 '{kw_txt}' [{kw_mt}] 的词干/单复数，将误杀在投词流量",
+                                    raw_line,
+                                )
+                            )
+                            break
+                else:
+                    for kw_mt, kw_txt in enabled_kws_by_camp.get(norm_camp, []):
+                        if v2p.is_phrase_negative_blocking_kw(target_entity, kw_txt):
+                            violations.append(
+                                make_violation(
+                                    bulk_path,
+                                    idx,
+                                    "BULK_NEGATIVE_BLOCKS_ACTIVE_KEYWORD",
+                                    f"活动 '{campaign}' 词组否定 Negative_Phrase '{target_entity}' 命中同活动启用关键词 '{kw_txt}' [{kw_mt}] 的词干/单复数，将误杀在投词流量",
+                                    raw_line,
+                                )
+                            )
+                            break
 
         # Contraband / prohibited term firewall on positive actions (default + custom rules.json restricted_terms)
         if POSITIVE_ACTION_RE.search(action_type):
@@ -796,6 +880,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Optional path to bulk_adjustments.tsv (auto-detected from --analysis-dir if omitted)",
     )
     parser.add_argument(
+        "--keywords-tsv",
+        default=None,
+        help="Optional path to keywords.tsv (auto-detected from --analysis-dir if omitted; enables active-keyword negative self-blocking gate)",
+    )
+    parser.add_argument(
         "--rules",
         default=None,
         help="Optional path to product_rules.json / rules.json (for custom restricted_terms validation)",
@@ -816,12 +905,17 @@ def main(argv: list[str] | None = None) -> int:
     report_path = Path(args.report)
     analysis_dir = Path(args.analysis_dir) if args.analysis_dir else None
     bulk_path = Path(args.bulk_tsv) if args.bulk_tsv else None
+    keywords_path = Path(args.keywords_tsv) if args.keywords_tsv else None
     rules_path = Path(args.rules) if args.rules else None
 
     if bulk_path is None and analysis_dir is not None:
         candidate_bulk = analysis_dir / "bulk_adjustments.tsv"
         if candidate_bulk.exists():
             bulk_path = candidate_bulk
+    if keywords_path is None and analysis_dir is not None:
+        candidate_kws = analysis_dir / "keywords.tsv"
+        if candidate_kws.exists():
+            keywords_path = candidate_kws
 
     all_violations: list[dict[str, Any]] = []
     non_fenced_text = ""
@@ -840,7 +934,7 @@ def main(argv: list[str] | None = None) -> int:
                 make_violation(bulk_path, 1, "BULK_NOT_FOUND", f"批量表文件不存在: {bulk_path}")
             )
         else:
-            all_violations.extend(validate_bulk_tsv(bulk_path, rules_path=rules_path))
+            all_violations.extend(validate_bulk_tsv(bulk_path, rules_path=rules_path, keywords_tsv=keywords_path))
     elif analysis_dir is not None:
         # --analysis-dir was provided, so bulk_adjustments.tsv is expected inside it
         missing_bulk = analysis_dir / "bulk_adjustments.tsv"

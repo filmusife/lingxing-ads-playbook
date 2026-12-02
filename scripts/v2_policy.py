@@ -21,8 +21,276 @@ from __future__ import annotations
 import math
 import re
 from collections import defaultdict
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
+
+
+INVISIBLE_UNICODE_RE = re.compile(r"[\ufffc\u200b\u200c\u200d\ufeff\u2060]+")
+
+
+def strip_invisible_unicode(text: Any) -> str:
+    """Remove invisible/object-replacement Unicode artifacts (e.g. U+FFFC, ZWSP, BOM) cleanly."""
+    if text is None:
+        return ""
+    return INVISIBLE_UNICODE_RE.sub("", str(text))
+
+
+# ---------------------------------------------------------------------------
+# BUGFIX-1: Amazon Exact / Negative Exact / Negative Phrase Close-Variant Engine
+# ---------------------------------------------------------------------------
+
+IRREGULAR_SINGULAR_MAP: dict[str, str] = {
+    "knives": "knife",
+    "leaves": "leaf",
+    "shelves": "shelf",
+    "halves": "half",
+    "calves": "calf",
+    "loaves": "loaf",
+    "wives": "wife",
+    "lives": "life",
+    "wolves": "wolf",
+    "scarves": "scarf",
+    "thieves": "thief",
+    "teeth": "tooth",
+    "feet": "foot",
+    "geese": "goose",
+    "mice": "mouse",
+    "men": "man",
+    "women": "woman",
+    "children": "child",
+    "people": "person",
+    "indices": "index",
+    "matrices": "matrix",
+    "vertices": "vertex",
+    "analyses": "analysis",
+    "bases": "basis",
+    "crises": "crisis",
+    "diagnoses": "diagnosis",
+    "axes": "axis",
+    "tomatoes": "tomato",
+    "potatoes": "potato",
+    "heroes": "hero",
+    "echoes": "echo",
+}
+
+_INVARIABLE_S_WORDS: set[str] = {
+    "stainless", "wireless", "cordless", "glass", "press", "espresso", "process",
+    "access", "excess", "fitness", "business", "mattress", "harness", "compass",
+    "citrus", "plus", "focus", "bonus", "status", "radius", "thermos", "apparatus",
+    "chassis", "series", "species", "lens", "gas", "bias", "canvas", "christmas",
+    "electronics", "ceramics", "plastics", "optics", "acoustics", "hydraulics",
+    "basics", "classics", "cosmetics", "athletics", "mechanics", "kitchenics",
+    "yes", "this", "his", "its", "has", "was", "does", "goes", "less", "more",
+    "shoes", "canoes", "toes", "foes", "aloes", "hooves",
+}
+
+
+def singularize_token(token: str) -> str:
+    """Deterministic English morphological singularizer for Amazon Ads close-variant equivalence.
+
+    Amazon Exact Match and Negative Exact Match treat singular and plural forms as equivalent.
+    Preserves invariable -ss/-us/-is/-ous/-ics words while normalizing -ies/-es/-ves/-s and irregulars.
+    """
+    w = strip_invisible_unicode(token).strip().lower()
+    w = re.sub(r"^[^a-z0-9\u4e00-\u9fff]+|[^a-z0-9\u4e00-\u9fff]+$", "", w)
+    if not w:
+        return ""
+    if w in IRREGULAR_SINGULAR_MAP:
+        return IRREGULAR_SINGULAR_MAP[w]
+    if w in _INVARIABLE_S_WORDS or w.isdigit() or len(w) <= 3:
+        return w
+    # Preserve non-ASCII tokens untouched (e.g., Chinese/Japanese)
+    if not w.isascii():
+        return w
+    # Preserve invariable suffixes (-ss, -us, -is, -ous, -ics, -ness, -less)
+    if w.endswith(("ss", "us", "is", "ous", "ics", "ness", "less", "as")):
+        return w
+    # Consonant + ies -> y (berries -> berry, accessories -> accessory, batteries -> battery)
+    if len(w) > 4 and w.endswith("ies") and w[-4] not in "aeiou":
+        return w[:-3] + "y"
+    # Sibilant + es -> drop es (brushes -> brush, pouches -> pouch, boxes -> box, presses -> press, dishes -> dish)
+    if len(w) > 4 and w.endswith(("ches", "shes", "xes", "zes", "sses")):
+        return w[:-2]
+    # -oes -> -o for long words not in invariable list (e.g., mangoes -> mango)
+    if len(w) > 4 and w.endswith("oes") and w not in ("shoes", "canoes"):
+        return w[:-2]
+    # Standard plural -s (grinders -> grinder, beans -> bean, spices -> spice, makers -> maker, pots -> pot)
+    if w.endswith("s"):
+        return w[:-1]
+    return w
+
+
+def normalize_close_variant(phrase: str) -> str:
+    """Normalize an Amazon keyword / search term into its canonical close-variant key.
+
+    Normalizes case, invisible Unicode (including U+FFFC between words), possessives ('s),
+    trailing apostrophes (coffee grinder'), hyphens (coffee-grinder), punctuation, extra whitespace,
+    and per-token singular/plural forms.
+    """
+    raw = INVISIBLE_UNICODE_RE.sub(" ", str(phrase or "")).strip().lower()
+    if not raw:
+        return ""
+    # Normalize curly apostrophes and strip possessive 's before punctuation removal
+    raw = raw.replace("\u2019", "'").replace("\u2018", "'").replace("`", "'")
+    raw = re.sub(r"'s\b", "", raw)
+    # Replace punctuation/hyphens/apostrophes with spaces so 'coffee-grinder' == 'coffee grinder'
+    cleaned = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", " ", raw).strip()
+    if not cleaned:
+        return ""
+    tokens = [singularize_token(tok) for tok in cleaned.split()]
+    tokens = [t for t in tokens if t]
+    return " ".join(tokens)
+
+
+def is_exact_close_variant_collision(neg_term: str, active_kw: str) -> bool:
+    """Return True iff adding Negative_Exact(neg_term) in the same campaign/ad group as active_kw
+    will self-block active_kw under Amazon Exact/Negative Exact singular/plural & punctuation equivalence.
+    """
+    nc = normalize_close_variant(neg_term)
+    kc = normalize_close_variant(active_kw)
+    if not nc or not kc:
+        return False
+    return nc == kc
+
+
+def is_phrase_negative_blocking_kw(neg_phrase: str, active_kw: str) -> bool:
+    """Return True iff adding Negative_Phrase(neg_phrase) will self-block active_kw
+    (canonical token sequence of neg_phrase appears as a contiguous subsequence of active_kw).
+    """
+    nc_toks = normalize_close_variant(neg_phrase).split()
+    kc_toks = normalize_close_variant(active_kw).split()
+    if not nc_toks or not kc_toks or len(nc_toks) > len(kc_toks):
+        return False
+    n = len(nc_toks)
+    for i in range(len(kc_toks) - n + 1):
+        if kc_toks[i : i + n] == nc_toks:
+            return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# BUGFIX-3: Marketplace-Local Timezone T-1 Cutoff (Zero-Dependency DST-Aware)
+# ---------------------------------------------------------------------------
+
+MARKETPLACE_IANA_TZ: dict[str, str] = {
+    "US": "America/Los_Angeles",
+    "CA": "America/Los_Angeles",
+    "MX": "America/Los_Angeles",
+    "UK": "Europe/London",
+    "GB": "Europe/London",
+    "DE": "Europe/Berlin",
+    "FR": "Europe/Berlin",
+    "IT": "Europe/Berlin",
+    "ES": "Europe/Berlin",
+    "NL": "Europe/Berlin",
+    "SE": "Europe/Berlin",
+    "PL": "Europe/Berlin",
+    "BE": "Europe/Berlin",
+    "JP": "Asia/Tokyo",
+    "SG": "Asia/Singapore",
+    "AU": "Australia/Sydney",
+    "AE": "Asia/Dubai",
+    "SA": "Asia/Riyadh",
+    "IN": "Asia/Kolkata",
+}
+
+
+def _nth_weekday_of_month(year: int, month: int, weekday: int, n: int) -> date:
+    """Return the nth (1-based) occurrence of weekday (Mon=0..Sun=6) in year/month."""
+    first = date(year, month, 1)
+    offset = (weekday - first.weekday()) % 7
+    return first + timedelta(days=offset + 7 * (n - 1))
+
+
+def _last_weekday_of_month(year: int, month: int, weekday: int) -> date:
+    """Return the last occurrence of weekday (Mon=0..Sun=6) in year/month."""
+    if month == 12:
+        nxt = date(year + 1, 1, 1)
+    else:
+        nxt = date(year, month + 1, 1)
+    last_day = nxt - timedelta(days=1)
+    offset = (last_day.weekday() - weekday) % 7
+    return last_day - timedelta(days=offset)
+
+
+def _fallback_marketplace_offset_hours(country: str, utc_dt: datetime) -> float:
+    """Exact DST-aware UTC offset fallback when system tzdata is unavailable (e.g. Windows without tzdata)."""
+    c = (country or "US").strip().upper()
+    yr = utc_dt.year
+    if c in ("US", "CA", "MX"):
+        # US Pacific: PDT (UTC-7) from 2nd Sunday of March 10:00 UTC to 1st Sunday of Nov 09:00 UTC; else PST (UTC-8)
+        dst_start = datetime.combine(_nth_weekday_of_month(yr, 3, 6, 2), datetime.min.time(), tzinfo=timezone.utc) + timedelta(hours=10)
+        dst_end = datetime.combine(_nth_weekday_of_month(yr, 11, 6, 1), datetime.min.time(), tzinfo=timezone.utc) + timedelta(hours=9)
+        return -7.0 if (dst_start <= utc_dt < dst_end) else -8.0
+    if c in ("UK", "GB"):
+        # UK: BST (UTC+1) from last Sunday of March 01:00 UTC to last Sunday of Oct 01:00 UTC; else GMT (UTC+0)
+        dst_start = datetime.combine(_last_weekday_of_month(yr, 3, 6), datetime.min.time(), tzinfo=timezone.utc) + timedelta(hours=1)
+        dst_end = datetime.combine(_last_weekday_of_month(yr, 10, 6), datetime.min.time(), tzinfo=timezone.utc) + timedelta(hours=1)
+        return 1.0 if (dst_start <= utc_dt < dst_end) else 0.0
+    if c in ("DE", "FR", "IT", "ES", "NL", "SE", "PL", "BE"):
+        # Central Europe: CEST (UTC+2) last Sun Mar 01:00 UTC -> last Sun Oct 01:00 UTC; else CET (UTC+1)
+        dst_start = datetime.combine(_last_weekday_of_month(yr, 3, 6), datetime.min.time(), tzinfo=timezone.utc) + timedelta(hours=1)
+        dst_end = datetime.combine(_last_weekday_of_month(yr, 10, 6), datetime.min.time(), tzinfo=timezone.utc) + timedelta(hours=1)
+        return 2.0 if (dst_start <= utc_dt < dst_end) else 1.0
+    fixed = {"JP": 9.0, "SG": 8.0, "AU": 10.0, "AE": 4.0, "SA": 3.0, "IN": 5.5}
+    return fixed.get(c, -8.0)
+
+
+def parse_timestamp_to_utc(raw_ts: Any, assume_host_tz: bool = True) -> datetime | None:
+    """Parse an ISO timestamp string (with or without tz offset / trailing Z) to aware UTC datetime."""
+    if raw_ts is None:
+        return None
+    if isinstance(raw_ts, datetime):
+        dt = raw_ts
+    else:
+        s = str(raw_ts).strip()
+        if not s:
+            return None
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(s)
+        except Exception:
+            try:
+                dt = datetime.strptime(s[:19], "%Y-%m-%dT%H:%M:%S")
+            except Exception:
+                return None
+    if dt.tzinfo is None:
+        if assume_host_tz:
+            host_tz = datetime.now().astimezone().tzinfo or timezone.utc
+            dt = dt.replace(tzinfo=host_tz)
+        else:
+            dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def marketplace_local_datetime(country: str = "US", now_utc: datetime | None = None) -> datetime:
+    """Convert an instant (default: current UTC time) into the marketplace's local wall-clock datetime."""
+    c = (country or "US").strip().upper()
+    if now_utc is None:
+        utc_dt = datetime.now(timezone.utc)
+    elif now_utc.tzinfo is None:
+        utc_dt = now_utc.replace(tzinfo=timezone.utc)
+    else:
+        utc_dt = now_utc.astimezone(timezone.utc)
+
+    tz_name = MARKETPLACE_IANA_TZ.get(c, "America/Los_Angeles")
+    try:
+        from zoneinfo import ZoneInfo
+        return utc_dt.astimezone(ZoneInfo(tz_name))
+    except Exception:
+        off_h = _fallback_marketplace_offset_hours(c, utc_dt)
+        return utc_dt.astimezone(timezone(timedelta(hours=off_h)))
+
+
+def marketplace_today_date(country: str = "US", now_utc: datetime | None = None) -> date:
+    """Return today's calendar date in the marketplace's local timezone (e.g. America/Los_Angeles for US)."""
+    return marketplace_local_datetime(country=country, now_utc=now_utc).date()
+
+
+def marketplace_yesterday_date(country: str = "US", now_utc: datetime | None = None) -> date:
+    """Return the latest completed calendar day (T-1) in the marketplace's local timezone."""
+    return marketplace_today_date(country=country, now_utc=now_utc) - timedelta(days=1)
 
 
 VALID_STAGE_MODES = ("LAUNCH", "GROWTH", "PROFIT", "DEFEND", "STOP_LOSS", "CLEARANCE")
@@ -482,6 +750,9 @@ def determine_stage_and_targets(
             target_acos_note += f"；触发退款一级警戒 ({refund_rate:.1f}% >= {refund_lv1:.0f}%) × 0.82 -> {target_acos:.1f}%"
 
         # Apply All-In BE × 0.85 hard ceiling (except LAUNCH and CLEARANCE, §2.1)
+        # BUGFIX-8: Align strictly with SKILL.md §1.1 (STOP_LOSS / ad_unsustainable_zone when BE < 8.0%;
+        # zero_ad_loss_cb ONLY when pre_ad_contrib <= 0 / true_all_in_be <= 0). Eliminate the undocumented
+        # [8.0%, 9.41%) cliff where BE >= 8.0% got falsely pushed into STOP_LOSS & zero_ad_loss_cb=True!
         if has_fin_sales and stage_mode not in ("LAUNCH", "CLEARANCE", "STOP_LOSS"):
             if true_all_in_be <= 0.0:
                 ad_unsustainable_zone = True
@@ -490,17 +761,16 @@ def determine_stage_and_targets(
                 stage_reason += " -> 触发全口径保本<=0自动转入 STOP_LOSS"
                 target_acos = 8.0
                 target_acos_note = "全口径真实保本 <= 0，自动转 STOP_LOSS（广告不可持续区），仅做最小防守"
+            elif true_all_in_be < 8.0:
+                ad_unsustainable_zone = True
+                if not forced_stage:
+                    stage_mode = "STOP_LOSS"
+                    stage_reason += f" -> 全口径真实保本 {true_all_in_be:.2f}% < 8%，转入 STOP_LOSS"
+                target_acos = 8.0
+                target_acos_note += f"；全口径真实保本 ({true_all_in_be:.2f}%) < 8% 触发广告不可持续区，转 STOP_LOSS（拒绝硬压至 3%）"
             else:
-                all_in_cap = math.floor(true_all_in_be * 0.85 * 10.0 + 1e-6) / 10.0
-                if all_in_cap < 8.0:
-                    ad_unsustainable_zone = True
-                    zero_ad_loss_cb = True
-                    if not forced_stage:
-                        stage_mode = "STOP_LOSS"
-                        stage_reason += f" -> 全口径保本封顶 {all_in_cap:.1f}% < 8%，转入 STOP_LOSS"
-                    target_acos = 8.0
-                    target_acos_note += f"；全口径封顶 ({all_in_cap:.1f}%) < 8% 触发广告不可持续区，转 STOP_LOSS（拒绝硬压至 3%）"
-                elif target_acos > all_in_cap:
+                all_in_cap = max(8.0, math.floor(true_all_in_be * 0.85 * 10.0 + 1e-6) / 10.0)
+                if target_acos > all_in_cap:
                     target_acos = all_in_cap
                     target_acos_note += f"；受全口径保本 × 0.85 硬封顶至 {target_acos:.1f}%"
 
@@ -510,11 +780,17 @@ def determine_stage_and_targets(
         and stage_mode not in ("LAUNCH", "CLEARANCE", "STOP_LOSS")
         and target_acos < 8.0
     ):
-        ad_unsustainable_zone = True
-        zero_ad_loss_cb = True
-        stage_mode = "STOP_LOSS"
-        target_acos = 8.0
-        target_acos_note += "；目标 ACOS < 8% 转入广告不可持续区 STOP_LOSS"
+        if has_fin_sales and true_all_in_be >= 8.0:
+            # Refund LV1 haircut or low rule target on a >= 8% BE product: floor at 8.0% without fake STOP_LOSS / zero_ad_loss_cb
+            target_acos = 8.0
+            target_acos_note += "；按 8.0% 最低可运行目标 ACOS 托底（全口径保本 >= 8%，未触发零广告亏损熔断）"
+        else:
+            ad_unsustainable_zone = True
+            if has_fin_sales and true_all_in_be <= 0.0:
+                zero_ad_loss_cb = True
+            stage_mode = "STOP_LOSS"
+            target_acos = 8.0
+            target_acos_note += "；目标 ACOS < 8% 转入广告不可持续区 STOP_LOSS"
 
     # Target TACOS by Stage Mode (§1.1 & §2.1)
     if stage_mode == "LAUNCH":
@@ -1021,10 +1297,12 @@ def build_budget_reallocation(
                 int(_safe_float(c.get("ord"))), _safe_float(c.get("acos")),
             )
 
-        tib = _safe_float(c.get("pct_time_in_budget"), 100.0)
+        raw_tib = _safe_float(c.get("pct_time_in_budget"), 100.0)
+        # BUGFIX-6: LingXing API returns -1.0 when time_in_budget is N/A; never treat negative sentinel as OOB!
+        tib = 100.0 if raw_tib < 0.0 else raw_tib
         oob_hrs = _safe_float(c.get("avg_over_budget_time"), 0.0)
         sug_bgt = _safe_float(c.get("suggestion_budget"), 0.0)
-        is_oob = (tib < 90.0 or oob_hrs >= 1.0)
+        is_oob = ((0.0 <= tib < 90.0) or oob_hrs >= 1.0)
         roas_eff = round(eval_sl / eval_sp, 2) if eval_sp > 0 else 0.0
 
         row = {
@@ -1266,10 +1544,37 @@ def build_brand_display_health(
     return bd_rows
 
 
-def classify_action_lever(action_type: str) -> str:
-    """Map an action_type into §5.1 lever classes + P0/exempt classes."""
+def is_p0_compliance_negative_item(item: dict | None) -> bool:
+    """BUGFIX-8: Scope E1 (P0_COMPLIANCE_NEGATIVE) strictly to P0 contraband / hard-misfit (IS NOT / competitor brand)
+    and safety Remove_Negative actions — NEVER tag routine Stage-2 migration isolation or routine efficiency negatives as E1 P0!
+    """
+    if not isinstance(item, dict):
+        return True
+    act = str(item.get("action_type") or "").strip()
+    if act == "Remove_Negative":
+        return True
+    if "is_p0" in item and item.get("is_p0") is not None:
+        return bool(item.get("is_p0"))
+    rsn = str(item.get("reason") or "")
+    rsn_low = rsn.lower()
+    if any(k in rsn for k in ("合规", "违禁", "物理冲突", "硬冲突", "错品", "竞品品牌", "IS NOT", "is_not", "防火墙", "自锁")):
+        return True
+    if any(k in rsn_low for k in ("firewall", "contraband", "hard_misfit", "competitor_brand", "self_blocking")):
+        return True
+    # Routine Stage-2 isolation or non-P0 efficiency negatives must NOT carry [例外 E1·P0合规/错品]
+    if act in ("Negative_Exact", "Negative_Phrase", "Negative_Target") and any(
+        k in rsn for k in ("移词二阶段闭环隔离", "非独立投放词由宽泛/自动匹配触发", "竞品ASIN商品投放否定", "高耗零单词根词组否定", "极端亏损非核心词根否定")
+    ):
+        return False
+    return True
+
+
+def classify_action_lever(action_type: str, item: dict | None = None) -> str:
+    """Map an action_type (and optional item context) into §5.1 lever classes + P0/exempt classes."""
     act = (action_type or "").strip()
     if act in ("Pause_Keyword", "Pause_Target", "Negative_Exact", "Negative_Phrase", "Negative_Target", "Remove_Negative"):
+        if item is not None and not is_p0_compliance_negative_item(item):
+            return "ROUTINE_NEGATIVE"
         return "P0_COMPLIANCE_NEGATIVE"
     if act in ("Stockout_Conserve_Hold", "Low_Inventory_Conserve_Hold", "Top_Rank_Cooldown_Hold", "Rank_Slide_Protection_Hold", "Anti_Double_Damping_Hold", "Defensive_Dominance_Maintain"):
         return "HOLD"
@@ -1295,8 +1600,8 @@ def classify_action_lever(action_type: str) -> str:
 def is_p0_or_p1_exempt_from_change_budget(item: dict, stage_ctx: dict[str, Any]) -> bool:
     """§5.4: P0/P1 safety, compliance, survival, circuit-breaker, and hold items bypass the global change budget cap."""
     act = str(item.get("action_type") or "")
-    lever = classify_action_lever(act)
-    if lever in ("P0_COMPLIANCE_NEGATIVE", "P0_CIRCUIT_BREAKER", "HOLD", "EXEMPT_E3_FLOOR", "EXEMPT_E4_E5_DRIFT"):
+    lever = classify_action_lever(act, item=item)
+    if lever in ("P0_COMPLIANCE_NEGATIVE", "ROUTINE_NEGATIVE", "P0_CIRCUIT_BREAKER", "HOLD", "EXEMPT_E3_FLOOR", "EXEMPT_E4_E5_DRIFT"):
         return True
     if act in ("Emergency_Placement_Throttle", "High_Refund_Throttle_Budget"):
         return True
@@ -1316,7 +1621,7 @@ def attach_action_plan_metadata(
     """§7.8: Ensure every action carries lever_type, planned_path, expected_effect, verify_date, and rollback_rule."""
     out = dict(item)
     act = str(out.get("action_type") or "")
-    lever = classify_action_lever(act)
+    lever = classify_action_lever(act, item=out)
     target_acos = float(stage_ctx.get("target_acos", 25.0))
     cb_7d = scaled_thresholds.get("cb_bleed_spend_7d", 15.0)
     cb_3d = scaled_thresholds.get("cb_bleed_spend_3d", 15.0)
@@ -1331,7 +1636,7 @@ def attach_action_plan_metadata(
     if not cur_vdate or cur_vdate <= today_ymd:
         if act in ("Harvest_To_Exact", "Converge_Harvest_To_Exact", "Harvest_ASIN", "Unpause_Keyword", "Increase_Budget", "Lower_Budget", "High_Refund_Throttle_Budget"):
             v_days = 7
-        elif lever == "P0_COMPLIANCE_NEGATIVE":
+        elif lever in ("P0_COMPLIANCE_NEGATIVE", "ROUTINE_NEGATIVE"):
             v_days = 3
         elif lever in ("PLACEMENT", "STRATEGY_STATE", "EXEMPT_E3_FLOOR"):
             v_days = 5
@@ -1341,7 +1646,9 @@ def attach_action_plan_metadata(
 
     if not out.get("expected_effect"):
         if lever == "P0_COMPLIANCE_NEGATIVE":
-            out["expected_effect"] = "立即阻断违禁/错品/流血词根无效花费，无负向转化损失"
+            out["expected_effect"] = "立即阻断违禁/错品/自锁风险，无负向转化损失"
+        elif lever == "ROUTINE_NEGATIVE":
+            out["expected_effect"] = "阻断低效0单搜索词或完成二阶段移词流量收口，降低宽泛仓无效花费"
         elif act == "Update_Bidding_Strategy":
             out["expected_effect"] = f"拆除提高和降低 2x 放大或站外泄洪，3~5天 CPC 下降 >=10%，ACOS 向 {target_acos:.1f}% 收敛"
         elif lever == "PLACEMENT":
@@ -1365,7 +1672,9 @@ def attach_action_plan_metadata(
 
     if not out.get("rollback_rule"):
         if lever == "P0_COMPLIANCE_NEGATIVE":
-            out["rollback_rule"] = "违禁/硬冲突永久不回滚；边缘否定若发现自然位急跌>=5名需人工复核"
+            out["rollback_rule"] = "违禁/硬冲突永久不回滚；移除自锁否定后3天核验在投关键词曝光恢复"
+        elif lever == "ROUTINE_NEGATIVE":
+            out["rollback_rule"] = "若3~7天监测到精准仓未承接或关联自然位急跌>=5名，立即撤回否定"
         elif act in ("Lower_Bid", "Throttle_TOS_Bid", "Throttle_Cannibalization_Bid", "Placement_TOS_PP_ROS", "Placement_TOS", "Placement_PP", "Placement_ROS", "Emergency_Placement_Throttle"):
             out["rollback_rule"] = "若3天日均曝光跌>=70%(排除假休克)则按倒推公式回踩；若关联自然+广告总单跌>=15%立即回调至改前值"
         elif act in ("Boost_Ascender_TOS", "Elevate_To_TOS", "Raise_Bid", "Increase_Bid", "Increase_Budget", "Probe_Bid_Recovery"):
@@ -1441,13 +1750,20 @@ def enforce_single_lever_and_change_budget(
         item = dict(raw_item)
         act = str(item.get("action_type") or "")
         cn = str(item.get("campaign") or "").strip()
-        lv = classify_action_lever(act)
+        lv = classify_action_lever(act, item=item)
         rsn = str(item.get("reason") or "")
 
         # Annotate explicit legal exceptions E1~E5 (§5.1) — idempotent across multi-cycle inheritance!
         if lv == "P0_COMPLIANCE_NEGATIVE":
             if "[例外 E1" not in rsn:
                 item["reason"] = f"[例外 E1·P0合规/错品] {rsn}"
+            single_lever_kept.append(item)
+            continue
+        if lv == "ROUTINE_NEGATIVE":
+            # BUGFIX-8: Routine efficiency / Stage-2 negatives are NOT E1 P0 contraband/misfit!
+            # Strip any legacy stale [例外 E1·P0合规/错品] prefix carried over from old entity_memory.
+            clean_rsn = re.sub(r"^\[例外\s*E1[^\]]*\]\s*", "", rsn).strip()
+            item["reason"] = clean_rsn
             single_lever_kept.append(item)
             continue
         if lv == "P0_CIRCUIT_BREAKER" or act == "Emergency_Placement_Throttle":
