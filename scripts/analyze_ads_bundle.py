@@ -334,7 +334,7 @@ def sanitize_product_rules(rules: dict, profile: dict) -> dict:
     """Quarantine any self-contradictory is_not_patterns that match the product's own positive title nouns.
 
     Prevents catastrophic false-positive Pause_Keyword / misfit classification when a rule file
-    accidentally includes a primary product noun (e.g. 'grinder' on a Coffee Grinder listing),
+    accidentally includes a primary product noun (e.g. 'holder' on a Widget Holder listing),
     while preserving legitimate negated-claim exclusions (e.g. 'plastic' when title says 'plastic free').
     """
     if not isinstance(rules, dict):
@@ -638,6 +638,8 @@ def load_financial_profile(indir: Path, meta: dict | None = None) -> dict:
         "logistics_per_unit": round(logistics_per_unit, 2),
         "fba_per_unit": round(fba_per_unit, 2),
         "comm_per_unit": round(comm_per_unit, 2),
+        "selling_fee": round(selling_fee, 2),
+        "fba_fulfillment_fee": round(fba_fulfillment_fee, 2),
         "storage_per_unit": round(storage_per_unit, 2),
         "refund_loss_per_unit": refund_loss_per_unit,
         "promo_per_unit": promo_per_unit,
@@ -777,10 +779,12 @@ def load_traffic_profile(indir: Path, db_dir: Path | None = None, financial_prof
     order_items_total = int(num(r.get("order_items") or r.get("volume")))
     ad_order_quantity = int(num(r.get("ad_order_quantity")))
     ad_direct_order_quantity = int(num(r.get("ad_direct_order_quantity")))
+    nature_recovered = False
     if nature_order_items_raw < 0:
         # When cross-variant/halo indirect orders push ad_order_quantity > order_items, recover direct organic floor or clamp to 0
         if ad_direct_order_quantity > 0 and order_items_total >= ad_direct_order_quantity:
             nature_order_items = order_items_total - ad_direct_order_quantity
+            nature_recovered = True
         else:
             nature_order_items = 0
     else:
@@ -790,6 +794,17 @@ def load_traffic_profile(indir: Path, db_dir: Path | None = None, financial_prof
     # Bug fix: evaluate attribution_lag BEFORE clamping adv_rate to [0, 100] and include negative nature_order_items_raw!
     has_attribution_lag = (adv_rate_unclamped > 100.0) or (nature_cvr_raw < 0) or (nature_order_items_raw < 0)
 
+    # BUGFIX-15 (CE-04): When negative nature_order_items_raw is recovered via direct-order subtraction,
+    # synchronously recompute adv_rate and nature_cvr so healthy high-margin portfolios are NOT locked in ORGANIC_FRAGILE!
+    if nature_recovered and order_items_total > 0:
+        adv_rate = round(min(100.0, max(0.0, ad_direct_order_quantity / order_items_total * 100.0)), 2)
+        if total_sessions > 0 and nature_order_items > 0:
+            ad_clicks_est = int(round(ad_direct_order_quantity / (ad_cvr / 100.0))) if ad_cvr > 0 else 0
+            org_sessions_est = max(1, total_sessions - min(int(total_sessions * 0.85), ad_clicks_est))
+            nature_cvr = round(min(100.0, nature_order_items / org_sessions_est * 100.0), 2)
+    else:
+        adv_rate = min(100.0, max(0.0, adv_rate_unclamped))
+
     tacos = _perf_ratio_to_pct(r.get("acoas"))
 
     # Cross-verify TACOS with authoritative financial ground truth (total_ad_cost / total_sales)
@@ -797,8 +812,6 @@ def load_traffic_profile(indir: Path, db_dir: Path | None = None, financial_prof
         fin_tacos = round(financial_prof.get("total_ad_cost", 0) / financial_prof["total_sales"] * 100, 2)
         if tacos <= 0.0 or abs(tacos - fin_tacos) > 20.0:
             tacos = fin_tacos
-
-    adv_rate = min(100.0, max(0.0, adv_rate_unclamped))
 
     # Assess Listing Organic Readiness Index (§7.1, configurable via rules.json Appendix A):
     rcfg = v2p.resolve_rule_config(rules)
@@ -839,6 +852,22 @@ def load_traffic_profile(indir: Path, db_dir: Path | None = None, financial_prof
 
     raw_bb_field = r.get("buy_box_percentage")
     bb_pct = _ratio_or_pct_to_pct(raw_bb_field) if raw_bb_field is not None else 0.0
+    # BUGFIX-15 (N6): Backfill missing or false-0.0% buy_box_percentage from valid daily performance rows
+    if bb_pct <= 0.0 and (total_sessions > 0 or order_items_total > 0):
+        daily_bb_rows = as_rows(load_json(indir / "product_performance_daily.json"))
+        valid_bb = []
+        for dr in daily_bb_rows:
+            if not isinstance(dr, dict):
+                continue
+            d_sess = int(num(dr.get("sessions_total") or dr.get("sessions")))
+            d_bb_raw = dr.get("buy_box_percentage")
+            if d_bb_raw is None or str(d_bb_raw).strip() in ("", "None", "null", "--"):
+                continue
+            d_bb = _ratio_or_pct_to_pct(d_bb_raw)
+            if d_bb > 0.0 and (d_sess > 0 or num(dr.get("volume") or dr.get("order_items")) > 0):
+                valid_bb.append(d_bb)
+        if valid_bb:
+            bb_pct = round(sum(valid_bb) / len(valid_bb), 2)
 
     return {
         "sessions_total": total_sessions,
@@ -1249,6 +1278,11 @@ def listing_profile(listing: dict | None, stock: dict | None) -> dict:
         "fourteen_ad_spend": item.get("fourteen_spend"),
         "thirty_sales": item.get("thirty_amount"),
         "thirty_ad_spend": item.get("thirty_spend"),
+        # MCP-4 (B1-06): Zero-cost FBA stock risk telemetry already present in fba_stock.json / listing.json
+        "out_stock_date_list": s0.get("out_stock_date_list") or item.get("out_stock_date_list") or [],
+        "low_inventory_level_fee_applied": s0.get("low_inventory_level_fee_applied"),
+        "estimated_excess_quantity": s0.get("estimated_excess_quantity"),
+        "days_of_supply_long_term": s0.get("long_term_historical_days_of_supply"),
     }
 
 
@@ -1333,21 +1367,66 @@ def campaign_rows(raw: list[dict]) -> list[dict]:
 
         sp_val = num(r.get("spends"))
         sl_val = num(r.get("sales"))
-        start_dt_s = str(r.get("start_date") or r.get("startDate") or r.get("created_at") or "").strip()[:10]
-        ntb_ord_raw = r.get("ntb_orders") if r.get("ntb_orders") is not None else r.get("new_to_brand_orders")
-        ntb_pct_raw = r.get("ntb_orders_pct") if r.get("ntb_orders_pct") is not None else r.get("percent_of_orders_new_to_brand")
+        start_dt_s = str(r.get("start_date") or r.get("startDate") or r.get("creation_date") or r.get("created_at") or "").strip()[:10]
+        creation_dt_s = str(r.get("creation_date") or r.get("created_at") or start_dt_s).strip()[:10]
+
+        def _pick_metric(*keys: str):
+            for mk in keys:
+                mv = r.get(mk)
+                if mv is not None and str(mv).strip() not in ("", "None", "null", "--"):
+                    return mv
+            return None
+
+        # MCP-2 (A-02): Read real LingXing bn_* NTB & brand/video fields FIRST (preserve 0 as valid, backward compat with ntb_*)
+        ntb_ord_raw = _pick_metric("bn_orders", "ntb_orders", "new_to_brand_orders")
+        ntb_pct_raw = _pick_metric("bn_orders_percentage", "ntb_orders_pct", "percent_of_orders_new_to_brand")
+        ntb_sales_raw = _pick_metric("bn_sales", "ntb_sales", "new_to_brand_sales")
+        ntb_sales_pct_raw = _pick_metric("bn_sales_percentage", "ntb_sales_pct")
+        ntb_cvr_raw = _pick_metric("bn_cvr", "ntb_cvr")
+        branded_search_raw = _pick_metric("branded_search", "branded_searches")
+        dpv_raw = _pick_metric("dpv", "detail_page_views")
+        v5_raw = _pick_metric("video_5second_views", "video5secondviews")
+        vtr_raw = _pick_metric("vtr")
+        vctr_raw = _pick_metric("vctr")
+
+        # MCP-4 (A-07 / B1): Parse structured off_amazon_settings, placement_home, and cost_type
+        raw_off_amz = r.get("off_amazon_settings")
+        if isinstance(raw_off_amz, dict):
+            off_amz_strategy = str(raw_off_amz.get("offAmazonBudgetControlStrategy") or raw_off_amz.get("strategy") or "").strip()
+            off_amz_str = json.dumps(raw_off_amz, ensure_ascii=False)
+        else:
+            off_amz_str = str(raw_off_amz or "").strip()
+            off_amz_strategy = off_amz_str
+        placement_home_v = num(r.get("placement_home"))
+        cost_type_s = str(r.get("cost_type") or "").strip().upper()
+
         out.append({
             "name": r.get("name"),
             "id": r.get("campaign_id"),
             "state": r.get("state"),
             "start_date": start_dt_s,
+            "creation_date": creation_dt_s,
             "ntb_orders": ntb_ord_raw,
             "ntb_orders_pct": ntb_pct_raw,
+            "bn_orders": ntb_ord_raw,
+            "bn_orders_percentage": ntb_pct_raw,
+            "ntb_sales": ntb_sales_raw,
+            "bn_sales": ntb_sales_raw,
+            "ntb_sales_pct": ntb_sales_pct_raw,
+            "bn_sales_percentage": ntb_sales_pct_raw,
+            "bn_cvr": ntb_cvr_raw,
+            "branded_search": branded_search_raw,
+            "dpv": dpv_raw,
+            "video_5second_views": v5_raw,
+            "vtr": vtr_raw,
+            "vctr": vctr_raw,
             "targeting": r.get("targeting_type"),
             "sponsored": r.get("sponsored_type"),
+            "cost_type": cost_type_s,
             "budget": num(r.get("daily_budget") or r.get("budget")),
             "default_bid": num(r.get("default_bid")),
             "tos": tos, "pp": pp, "ros": ros,
+            "placement_home": placement_home_v,
             "bidding_strategy": bidding_strategy_desc,
             "is_up_and_down": is_up_and_down,
             "cohort_bid_pct": cohort_bid_pct,
@@ -1356,7 +1435,8 @@ def campaign_rows(raw: list[dict]) -> list[dict]:
             "last_over_budget_at": last_over_budget_at,
             "pct_time_in_budget": pct_time_in_budget,
             "suggestion_budget": suggestion_budget,
-            "off_amazon_settings": str(r.get("off_amazon_settings") or "").strip(),
+            "off_amazon_settings": off_amz_str,
+            "off_amazon_strategy": off_amz_strategy,
             "creative_asins": creative_asins,
             "is_shared_multi_asin_campaign": len(creative_asins) > 1,
             "spend": sp_val,
@@ -1621,22 +1701,37 @@ def load_xydc_ranks(src: Path) -> dict[str, dict]:
     for kw, item in data.items():
         if not isinstance(item, dict):
             continue
-        kw_clean = str(kw).lower().strip()
-        ranks_map[kw_clean] = {
-            "search_term": item.get("search_term") or kw_clean,
+        # BUGFIX-18 (CE-14): Strip U+FFFC / invisible unicode on load and deduplicate keeping higher traffic entry
+        kw_clean = v2p.strip_invisible_unicode(str(kw)).lower().strip()
+        if not kw_clean:
+            continue
+        tot_t = num(item.get("total_traffic"))
+        rec = {
+            "search_term": v2p.strip_invisible_unicode(str(item.get("search_term") or kw_clean)).strip() or kw_clean,
+            "search_term_zh": item.get("search_term_zh") or "",
+            "diff_state": item.get("diff_state") or "",
             "organic_rank": item.get("organic_rank"),
             "organic_page": item.get("organic_page"),
             "sp_rank": item.get("sp_rank"),
             "sp_page": item.get("sp_page"),
             "sb_rank": item.get("sb_rank"),
+            "sbv_rank": item.get("sbv_rank"),
+            "ac_rank": item.get("ac_rank"),
+            "oor_rank": item.get("oor_rank"),
+            "sor_rank": item.get("sor_rank"),
             "organic_traffic": num(item.get("organic_traffic")),
             "ad_traffic": num(item.get("ad_traffic")),
-            "total_traffic": num(item.get("total_traffic")),
+            "total_traffic": tot_t,
+            "organic_traffic_ratio": num(item.get("organic_traffic_ratio")),
+            "ad_traffic_ratio": num(item.get("ad_traffic_ratio")),
             "organic_rate": num(item.get("organic_rate")),
             "ad_rate": num(item.get("ad_rate")),
             "organic_growth": num(item.get("organic_growth")),
             "ad_growth": num(item.get("ad_growth")),
         }
+        prev = ranks_map.get(kw_clean)
+        if prev is None or tot_t > prev.get("total_traffic", 0.0):
+            ranks_map[kw_clean] = rec
     return ranks_map
 
 
@@ -2069,7 +2164,7 @@ def extract_ngrams(text: str) -> list[tuple[str, str]]:
     """Extract deduplicated 1-grams and 2-grams per query after cleaning and stopword removal.
 
     Returns list of unique (ngram, gram_type) preserving first-seen order so repeated tokens
-    in a single query (e.g. 'coffee grinder coffee') are NEVER double-counted!
+    in a single query (e.g. 'widget holder widget') are NEVER double-counted!
     """
     words = re.findall(r"[\w]+", (text or "").lower(), re.UNICODE)
     valid_words = [w for w in words if w not in STOP_WORDS and len(w) > 1 and not w.isdigit()]
@@ -2126,13 +2221,26 @@ def _extract_static_negative_text(r: dict, is_target: bool = False) -> tuple[str
         or r.get("expression_type")
         or ("negativeTarget" if is_target else "negativeExact")
     ).strip()
+    if mt in ("手动", "自动"):
+        mt = "negativeTarget" if is_target else "negativeExact"
     if is_target:
-        for fld in ("negative_text", "target_text", "asin", "target_value", "targeting_text", "expression", "resolved_expression", "name"):
+        # Check expression list first for explicit type (asinSameAs vs asinBrandSameAs)
+        raw_expr = r.get("expression")
+        if isinstance(raw_expr, list):
+            for sub in raw_expr:
+                if isinstance(sub, dict) and sub.get("value"):
+                    sv = str(sub.get("value")).strip()
+                    st = str(sub.get("type") or mt or "negativeTarget").strip()
+                    m_a = re.search(r"(b0[0-9a-z]{8})", sv, re.I)
+                    if m_a:
+                        return m_a.group(1).upper(), ("asinSameAs" if not st or st == "negativeTarget" else st)
+                    return sv, st
+        for fld in ("negative_text", "target_text", "exp_value", "exp_value_zh", "asin", "target_value", "targeting_text", "expression", "resolved_expression", "name"):
             val = r.get(fld)
             if isinstance(val, str) and val.strip() and val.strip() not in ("None", "null", "--"):
                 m_a = re.search(r"(b0[0-9a-z]{8})", val, re.I)
                 if m_a:
-                    return m_a.group(1).upper(), "asinSameAs"
+                    return m_a.group(1).upper(), ("asinSameAs" if mt in ("", "negativeTarget") else mt)
                 return val.strip(), mt or "negativeTarget"
             elif isinstance(val, list):
                 for sub in val:
@@ -2140,7 +2248,7 @@ def _extract_static_negative_text(r: dict, is_target: bool = False) -> tuple[str
                         sv = str(sub.get("value")).strip()
                         m_a = re.search(r"(b0[0-9a-z]{8})", sv, re.I)
                         if m_a:
-                            return m_a.group(1).upper(), "asinSameAs"
+                            return m_a.group(1).upper(), str(sub.get("type") or "asinSameAs")
                         return sv, str(sub.get("type") or mt or "negativeTarget")
     else:
         for fld in ("negative_text", "keyword_text", "negative_keyword", "targeting_text", "query", "text", "name"):
@@ -2150,6 +2258,289 @@ def _extract_static_negative_text(r: dict, is_target: bool = False) -> tuple[str
     return "", mt
 
 
+def _normalize_negative_scope(r: dict, fallback_label: str = "") -> tuple[str, str, str]:
+    """Normalize negative scope level from LingXing static/search-term/op-log rows.
+    Recognizes '活动层级'/'campaign' (ad_group_id in ('', '0', None)) vs '组层级'/'ad_group'.
+    Returns (scope_level, raw_level_label, clean_ad_group_id).
+    """
+    raw_lvl = str(
+        r.get("negative_level")
+        or r.get("scope_level")
+        or r.get("ng_level")
+        or fallback_label
+        or ""
+    ).strip()
+    lvl_low = raw_lvl.lower()
+    raw_ag = str(r.get("ad_group_id") or r.get("adGroupId") or "").strip()
+    ag_empty = raw_ag in ("", "0", "None", "null")
+
+    if "活动" in raw_lvl or lvl_low in ("campaign", "campaign_level"):
+        return "campaign", raw_lvl or "活动层级", ""
+    if "组" in raw_lvl or lvl_low in ("ad_group", "adgroup", "group"):
+        return "ad_group", raw_lvl or "组层级", "" if ag_empty else raw_ag
+    if ag_empty:
+        return "campaign", raw_lvl or "活动层级", ""
+    return "ad_group", raw_lvl or "组层级", raw_ag
+
+
+def _negative_applies_to_entity(neg_item: dict | None, target_ad_group_id: Any = None) -> bool:
+    """Return True if an active negative applies to a target keyword/search-term in `target_ad_group_id`.
+    - Campaign-level negatives ('活动层级'/'campaign' or ad_group_id='0') apply to ALL ad groups in the campaign.
+    - Ad-group-level negatives ('组层级'/'ad_group') match the exact `ad_group_id` when BOTH sides carry one;
+      when either side lacks `ad_group_id`, falls back safely to same-campaign matching.
+    """
+    if not isinstance(neg_item, dict):
+        return True
+    if neg_item.get("has_campaign_level"):
+        return True
+    scope_s = str(
+        neg_item.get("scope_level")
+        or neg_item.get("ng_level")
+        or neg_item.get("negative_level")
+        or ""
+    ).strip().lower()
+    if scope_s in ("campaign", "campaign_level", "活动层级", "活动级"):
+        return True
+    neg_ags: set[str] = set()
+    for ag_x in (neg_item.get("ad_group_ids") or []):
+        s = str(ag_x or "").strip()
+        if s not in ("", "0", "None", "null"):
+            neg_ags.add(s)
+    single_ag = str(neg_item.get("ad_group_id") or "").strip()
+    if single_ag not in ("", "0", "None", "null"):
+        neg_ags.add(single_ag)
+    tgt_ag = str(target_ad_group_id or "").strip()
+    if tgt_ag in ("0", "None", "null"):
+        tgt_ag = ""
+    if neg_ags and tgt_ag:
+        return tgt_ag in neg_ags
+    return True
+
+
+def _negative_blocks_keyword_in_scope(
+    neg_item: dict,
+    kw_text: str,
+    kw_ad_group_id: Any = None,
+) -> tuple[bool, bool]:
+    """Check whether `neg_item` blocks `kw_text` in `kw_ad_group_id`.
+    Returns (exact_blocked, phrase_blocked), respecting campaign-level vs ad-group-level scope.
+    """
+    q_txt = v2p.strip_invisible_unicode(str(neg_item.get("query") or "")).strip()
+    if not q_txt or not kw_text:
+        return False, False
+    q_canon = v2p.normalize_close_variant(q_txt)
+    kw_canon = v2p.normalize_close_variant(kw_text)
+    exact_match = bool(q_canon and kw_canon and q_canon == kw_canon)
+    phrase_match = v2p.is_phrase_negative_blocking_kw(q_txt, kw_text)
+
+    scoped_entries = neg_item.get("scoped_entries")
+    if isinstance(scoped_entries, list) and scoped_entries:
+        exact_hit = False
+        phrase_hit = False
+        for se in scoped_entries:
+            if not isinstance(se, dict):
+                continue
+            if not _negative_applies_to_entity(se, kw_ad_group_id):
+                continue
+            mt_s = str(se.get("neg_match_type") or se.get("match_type") or "").lower()
+            lbl_s = str(se.get("neg_status") or se.get("raw_label") or "")
+            is_ph = ("phrase" in mt_s) or ("词组" in lbl_s) or ("phrase" in lbl_s.lower())
+            if is_ph and phrase_match:
+                phrase_hit = True
+            elif not is_ph and exact_match:
+                exact_hit = True
+        return exact_hit, phrase_hit
+
+    if not _negative_applies_to_entity(neg_item, kw_ad_group_id):
+        return False, False
+    neg_status_s = str(neg_item.get("neg_status") or "")
+    neg_mt_s = str(neg_item.get("neg_match_type") or neg_item.get("match_type") or "").lower()
+    is_ph = ("词组" in neg_status_s) or ("phrase" in neg_status_s.lower()) or ("phrase" in neg_mt_s)
+    return (not is_ph and exact_match), (is_ph and phrase_match)
+
+
+def _parse_ad_op_logs_negatives(src: Path) -> list[dict]:
+    """Parse active negative additions from `sp_negative_op_logs.json` / `ad_op_logs.json` if present.
+    Replays chronological state per negative ID/key so archived/deleted/removed negatives are excluded.
+    """
+    raw_rows: list[dict] = []
+    for fname in ("sp_negative_op_logs.json", "ad_op_logs.json"):
+        fpath = Path(src) / fname
+        if fpath.exists():
+            for r in as_rows(load_json(fpath)):
+                if isinstance(r, dict):
+                    raw_rows.append(r)
+    if not raw_rows:
+        return []
+
+    neg_events: list[dict] = []
+    for r in raw_rows:
+        op_obj = str(r.get("operate_object") or "").strip().lower()
+        r_type = str(r.get("type") or "").strip().lower()
+        api_url = str(r.get("api_url") or "").strip()
+        if not (
+            "neg" in op_obj
+            or "neg" in r_type
+            or "否定" in api_url
+        ):
+            continue
+        if str(r.get("code") or "SUCCESS").strip().upper() not in ("", "SUCCESS", "1", "0", "200"):
+            continue
+        if str(r.get("campaigns_state") or "").strip().lower() in ("archived", "deleted"):
+            continue
+        neg_events.append(r)
+
+    if not neg_events:
+        return []
+
+    # Sort ascending by created_at so latest state wins
+    neg_events.sort(key=lambda x: str(x.get("created_at") or x.get("local_time") or ""))
+    latest_by_key: dict[str, dict] = {}
+    for r in neg_events:
+        kid = str(r.get("keywordId") or r.get("keyword_id") or "").strip()
+        tid = str(r.get("targetId") or r.get("target_id") or "").strip()
+        typeid = str(r.get("typeid") or "").strip()
+        eid = kid or tid or typeid
+        cid = str(r.get("campaignId") or r.get("campaign_id") or "").strip()
+        cname = str(r.get("campaigns_name") or r.get("campaign_name") or "").strip()
+        ag_id = str(r.get("adGroupId") or r.get("ad_group_id") or "").strip()
+        expr = v2p.strip_invisible_unicode(str(r.get("expression") or r.get("searchtext") or r.get("keyword_text") or "")).strip()
+        if not expr:
+            continue
+        k = eid or f"{cid or cname}:{ag_id}:{expr.lower()}"
+        latest_by_key[k] = r
+
+    active_rows: list[dict] = []
+    for r in latest_by_key.values():
+        method = str(r.get("method") or "").strip()
+        new_logs_blob = " ".join(str(x) for x in (r.get("new_logs") or [])).upper()
+        if method in ("删除", "归档", "移除") or any(tok in new_logs_blob for tok in ("ARCHIVED", "DELETED", "REMOVED", "PAUSED")):
+            continue
+        if method != "新增" and not any(tok in new_logs_blob for tok in ("CREATED", "ENABLED")):
+            continue
+        op_obj = str(r.get("operate_object") or "").strip().lower()
+        r_type = str(r.get("type") or "").strip().lower()
+        api_url = str(r.get("api_url") or "").strip()
+        ent_type = str(r.get("entity_type") or "").strip()
+        is_tg = ("target" in op_obj) or ("target" in r_type) or ("商品" in api_url) or ("商品" in ent_type) or ("投放" in api_url)
+        expr = v2p.strip_invisible_unicode(str(r.get("expression") or r.get("searchtext") or "")).strip()
+        if not expr:
+            continue
+        is_asin_expr = bool(re.search(r"b0[0-9a-z]{8}", expr, re.I))
+        if is_asin_expr:
+            is_tg = True
+        if "词组" in ent_type or "phrase" in ent_type.lower():
+            mt_norm = "negativePhrase"
+        elif is_tg:
+            mt_norm = "asinSameAs" if is_asin_expr else "negativeTarget"
+        else:
+            mt_norm = "negativeExact"
+        ag_raw = str(r.get("adGroupId") or r.get("ad_group_id") or "").strip()
+        is_camp_lvl = ("活动" in api_url and "广告组" not in api_url) or ("campaign" in op_obj) or (ag_raw in ("", "0", "None", "null"))
+        scope_lvl = "campaign" if is_camp_lvl else "ad_group"
+        kid = str(r.get("keywordId") or r.get("keyword_id") or (r.get("typeid") if not is_tg else "") or "").strip()
+        tid = str(r.get("targetId") or r.get("target_id") or (r.get("typeid") if is_tg else "") or "").strip()
+        active_rows.append({
+            "keyword_id": kid,
+            "target_id": tid,
+            "negative_id": tid if is_tg else kid,
+            "campaign_id": str(r.get("campaignId") or r.get("campaign_id") or "").strip(),
+            "campaign_name": str(r.get("campaigns_name") or r.get("campaign_name") or "").strip(),
+            "ad_group_id": "0" if scope_lvl == "campaign" else ag_raw,
+            "ad_group_name": str(r.get("ad_groups_name") or r.get("ad_group_name") or "").strip(),
+            "negative_level": "活动层级" if scope_lvl == "campaign" else "组层级",
+            "scope_level": scope_lvl,
+            "ng_level": scope_lvl,
+            "negative_text": expr,
+            "keyword_text": "" if is_tg else expr,
+            "target_text": expr if is_tg else "",
+            "match_type": mt_norm,
+            "negative_match_type": mt_norm,
+            "state": "enabled",
+            "created_at": str(r.get("created_at") or r.get("local_time") or ""),
+            "is_target": is_tg,
+            "source": "ad_op_logs",
+        })
+    return active_rows
+
+
+def evaluate_static_negatives_coverage(src: Path | None, meta: dict | None = None) -> dict[str, Any]:
+    """Evaluate honest coverage & truncation status for static negative profile list APIs.
+    - Never emits false `DATA_MISSING: SP_STATIC_NEGATIVES_READ_API` when live SP static API returned.
+    - Explicitly flags partial truncation (`truncated == True`) with actionable upgrade/supplement note.
+    """
+    sn_meta = (meta or {}).get("static_negatives_meta") if isinstance(meta, dict) else None
+    if not isinstance(sn_meta, dict) and src is not None:
+        disk_m = load_json(Path(src) / "static_negatives_meta.json")
+        if isinstance(disk_m, dict):
+            sn_meta = disk_m
+
+    if not isinstance(sn_meta, dict) or not sn_meta.get("tools"):
+        return {
+            "status": "DATA_MISSING",
+            "sp_api_available": False,
+            "any_truncated": False,
+            "truncated_tools": [],
+            "data_missing_flag": "DATA_MISSING: SP_STATIC_NEGATIVES_READ_API",
+            "note": (
+                "DATA_MISSING: SP_STATIC_NEGATIVES_READ_API（历史快照或静态否定只读接口未运行，"
+                "仅基于 search_terms.json 与操作日志推断活跃否定，零曝光静态否定可能不可见）"
+            ),
+            "tools": {},
+        }
+
+    sp_api_ok = bool(sn_meta.get("sp_api_available"))
+    any_trunc = bool(sn_meta.get("any_truncated"))
+    trunc_tools = [str(x) for x in (sn_meta.get("truncated_tools") or [])]
+    tools_d = sn_meta.get("tools") if isinstance(sn_meta.get("tools"), dict) else {}
+
+    if not sp_api_ok:
+        return {
+            "status": "DATA_MISSING",
+            "sp_api_available": False,
+            "any_truncated": any_trunc,
+            "truncated_tools": trunc_tools,
+            "data_missing_flag": "DATA_MISSING: SP_STATIC_NEGATIVES_READ_API",
+            "note": str(sn_meta.get("coverage_note") or "DATA_MISSING: SP_STATIC_NEGATIVES_READ_API（SP静态否定接口调用降级）"),
+            "tools": tools_d,
+        }
+
+    if any_trunc:
+        trunc_details = []
+        for tid in trunc_tools:
+            tm = tools_d.get(tid) if isinstance(tools_d.get(tid), dict) else {}
+            trunc_details.append(
+                f"{tid}(拉回={tm.get('fetched_raw_rows', 0)}/recordsFiltered={tm.get('recordsFiltered_max', tm.get('recordsFiltered', 0))}, "
+                f"pagination={tm.get('schema_has_pagination', False)})"
+            )
+        note = str(sn_meta.get("coverage_note") or "")
+        if not note:
+            note = (
+                f"静态否定接口已接通但存在部分截断: {'; '.join(trunc_details)}；"
+                f"当前已通过活动级拉取+在投词定向反查+search_terms.json 补齐，请勿声称 100% 全量，"
+                f"待领星开放 page/length 或 campaign_id 筛选后自动全量翻页。"
+            )
+        return {
+            "status": "PARTIAL_TRUNCATED",
+            "sp_api_available": True,
+            "any_truncated": True,
+            "truncated_tools": trunc_tools,
+            "data_missing_flag": None,
+            "note": note,
+            "tools": tools_d,
+        }
+
+    return {
+        "status": "COMPLETE",
+        "sp_api_available": True,
+        "any_truncated": False,
+        "truncated_tools": [],
+        "data_missing_flag": None,
+        "note": str(sn_meta.get("coverage_note") or "全量静态否定接口返回完整且未截断（SP/SB/SD 实时覆盖）。"),
+        "tools": tools_d,
+    }
+
+
 def extract_active_negatives(
     sts: list[dict],
     src: Path | None = None,
@@ -2157,74 +2548,243 @@ def extract_active_negatives(
     asin_campaigns: set[str] | None = None,
     known_negatives_out: set[str] | None = None,
 ) -> tuple[dict[tuple[str, str], dict], set[tuple[str, str]], set[str]]:
-    """Extract all active negative search term records from search_terms report AND static negative JSON libraries
-    (sp_negative_keywords.json, sp_negative_targets.json, hsa_negative_keywords.json, hsa_negative_targets.json).
-    Gracefully compatible when new JSON files are absent in legacy bundles.
+    """Extract & merge all active negative records from search_terms.json (`st_negatives[]`/`kw_negatives[]`),
+    all 5 static negative JSON files (`sp_negative_keywords.json`, `sp_negative_targets.json`,
+    `hsa_negative_keywords.json`, `hsa_negative_targets.json`, `sd_negative_targets.json`),
+    and active read-only operation logs (`sp_negative_op_logs.json` / `ad_op_logs.json`).
+    Preserves real `keyword_id`/`target_id`, `negative_level` (campaign vs ad_group), `ad_group_id`,
+    `created_at`, and `source`, while staying 100% compatible with legacy bundles.
     """
-    active_neg_dict = {}
-    active_neg_camp_pairs = set()
-    all_neg_queries = set()
+    active_neg_dict: dict[tuple[str, str], dict] = {}
+    active_neg_camp_pairs: set[tuple[str, str]] = set()
+    all_neg_queries: set[str] = set()
 
-    for r in sts:
-        if skip_total(r):
-            continue
-        st_neg = r.get("st_negative")
-        kw_neg = r.get("kw_negative")
-        neg_val = str(st_neg or kw_neg or "").strip()
-        if not neg_val or neg_val in ("--", "0", "null", "None"):
-            continue
-
-        c_name = r.get("campaign_name") or ""
-        q = (r.get("query") or "").strip()
-        if not q or not c_name:
-            continue
-
-        ql = q.lower()
-        cl = c_name.lower()
+    def _merge_entry(
+        c_name: str,
+        q: str,
+        neg_val: str,
+        neg_mt_norm: str,
+        neg_ids: list[str],
+        scope_lvl: str,
+        raw_lvl_lbl: str,
+        ag_clean: str,
+        target_text: str,
+        spend: float,
+        sales: float,
+        orders: int,
+        clicks: int,
+        source_tag: str,
+        keyword_id: str = "",
+        target_id: str = "",
+        created_at: str = "",
+        match_type_raw: str = "",
+        add_metrics: bool = False,
+    ) -> None:
+        ql = q.lower().strip()
+        cl = c_name.lower().strip()
         key = (c_name, ql)
         active_neg_camp_pairs.add((cl, ql))
         all_neg_queries.add(ql)
 
-        spend = num(r.get("spends"))
-        sales = num(r.get("sales"))
-        orders = int(num(r.get("orders")))
-        clicks = int(num(r.get("clicks")))
+        is_camp_scope = (scope_lvl == "campaign")
+        scoped_rec = {
+            "scope_level": scope_lvl,
+            "negative_level": raw_lvl_lbl,
+            "has_campaign_level": is_camp_scope,
+            "ad_group_id": "" if is_camp_scope else ag_clean,
+            "ad_group_ids": [] if (is_camp_scope or not ag_clean) else [ag_clean],
+            "neg_match_type": neg_mt_norm,
+            "neg_status": neg_val,
+            "negative_ids": list(neg_ids),
+            "source": source_tag,
+            "created_at": created_at,
+        }
 
         if key not in active_neg_dict:
             active_neg_dict[key] = {
                 "campaign": c_name,
                 "query": q,
                 "neg_status": neg_val,
-                "match_type": r.get("match_type") or r.get("target_match_type") or "",
-                "target_text": r.get("keyword_text") or r.get("target_text") or "",
+                "neg_match_type": neg_mt_norm,
+                "negative_ids": list(neg_ids),
+                "keyword_id": keyword_id,
+                "target_id": target_id,
+                "negative_level": raw_lvl_lbl,
+                "ng_level": scope_lvl,
+                "scope_level": scope_lvl,
+                "has_campaign_level": is_camp_scope,
+                "ad_group_id": "0" if is_camp_scope else ag_clean,
+                "ad_group_ids": [] if (is_camp_scope or not ag_clean) else [ag_clean],
+                "created_at": created_at,
+                "source": source_tag,
+                "sources": [source_tag] if source_tag else [],
+                "scoped_entries": [scoped_rec],
+                "match_type": match_type_raw or neg_mt_norm,
+                "target_text": target_text,
                 "spend": spend,
                 "sales": sales,
                 "orders": orders,
                 "clicks": clicks,
             }
-        else:
-            active_neg_dict[key]["spend"] += spend
-            active_neg_dict[key]["sales"] += sales
-            active_neg_dict[key]["orders"] += orders
-            active_neg_dict[key]["clicks"] += clicks
+            return
 
-    # Item 10: Merge static negative keyword & target files fetched by fetch_ads_bundle.py
+        rec = active_neg_dict[key]
+        if add_metrics:
+            rec["spend"] += spend
+            rec["sales"] += sales
+            rec["orders"] += orders
+            rec["clicks"] += clicks
+        else:
+            if spend > rec["spend"]:
+                rec["spend"] = spend
+            if sales > rec["sales"]:
+                rec["sales"] = sales
+            if orders > rec["orders"]:
+                rec["orders"] = orders
+            if clicks > rec["clicks"]:
+                rec["clicks"] = clicks
+
+        if neg_mt_norm == "negativePhrase":
+            rec["neg_match_type"] = "negativePhrase"
+            if "词组" not in str(rec.get("neg_status") or "") and "phrase" not in str(rec.get("neg_status") or "").lower():
+                rec["neg_status"] = neg_val
+        for xid in neg_ids:
+            if xid and xid not in rec.setdefault("negative_ids", []):
+                rec["negative_ids"].append(xid)
+        if keyword_id and not rec.get("keyword_id"):
+            rec["keyword_id"] = keyword_id
+        if target_id and not rec.get("target_id"):
+            rec["target_id"] = target_id
+        if created_at and (not rec.get("created_at") or created_at < str(rec.get("created_at"))):
+            rec["created_at"] = created_at
+        if is_camp_scope:
+            rec["has_campaign_level"] = True
+            rec["scope_level"] = "campaign"
+            rec["ng_level"] = "campaign"
+            rec["negative_level"] = raw_lvl_lbl or "活动层级"
+            rec["ad_group_id"] = "0"
+        elif ag_clean:
+            if ag_clean not in rec.setdefault("ad_group_ids", []):
+                rec["ad_group_ids"].append(ag_clean)
+            if not rec.get("has_campaign_level") and not rec.get("ad_group_id"):
+                rec["ad_group_id"] = ag_clean
+        if source_tag and source_tag not in rec.setdefault("sources", []):
+            rec["sources"].append(source_tag)
+            rec["source"] = "+".join(rec["sources"])
+
+        # Deduplicate scoped_entries by (scope_level, ad_group_id, neg_match_type)
+        se_sig = (scope_lvl, "" if is_camp_scope else ag_clean, neg_mt_norm)
+        existing_se = None
+        for se in rec.setdefault("scoped_entries", []):
+            if (se.get("scope_level"), se.get("ad_group_id"), se.get("neg_match_type")) == se_sig:
+                existing_se = se
+                break
+        if existing_se is None:
+            rec["scoped_entries"].append(scoped_rec)
+        else:
+            for xid in neg_ids:
+                if xid and xid not in existing_se.setdefault("negative_ids", []):
+                    existing_se["negative_ids"].append(xid)
+            if created_at and not existing_se.get("created_at"):
+                existing_se["created_at"] = created_at
+
+    for r in sts:
+        if skip_total(r):
+            continue
+        st_neg = r.get("st_negative")
+        kw_neg = r.get("kw_negative")
+        struct_negs = []
+        for sk_n in ("st_negatives", "kw_negatives"):
+            sv_n = r.get(sk_n)
+            if isinstance(sv_n, list):
+                struct_negs.extend(x for x in sv_n if isinstance(x, dict))
+        neg_val = str(st_neg or kw_neg or "").strip()
+        if (not neg_val or neg_val in ("--", "0", "null", "None")) and not struct_negs:
+            continue
+
+        # MCP-1 + BUGFIX-11: Extract structured negative_ids, ng_level & normalized neg_match_type from st_negatives[]/kw_negatives[]
+        neg_ids: list[str] = []
+        neg_levels: list[str] = []
+        neg_mt_norm = ""
+        for sn in struct_negs:
+            r_ids = sn.get("negative_id")
+            if isinstance(r_ids, list):
+                for xid in r_ids:
+                    if str(xid).strip() and str(xid).strip() not in neg_ids:
+                        neg_ids.append(str(xid).strip())
+            elif r_ids is not None and str(r_ids).strip() and str(r_ids).strip() not in neg_ids:
+                neg_ids.append(str(r_ids).strip())
+            nl = str(sn.get("ng_level") or "").strip().lower()
+            if nl and nl not in neg_levels:
+                neg_levels.append(nl)
+            smt = str(sn.get("match_type") or "").lower()
+            if "词组" in smt or "phrase" in smt:
+                neg_mt_norm = "negativePhrase"
+            elif ("精准" in smt or "精确" in smt or "exact" in smt) and not neg_mt_norm:
+                neg_mt_norm = "negativeExact"
+            elif ("商品" in smt or "target" in smt) and not neg_mt_norm:
+                neg_mt_norm = "negativeTarget"
+        if not neg_mt_norm:
+            nv_low = neg_val.lower()
+            if "词组" in nv_low or "phrase" in nv_low:
+                neg_mt_norm = "negativePhrase"
+            elif "商品" in nv_low or "target" in nv_low:
+                neg_mt_norm = "negativeTarget"
+            else:
+                neg_mt_norm = "negativeExact"
+        if not neg_val and struct_negs:
+            neg_val = str(struct_negs[0].get("match_type") or neg_mt_norm)
+
+        c_name = r.get("campaign_name") or ""
+        q = (r.get("query") or "").strip()
+        if not q or not c_name:
+            continue
+
+        lvl_hint = neg_levels[0] if neg_levels else neg_val
+        scope_lvl, raw_lvl_lbl, ag_clean = _normalize_negative_scope(
+            {"negative_level": lvl_hint, "ad_group_id": r.get("ad_group_id")},
+            fallback_label=neg_val,
+        )
+        _merge_entry(
+            c_name=c_name,
+            q=q,
+            neg_val=neg_val,
+            neg_mt_norm=neg_mt_norm,
+            neg_ids=neg_ids,
+            scope_lvl=scope_lvl,
+            raw_lvl_lbl=raw_lvl_lbl,
+            ag_clean=ag_clean,
+            target_text=r.get("keyword_text") or r.get("target_text") or "",
+            spend=num(r.get("spends")),
+            sales=num(r.get("sales")),
+            orders=int(num(r.get("orders"))),
+            clicks=int(num(r.get("clicks"))),
+            source_tag="search_terms_structured",
+            keyword_id=(neg_ids[0] if neg_ids and neg_mt_norm != "negativeTarget" else ""),
+            target_id=(neg_ids[0] if neg_ids and neg_mt_norm == "negativeTarget" else ""),
+            match_type_raw=r.get("match_type") or r.get("target_match_type") or "",
+            add_metrics=True,
+        )
+
+    # Merge all 5 static negative JSON files + active operation logs
     if src is not None and Path(src).exists():
         camp_by_id = {
-            str(c.get("id")).strip(): str(c.get("name") or "").strip()
+            str(c.get("id") or c.get("campaign_id") or "").strip(): str(c.get("name") or c.get("campaign_name") or "").strip()
             for c in (camps or [])
-            if c.get("id") is not None and c.get("name")
+            if (c.get("id") is not None or c.get("campaign_id") is not None) and (c.get("name") or c.get("campaign_name"))
         }
         static_sources = (
             ("sp_negative_keywords.json", False, "SP静态否定词"),
             ("sp_negative_targets.json", True, "SP静态否定商品"),
-            ("hsa_negative_keywords.json", False, "HSA静态否定词"),
-            ("hsa_negative_targets.json", True, "HSA静态否定商品"),
+            ("hsa_negative_keywords.json", False, "SB静态否定词"),
+            ("hsa_negative_targets.json", True, "SB静态否定商品"),
+            ("sd_negative_targets.json", True, "SD静态否定商品"),
         )
         for fname, is_tg, label_prefix in static_sources:
             fpath = Path(src) / fname
             if not fpath.exists():
                 continue
+            is_brand_or_sd = fname.startswith(("hsa_", "sd_"))
             for r in as_rows(load_json(fpath)):
                 if not isinstance(r, dict):
                     continue
@@ -2233,34 +2793,97 @@ def extract_active_negatives(
                     continue
                 cid = str(r.get("campaign_id") or "").strip()
                 c_name = str(r.get("campaign_name") or camp_by_id.get(cid) or "").strip()
-                if asin_campaigns and c_name and c_name not in asin_campaigns and not fname.startswith("hsa_"):
+                if asin_campaigns and c_name and c_name not in asin_campaigns and not is_brand_or_sd:
                     continue
                 neg_txt, neg_mt = _extract_static_negative_text(r, is_target=is_tg)
                 if not neg_txt:
                     continue
                 ql = neg_txt.lower().strip()
                 if not c_name:
-                    c_name = "Portfolio_HSA_Shared" if fname.startswith("hsa_") else "Portfolio_SP_Static"
-                cl = c_name.lower()
-                active_neg_camp_pairs.add((cl, ql))
-                all_neg_queries.add(ql)
-                if known_negatives_out is not None and ("phrase" in neg_mt.lower() or c_name.startswith("Portfolio_")):
+                    if fname.startswith("sd_"):
+                        c_name = "Portfolio_SD_Static"
+                    elif fname.startswith("hsa_"):
+                        c_name = "Portfolio_HSA_Shared"
+                    else:
+                        c_name = "Portfolio_SP_Static"
+                scope_lvl, raw_lvl_lbl, ag_clean = _normalize_negative_scope(r)
+                if known_negatives_out is not None and (
+                    ("phrase" in neg_mt.lower() and scope_lvl == "campaign")
+                    or c_name.startswith("Portfolio_")
+                ):
                     known_negatives_out.add(ql)
-                key = (c_name, ql)
-                scope_lbl = "活动级" if not r.get("ad_group_id") or str(r.get("ad_group_id")) in ("0", "None", "") else "广告组级"
+                scope_lbl = "活动级" if scope_lvl == "campaign" else "广告组级"
                 status_desc = f"{label_prefix}({scope_lbl}:{neg_mt})"
-                if key not in active_neg_dict:
-                    active_neg_dict[key] = {
-                        "campaign": c_name,
-                        "query": neg_txt,
-                        "neg_status": status_desc,
-                        "match_type": neg_mt,
-                        "target_text": str(r.get("ad_group_name") or scope_lbl),
-                        "spend": num(r.get("spends") or r.get("spend") or r.get("cost")),
-                        "sales": num(r.get("sales")),
-                        "orders": int(num(r.get("orders"))),
-                        "clicks": int(num(r.get("clicks"))),
-                    }
+
+                kid = str(r.get("keyword_id") or (r.get("negative_id") if not is_tg else "") or "").strip()
+                tid = str(r.get("target_id") or (r.get("negative_id") if is_tg else "") or "").strip()
+                n_ids: list[str] = []
+                for cand_id in [kid, tid, str(r.get("negative_id") or "").strip()] + [str(x).strip() for x in (r.get("negative_ids") or [])]:
+                    if cand_id and cand_id not in n_ids:
+                        n_ids.append(cand_id)
+
+                _merge_entry(
+                    c_name=c_name,
+                    q=neg_txt,
+                    neg_val=status_desc,
+                    neg_mt_norm=neg_mt,
+                    neg_ids=n_ids,
+                    scope_lvl=scope_lvl,
+                    raw_lvl_lbl=raw_lvl_lbl,
+                    ag_clean=ag_clean,
+                    target_text=str(r.get("ad_group_name") or scope_lbl),
+                    spend=num(r.get("spends") or r.get("spend") or r.get("cost")),
+                    sales=num(r.get("sales")),
+                    orders=int(num(r.get("orders"))),
+                    clicks=int(num(r.get("clicks"))),
+                    source_tag=str(r.get("source") or fname.replace(".json", "")),
+                    keyword_id=kid,
+                    target_id=tid,
+                    created_at=str(r.get("created_at") or ""),
+                    match_type_raw=neg_mt,
+                    add_metrics=False,
+                )
+
+        # Merge active negative additions from operation logs (`sp_negative_op_logs.json` / `ad_op_logs.json`)
+        for r_op in _parse_ad_op_logs_negatives(Path(src)):
+            cid = str(r_op.get("campaign_id") or "").strip()
+            c_name = str(r_op.get("campaign_name") or camp_by_id.get(cid) or "").strip()
+            if not c_name:
+                continue
+            if asin_campaigns and c_name not in asin_campaigns:
+                continue
+            is_tg = bool(r_op.get("is_target"))
+            neg_txt, neg_mt = _extract_static_negative_text(r_op, is_target=is_tg)
+            if not neg_txt:
+                continue
+            scope_lvl, raw_lvl_lbl, ag_clean = _normalize_negative_scope(r_op)
+            scope_lbl = "活动级" if scope_lvl == "campaign" else "广告组级"
+            lbl_prefix = "SP操作日志否定商品" if is_tg else "SP操作日志否定词"
+            status_desc = f"{lbl_prefix}({scope_lbl}:{neg_mt})"
+            kid = str(r_op.get("keyword_id") or "").strip()
+            tid = str(r_op.get("target_id") or "").strip()
+            n_ids = [x for x in (kid, tid) if x]
+            _merge_entry(
+                c_name=c_name,
+                q=neg_txt,
+                neg_val=status_desc,
+                neg_mt_norm=neg_mt,
+                neg_ids=n_ids,
+                scope_lvl=scope_lvl,
+                raw_lvl_lbl=raw_lvl_lbl,
+                ag_clean=ag_clean,
+                target_text=str(r_op.get("ad_group_name") or scope_lbl),
+                spend=0.0,
+                sales=0.0,
+                orders=0,
+                clicks=0,
+                source_tag="ad_op_logs",
+                keyword_id=kid,
+                target_id=tid,
+                created_at=str(r_op.get("created_at") or ""),
+                match_type_raw=neg_mt,
+                add_metrics=False,
+            )
 
     return active_neg_dict, active_neg_camp_pairs, all_neg_queries
 
@@ -2640,9 +3263,10 @@ def audit_active_negatives(
     harvest_camp = find_exact_harvest_campaign(camps or [], kws or [])
     camp_lookup = {c.get("name") or c.get("campaign_name"): c for c in (camps or [])}
 
-    # Build portfolio-wide keyword targeting lookup (both literal and close-variant canonical)
+    # Build portfolio-wide keyword targeting lookup (both literal, close-variant canonical, and by-campaign enabled list)
     targeted_map = defaultdict(list)
     targeted_canon_map = defaultdict(list)
+    enabled_by_camp_map = defaultdict(list)
     if kws:
         for k in kws:
             txt = v2p.strip_invisible_unicode(k.get("keyword_text") or k.get("targeting_text") or "").strip().lower()
@@ -2651,6 +3275,7 @@ def audit_active_negatives(
             eff_bid, _ = resolve_effective_entity_bid(k, group_bid_lookup, camp_group_bid_lookup, fallback=0.35)
             entry_t = {
                 "campaign": k.get("campaign_name") or "",
+                "ad_group_id": str(k.get("ad_group_id") or "").strip(),
                 "match": k.get("match_type") or "exact",
                 "text": txt,
                 "state": (k.get("state") or "").lower(),
@@ -2664,6 +3289,8 @@ def audit_active_negatives(
             canon_t = v2p.normalize_close_variant(txt)
             if canon_t:
                 targeted_canon_map[canon_t].append(entry_t)
+            if entry_t["state"] == "enabled" and entry_t["campaign"] and str(entry_t["match"]).lower() in ("exact", "phrase", "broad"):
+                enabled_by_camp_map[entry_t["campaign"]].append(entry_t)
 
     for (c_name, ql), item in sorted(active_neg_dict.items(), key=lambda kv: -kv[1]["spend"]):
         q = v2p.strip_invisible_unicode(item["query"]).strip()
@@ -2712,6 +3339,7 @@ def audit_active_negatives(
                 and camp_state_cur == "enabled"
                 and t["campaign"] == c_name
                 and str(t["match"]).lower() == "exact"
+                and _negative_applies_to_entity(item, t.get("ad_group_id"))
             ]
             enabled_same_any = [
                 t for t in targets
@@ -2719,34 +3347,76 @@ def audit_active_negatives(
                 and camp_state_cur == "enabled"
                 and t["campaign"] == c_name
                 and str(t["match"]).lower() in ("exact", "phrase", "broad")
+                and _negative_applies_to_entity(item, t.get("ad_group_id"))
             ]
             enabled_other = [t for t in targets if t["state"] == "enabled" and t["campaign"] != c_name]
             paused_other = [t for t in targets if t["state"] != "enabled" and t["campaign"] != c_name]
 
-            # BUGFIX-1 Case 0: Active Negative in the SAME campaign self-blocks an enabled keyword!
-            # - Always fatal if same campaign has an enabled Exact keyword matching q_canon (kills Exact impressions to 0).
-            # - For Broad/Phrase keywords in c_name, self-blocking ONLY if NO other enabled Exact campaign owns q_canon
-            #   (if another Exact campaign owns q_canon, Negative_Exact in Broad is intentional Stage-2 migration isolation!).
-            is_self_blocking_same_camp = bool(enabled_same_exact) or bool(enabled_same_any and not enabled_other)
+            # BUGFIX-1 + BUGFIX-11 (N2) + v2.2.1 Level Semantics:
+            # - Campaign-level negative ('活动层级'/'campaign', ad_group_id='0') blocks ALL ad groups in c_name!
+            # - Ad-group-level negative ('组层级'/'ad_group') matches same ad_group_id (fallback same campaign if ad_group_id absent).
+            # - If active negative is Negative_Phrase ("词组否定" / negativePhrase), scan ALL scoped enabled exact/phrase/broad
+            #   keywords in c_name via token-subset containment (v2p.is_phrase_negative_blocking_kw) and NEVER exempt via enabled_other!
+            # - If active negative is Negative_Exact, always fatal when scoped same campaign has enabled Exact matching q_canon,
+            #   or scoped enabled Broad/Phrase in c_name with no other enabled Exact destination campaign.
+            neg_status_s = str(item.get("neg_status") or "")
+            phrase_blocked_same_camp = []
+            exact_blocked_same_exact = []
+            exact_blocked_same_any = []
+            if camp_state_cur == "enabled":
+                for t_cand in enabled_by_camp_map.get(c_name, []):
+                    ex_blk, ph_blk = _negative_blocks_keyword_in_scope(item, t_cand["text"], t_cand.get("ad_group_id"))
+                    if ph_blk:
+                        phrase_blocked_same_camp.append(t_cand)
+                    elif ex_blk:
+                        exact_blocked_same_any.append(t_cand)
+                        if str(t_cand["match"]).lower() == "exact":
+                            exact_blocked_same_exact.append(t_cand)
+
+            eff_same_exact = exact_blocked_same_exact or [
+                t for t in enabled_same_exact
+                if _negative_blocks_keyword_in_scope(item, t["text"], t.get("ad_group_id"))[0]
+            ]
+            eff_same_any = exact_blocked_same_any or [
+                t for t in enabled_same_any
+                if _negative_blocks_keyword_in_scope(item, t["text"], t.get("ad_group_id"))[0]
+            ]
+
+            is_self_blocking_same_camp = bool(phrase_blocked_same_camp) or bool(eff_same_exact) or bool(eff_same_any and not enabled_other)
             if is_self_blocking_same_camp:
-                blocked_list = enabled_same_exact or enabled_same_any
+                blocked_list = phrase_blocked_same_camp or eff_same_exact or eff_same_any
                 blocked_desc = "; ".join([f"'{t['text']}'[{t['match']}, bid=${t['bid']:.2f}, 30d={t['orders']}单]" for t in blocked_list[:3]])
+                neg_ids_list = item.get("negative_ids") or []
+                neg_id_tag = f", negative_id={','.join(str(x) for x in neg_ids_list[:3])}" if neg_ids_list else ""
+                scope_tag = "活动级" if (item.get("has_campaign_level") or str(item.get("scope_level") or "").lower() == "campaign") else "广告组级"
                 audit_status = "SELF_BLOCKING_NEGATIVE"
                 recom_action = "Remove_Negative"
-                recom_val = f"立即在活动 {c_name} 移除精准否定 '{q}' (解封同活动在投词)"
-                detail_reason = (
-                    f"[P0紧急自锁警报·单复数/标点近义精确否定误杀] 亚马逊 Exact 与 Negative Exact 对单复数及标点近义词视为同一词组！"
-                    f"活动 {c_name} 中已生效的否定词 '{q}' ({item.get('neg_status')}) 与同活动在投关键词 {blocked_desc} 规范等价，"
-                    f"直接导致在投关键词曝光被锁死归零，必须立即移除该否定词解封流量！"
-                )
+                if phrase_blocked_same_camp:
+                    rem_mt = "negativePhrase"
+                    recom_val = f"立即在活动 {c_name} 移除{scope_tag}词组否定 '{q}' (解封同活动在投词)"
+                    detail_reason = (
+                        f"[P0紧急自锁警报·词组否定词元子集误杀(N2)] 亚马逊 Negative Phrase 对单复数及词元子集全部阻断！"
+                        f"活动 {c_name} 中已生效的{scope_tag}词组否定 '{q}' ({neg_status_s}{neg_id_tag}) 正在压制同活动在投关键词 {blocked_desc}，"
+                        f"直接截杀在投词曝光与转化（即使其他精准仓有投也严禁用词组否定误伤同组活跃词），必须立即移除该词组否定！"
+                    )
+                    rec_val_bulk = f"移除词组否定 '{q}' (Remove Negative Phrase)"
+                else:
+                    rem_mt = "negativeExact"
+                    recom_val = f"立即在活动 {c_name} 移除{scope_tag}精准否定 '{q}' (解封同活动在投词)"
+                    detail_reason = (
+                        f"[P0紧急自锁警报·单复数/标点近义精确否定误杀] 亚马逊 Exact 与 Negative Exact 对单复数及标点近义词视为同一词组！"
+                        f"活动 {c_name} 中已生效的{scope_tag}否定词 '{q}' ({neg_status_s}{neg_id_tag}) 与同活动在投关键词 {blocked_desc} 规范等价，"
+                        f"直接导致在投关键词曝光被锁死归零，必须立即移除该否定词解封流量！"
+                    )
+                    rec_val_bulk = f"移除否定词 '{q}' (Remove Negative Exact)"
                 unnegative_adjustments.append({
                     "action_type": "Remove_Negative",
                     "campaign": c_name,
                     "target_entity": q,
-                    "match_type": "negativeExact",
+                    "match_type": rem_mt,
                     "is_p0": True,
-                    "current_value": f"活动 {c_name} 生效否定 '{q}' ({item.get('neg_status')}) 自锁同活动在投词 {blocked_desc}",
-                    "recommended_value": f"移除否定词 '{q}' (Remove Negative Exact)",
+                    "current_value": f"活动 {c_name} 生效{scope_tag}否定 '{q}' ({neg_status_s}{neg_id_tag}) 自锁同活动在投词 {blocked_desc}",
+                    "recommended_value": rec_val_bulk,
                     "reason": detail_reason,
                 })
 
@@ -3199,6 +3869,7 @@ def _record_change(
     active_cooldowns: list[dict],
     locked_campaigns: set[str],
     entity_baseline_dict: dict | None = None,
+    bid_basis: str | None = None,
 ) -> None:
     """Log one control-variable change: diff line, entity/campaign cooldown lock, and ledger seed row."""
     now_iso = now.isoformat()
@@ -3224,7 +3895,7 @@ def _record_change(
 
     base_metrics = entity_baseline_dict or _campaign_baseline(camp_lookup.get(campaign))
 
-    new_diff_items.append({
+    diff_row = {
         "id": f"ADJ-{now.strftime('%Y%m%d%H%M%S')}-{len(new_diff_items) + 1:02d}",
         "change_date": now.strftime("%Y-%m-%d"),
         "changed_at": now_iso,
@@ -3237,7 +3908,10 @@ def _record_change(
         "new_val": render(new_val),
         **base_metrics,
         "detail": msg,
-    })
+    }
+    if bid_basis:
+        diff_row["bid_basis"] = bid_basis
+    new_diff_items.append(diff_row)
 
 
 def _snapshot_campaigns(camps: list[dict]) -> dict[str, dict]:
@@ -3263,6 +3937,17 @@ def _snapshot_campaigns(camps: list[dict]) -> dict[str, dict]:
     return out
 
 
+def _entity_priority_score(row: dict) -> tuple[int, float, float]:
+    """BUGFIX-10 (N1): Strict priority ordering for multi-ad-group entity deduplication:
+    enabled state ALWAYS beats paused/archived, then higher spend, then higher impressions.
+    """
+    st = str(row.get("state") or "").lower().strip()
+    is_en = 1 if st == "enabled" else 0
+    sp = num(row.get("spends") if row.get("spends") is not None else (row.get("spend") or row.get("cost")))
+    im = num(row.get("impressions") if row.get("impressions") is not None else row.get("imp"))
+    return (is_en, sp, im)
+
+
 def _snapshot_keywords(
     kws: list[dict],
     kws_3d: list[dict] | None = None,
@@ -3270,23 +3955,39 @@ def _snapshot_keywords(
     group_bid_lookup: dict | None = None,
     camp_group_bid_lookup: dict | None = None,
 ) -> dict[str, dict]:
-    k3_map = {}
+    # BUGFIX-10 (N1): Index cross-window rows by keyword_id first AND enforce enabled > spend > impressions priority!
+    k3_by_id: dict[str, dict] = {}
+    k3_map: dict[tuple[str, str, str], dict] = {}
     for k in (kws_3d or []):
+        kid = str(k.get("keyword_id") or "").strip()
+        if kid and kid not in ("0", "None"):
+            if kid not in k3_by_id or _entity_priority_score(k) > _entity_priority_score(k3_by_id[kid]):
+                k3_by_id[kid] = k
         c = k.get("campaign_name") or ""
         m = (k.get("match_type") or "").lower().strip()
         t = (k.get("keyword_text") or "").lower().strip()
         if t:
-            k3_map[(c, m, t)] = k
+            mk = (c, m, t)
+            if mk not in k3_map or _entity_priority_score(k) > _entity_priority_score(k3_map[mk]):
+                k3_map[mk] = k
 
-    k7_map = {}
+    k7_by_id: dict[str, dict] = {}
+    k7_map: dict[tuple[str, str, str], dict] = {}
     for k in (kws_7d or []):
+        kid = str(k.get("keyword_id") or "").strip()
+        if kid and kid not in ("0", "None"):
+            if kid not in k7_by_id or _entity_priority_score(k) > _entity_priority_score(k7_by_id[kid]):
+                k7_by_id[kid] = k
         c = k.get("campaign_name") or ""
         m = (k.get("match_type") or "").lower().strip()
         t = (k.get("keyword_text") or "").lower().strip()
         if t:
-            k7_map[(c, m, t)] = k
+            mk = (c, m, t)
+            if mk not in k7_map or _entity_priority_score(k) > _entity_priority_score(k7_map[mk]):
+                k7_map[mk] = k
 
-    out = {}
+    out: dict[str, dict] = {}
+    out_scores: dict[str, tuple[int, float, float]] = {}
     for k in kws:
         text = k.get("keyword_text") or ""
         if not text:
@@ -3294,8 +3995,10 @@ def _snapshot_keywords(
         c_name = k.get("campaign_name") or ""
         match = (k.get("match_type") or "").lower().strip()
         clean_t = text.lower().strip()
-        k3 = k3_map.get((c_name, match, clean_t), {})
-        k7 = k7_map.get((c_name, match, clean_t), {})
+        kid = str(k.get("keyword_id") or "").strip()
+        ag_id = str(k.get("ad_group_id") or "").strip()
+        k3 = (k3_by_id.get(kid) if kid and kid not in ("0", "None") else None) or k3_map.get((c_name, match, clean_t), {})
+        k7 = (k7_by_id.get(kid) if kid and kid not in ("0", "None") else None) or k7_map.get((c_name, match, clean_t), {})
 
         eff_bid, is_inh, instant_bid = resolve_multi_window_entity_bid(
             k, k7, k3, group_bid_lookup, camp_group_bid_lookup, fallback=0.35
@@ -3313,9 +4016,16 @@ def _snapshot_keywords(
         ord_3d = int(num(k3.get("orders")))
         ord_7d = int(num(k7.get("orders")))
         ord_30d = int(num(k.get("orders")))
-
-        out[f"{c_name}::{match}::{clean_t}"] = {
+        st_eff = str(k3.get("state") or k7.get("state") or k.get("state") or "").lower().strip()
+        cand_score = (1 if st_eff == "enabled" else 0, num(k.get("spends") or k.get("spend") or k.get("cost")), imp_30d)
+        slot_k = f"{c_name}::{match}::{clean_t}"
+        if slot_k in out_scores and cand_score <= out_scores[slot_k]:
+            continue
+        out_scores[slot_k] = cand_score
+        out[slot_k] = {
             "campaign": c_name,
+            "keyword_id": kid,
+            "ad_group_id": ag_id,
             "text": text,
             "match": match,
             "bid": eff_bid,
@@ -3323,7 +4033,7 @@ def _snapshot_keywords(
             "is_apply_time": is_timing,
             "timing_base_value": round(t_base_v, 2) if t_base_v else None,
             "bid_inherited": is_inh,
-            "state": str(k3.get("state") or k7.get("state") or k.get("state") or ""),
+            "state": st_eff,
             "cpc": cpc_v,
             "cpc_3d": num(k3.get("cpc")),
             "cpc_7d": num(k7.get("cpc")),
@@ -3346,23 +4056,39 @@ def _snapshot_targets(
     group_bid_lookup: dict | None = None,
     camp_group_bid_lookup: dict | None = None,
 ) -> dict[str, dict]:
-    t3_map = {}
+    # BUGFIX-10 (N1): Index cross-window targets by target_id first AND enforce enabled > spend > impressions priority!
+    t3_by_id: dict[str, dict] = {}
+    t3_map: dict[tuple[str, str, str], dict] = {}
     for t in (targets_3d or []):
+        tid = str(t.get("target_id") or "").strip()
+        if tid and tid not in ("0", "None"):
+            if tid not in t3_by_id or _entity_priority_score(t) > _entity_priority_score(t3_by_id[tid]):
+                t3_by_id[tid] = t
         c = t.get("campaign_name") or ""
         tp = (t.get("exp_type_zh") or t.get("exp_type_text") or t.get("match_type") or "").lower().strip()
         txt = str(t.get("targeting_text") or t.get("expression") or t.get("keyword_text") or "").lower().strip()
         if txt:
-            t3_map[(c, tp, txt)] = t
+            mk = (c, tp, txt)
+            if mk not in t3_map or _entity_priority_score(t) > _entity_priority_score(t3_map[mk]):
+                t3_map[mk] = t
 
-    t7_map = {}
+    t7_by_id: dict[str, dict] = {}
+    t7_map: dict[tuple[str, str, str], dict] = {}
     for t in (targets_7d or []):
+        tid = str(t.get("target_id") or "").strip()
+        if tid and tid not in ("0", "None"):
+            if tid not in t7_by_id or _entity_priority_score(t) > _entity_priority_score(t7_by_id[tid]):
+                t7_by_id[tid] = t
         c = t.get("campaign_name") or ""
         tp = (t.get("exp_type_zh") or t.get("exp_type_text") or t.get("match_type") or "").lower().strip()
         txt = str(t.get("targeting_text") or t.get("expression") or t.get("keyword_text") or "").lower().strip()
         if txt:
-            t7_map[(c, tp, txt)] = t
+            mk = (c, tp, txt)
+            if mk not in t7_map or _entity_priority_score(t) > _entity_priority_score(t7_map[mk]):
+                t7_map[mk] = t
 
-    out = {}
+    out: dict[str, dict] = {}
+    out_scores: dict[str, tuple[int, float, float]] = {}
     for t in targets:
         if skip_total(t):
             continue
@@ -3372,8 +4098,10 @@ def _snapshot_targets(
         c_name = t.get("campaign_name") or ""
         ttype = t.get("exp_type_zh") or t.get("exp_type_text") or t.get("match_type") or ""
         clean_txt = str(text).lower().strip()
-        t3 = t3_map.get((c_name, ttype.lower().strip(), clean_txt), {})
-        t7 = t7_map.get((c_name, ttype.lower().strip(), clean_txt), {})
+        tid = str(t.get("target_id") or "").strip()
+        ag_id = str(t.get("ad_group_id") or "").strip()
+        t3 = (t3_by_id.get(tid) if tid and tid not in ("0", "None") else None) or t3_map.get((c_name, ttype.lower().strip(), clean_txt), {})
+        t7 = (t7_by_id.get(tid) if tid and tid not in ("0", "None") else None) or t7_map.get((c_name, ttype.lower().strip(), clean_txt), {})
 
         eff_bid, is_inh, instant_bid = resolve_multi_window_entity_bid(
             t, t7, t3, group_bid_lookup, camp_group_bid_lookup, fallback=0.40
@@ -3391,9 +4119,16 @@ def _snapshot_targets(
         ord_3d = int(num(t3.get("orders")))
         ord_7d = int(num(t7.get("orders")))
         ord_30d = int(num(t.get("orders")))
-
-        out[f"{c_name}::{ttype}::{clean_txt}"] = {
+        st_eff = str(t3.get("state") or t7.get("state") or t.get("state") or "").lower().strip()
+        cand_score = (1 if st_eff == "enabled" else 0, num(t.get("spends") or t.get("spend") or t.get("cost")), imp_30d)
+        slot_t = f"{c_name}::{ttype}::{clean_txt}"
+        if slot_t in out_scores and cand_score <= out_scores[slot_t]:
+            continue
+        out_scores[slot_t] = cand_score
+        out[slot_t] = {
             "campaign": c_name,
+            "target_id": tid,
+            "ad_group_id": ag_id,
             "text": str(text),
             "type": ttype,
             "bid": eff_bid,
@@ -3401,7 +4136,7 @@ def _snapshot_targets(
             "is_apply_time": is_timing,
             "timing_base_value": round(t_base_v, 2) if t_base_v else None,
             "bid_inherited": is_inh,
-            "state": str(t3.get("state") or t7.get("state") or t.get("state") or ""),
+            "state": st_eff,
             "cpc": cpc_v,
             "cpc_3d": num(t3.get("cpc")),
             "cpc_7d": num(t7.get("cpc")),
@@ -3530,6 +4265,7 @@ def diff_and_track_cooldown(
                 msg=f"{noun} '{curr['text']}' [{curr[label_key]}] bid changed: "
                     f"${num(prev.get('bid')):.2f} -> ${curr['bid']:.2f}",
                 entity_baseline_dict=ent_base,
+                bid_basis="timing_base_value" if (curr.get("is_apply_time") and curr.get("timing_base_value")) else "direct_bid",
             )
 
     new_snap = {
@@ -3752,15 +4488,28 @@ def load_and_sync_ledger(
             seq_pairs[j][2] == seq_pairs[j + 1][2] and (seq_pairs[j][1] - seq_pairs[j][0]) * (seq_pairs[j + 1][1] - seq_pairs[j + 1][0]) < 0
             for j in range(len(seq_pairs) - 1)
         )
-        # BUGFIX-7 (EXEC-BUG-2): NEVER archive multi-day genuine manual edits on non-dayparted (is_apply_time=False) entities!
-        # Only archive as DAYPARTING_SNAPSHOT_DRIFT_ARCHIVED if:
-        # (a) entity/campaign actually has dayparting active (has_dayparting_flag) with oscillation/round-trip, OR
-        # (b) exact same-day intraday bounce (same_day_bounce) on a bid/placement slot.
+        # BUGFIX-7 (EXEC-BUG-2) + BUGFIX-16 (EXEC-BUG-2b):
+        # NEVER retroactively archive verified `timing_base_value` edits (or >=2026-11-18 non-bouncing edits)
+        # just because the entity has pre-Nov-18 legacy dayparting oscillations in its history!
+        same_day_bounce_indices: set[int] = set()
+        for j in range(len(seq_pairs) - 1):
+            if seq_pairs[j][2] == seq_pairs[j + 1][2] and (seq_pairs[j][1] - seq_pairs[j][0]) * (seq_pairs[j + 1][1] - seq_pairs[j + 1][0]) < 0:
+                same_day_bounce_indices.add(idx_list[j])
+                same_day_bounce_indices.add(idx_list[j + 1])
         if same_day_bounce or (has_dayparting_flag and (sign_flips >= 2 or (sign_flips >= 1 and has_round_trip))):
             for i_mark in idx_list:
-                # Only keep a brand-new today's genuine timing_base_value change if it came from new_diff_items
-                if ledger[i_mark] not in new_diff_items:
+                rec_m = ledger[i_mark]
+                if rec_m in new_diff_items:
+                    continue
+                if i_mark in same_day_bounce_indices:
                     dayparting_drift_indices.add(i_mark)
+                    continue
+                ch_dt_m = str(rec_m.get("change_date") or "")[:10]
+                is_verified_tbase = (str(rec_m.get("bid_basis") or "").strip().lower() == "timing_base_value")
+                if is_verified_tbase or (ch_dt_m and ch_dt_m >= "2026-11-18"):
+                    # Keep genuine post-Nov-18 timing_base_value edits unless they exhibit an exact <=2d round-trip bounce
+                    continue
+                dayparting_drift_indices.add(i_mark)
 
     # Backfill v2 ledger metadata fields (100% backward-compatible with all legacy *_ledger.json files)
     mem_entities_for_ledger: dict[str, dict] = {}
@@ -4033,11 +4782,15 @@ def load_and_sync_ledger(
                 else:
                     entity_kw = str(item.get("entity_name") or "").lower().strip()
                     clean_term, _ = _parse_legacy_entity_name(entity_kw, c_name)
-                    clean_canon = v2p.normalize_close_variant(clean_term)
+                    ledger_ag_id = item.get("ad_group_id")
                     is_self_blocked_by_neg = bool(
-                        clean_canon and active_neg_dict and any(
+                        clean_term and active_neg_dict and any(
                             str(nc_l or "").strip().lower() == str(c_name or "").strip().lower()
-                            and v2p.normalize_close_variant(str((ni_l or {}).get("query") or nq_l or "")) == clean_canon
+                            and any(_negative_blocks_keyword_in_scope(
+                                ni_l if isinstance(ni_l, dict) else {"query": nq_l},
+                                clean_term,
+                                ledger_ag_id,
+                            ))
                             for (nc_l, nq_l), ni_l in active_neg_dict.items()
                         )
                     )
@@ -4337,6 +5090,16 @@ def load_shared_brand_campaigns(src: Path, dest: Path, meta: dict | None = None,
                 "shared_asin_count": shared_cnt,
                 "creative_asins": c_asins,
                 "is_shared_multi_asin_campaign": is_shared,
+                "bn_orders": r.get("bn_orders") if r.get("bn_orders") is not None else r.get("ntb_orders"),
+                "bn_orders_percentage": r.get("bn_orders_percentage") if r.get("bn_orders_percentage") is not None else r.get("ntb_orders_pct"),
+                "bn_sales": r.get("bn_sales") if r.get("bn_sales") is not None else r.get("ntb_sales"),
+                "bn_sales_percentage": r.get("bn_sales_percentage"),
+                "bn_cvr": r.get("bn_cvr"),
+                "branded_search": r.get("branded_search"),
+                "dpv": r.get("dpv"),
+                "vtr": r.get("vtr"),
+                "vctr": r.get("vctr"),
+                "cost_type": str(r.get("cost_type") or "").strip().upper(),
                 "protection_verdict": verdict,
                 "strategic_note": note,
             }
@@ -4510,6 +5273,8 @@ def load_product_context(args, dest, src):
 
 def _normalize_placement_slot(raw_p: str) -> str:
     s = (raw_p or "").upper().strip()
+    if "BUSINESS" in s or "B2B" in s or "企业" in s:
+        return "B2B"
     if "TOP" in s or "顶部" in s:
         return "TOS"
     if "DETAIL" in s or "PRODUCT" in s or "商品" in s:
@@ -4791,11 +5556,31 @@ def evaluate_macro_scorecard(
         return round(v, 2) if s.endswith("%") else round(v * 100.0, 2)
 
     # 1. Parse daily ASIN trajectory from product_performance_daily.json
-    # BUGFIX-2 (CE-01): Calibrate daily profit using COGS-adjusted order_profit contribution margin
-    # (never uncalibrated predict_gross_profit which overstates profit by 32%–81% of rev).
-    has_fin_margin = bool(financial_prof and num(financial_prof.get("total_sales")) > 0.0)
+    # BUGFIX-2 (CE-01) + BUGFIX-18 (CE-05): Upgrade static 30d margin ratio to price-sensitive accrual contribution
+    # profit `S_t * (1 - var_rate) - U_t * fix_u - A_t` whenever selling_fee & volume are available (30d sum ==
+    # adjusted_gross_profit identically, while capturing deep-discount squeeze & post-promo price-hike recovery!).
+    fin_tot_sales = num((financial_prof or {}).get("total_sales"))
+    fin_tot_vol = num((financial_prof or {}).get("volume"))
+    fin_selling_fee = abs(num((financial_prof or {}).get("selling_fee")))
+    fin_pre_ad_contrib = (financial_prof or {}).get("pre_ad_net_contribution")
+    has_fin_margin = bool(financial_prof and fin_tot_sales > 0.0)
     fin_pre_ad_ratio = (num(financial_prof.get("true_all_in_break_even_tacos")) / 100.0) if has_fin_margin else None
-    profit_basis = "cogs_adjusted_contribution_profit" if has_fin_margin else "daily_gross_profit"
+    use_price_sensitive_accrual = bool(
+        has_fin_margin
+        and fin_tot_vol > 0.0
+        and fin_pre_ad_contrib is not None
+        and (fin_selling_fee > 0.0 or num((financial_prof or {}).get("comm_per_unit")) > 0.0)
+    )
+    if use_price_sensitive_accrual:
+        if fin_selling_fee <= 0.0:
+            fin_selling_fee = abs(num((financial_prof or {}).get("comm_per_unit"))) * fin_tot_vol
+        var_rate_accrual = min(0.60, max(0.0, fin_selling_fee / fin_tot_sales))
+        fix_u_accrual = (fin_tot_sales * (1.0 - var_rate_accrual) - num(fin_pre_ad_contrib)) / fin_tot_vol
+        profit_basis = "price_sensitive_accrual_contribution_profit"
+    else:
+        var_rate_accrual = None
+        fix_u_accrual = None
+        profit_basis = "cogs_adjusted_contribution_profit" if has_fin_margin else "daily_gross_profit"
 
     daily_raw = as_rows(load_json(src / "product_performance_daily.json"))
     # BUGFIX-9 (CE-04): Enforce a single continuous organic-order definition across the entire series
@@ -4828,7 +5613,9 @@ def evaluate_macro_scorecard(
             org_units = max(0, nat_vol_raw)
         day_sales = num(r.get("amount") or r.get("sales_amount") or r.get("net_amount"))
         raw_pred_gp = num(r.get("predict_gross_profit") if r.get("predict_gross_profit") is not None else r.get("gross_profit"))
-        if has_fin_margin and fin_pre_ad_ratio is not None:
+        if use_price_sensitive_accrual and var_rate_accrual is not None and fix_u_accrual is not None:
+            real_gp = round(day_sales * (1.0 - var_rate_accrual) - vol * fix_u_accrual - ad_sp, 2)
+        elif has_fin_margin and fin_pre_ad_ratio is not None:
             real_gp = round(day_sales * fin_pre_ad_ratio - ad_sp, 2)
         elif r.get("gross_profit") is not None:
             real_gp = round(num(r.get("gross_profit")), 2)
@@ -4876,6 +5663,8 @@ def evaluate_macro_scorecard(
         tot_gp = sum(x.get("contribution_profit", x.get("predict_gross_profit", 0.0)) for x in days_slice)
         tot_raw_gp = sum(x.get("raw_predict_gross_profit", 0.0) for x in days_slice)
         sess_vals = [x["sessions"] for x in days_slice if x["sessions"] > 0]
+        # BUGFIX-15 (N6): Detect trailing API 0-session lag days (sales > 0 & sessions == 0) that bias peak daily_sessions
+        sess_zero_lag_days = sum(1 for x in days_slice if x["sessions"] <= 0 and (x["sales"] > 0 or x["units"] > 0))
         nc_vals = [x["nature_cvr_pct"] for x in days_slice if x.get("nature_cvr_pct", 0) > 0]
         ac_vals = [x["ad_cvr_pct"] for x in days_slice if x.get("ad_cvr_pct", 0) > 0]
         tot_sp = sum(x["ad_spend"] for x in days_slice)
@@ -4894,6 +5683,9 @@ def evaluate_macro_scorecard(
             "daily_ad_units": round(tot_adu / n, 2),
             "organic_unit_share_pct": round((tot_org / tot_u * 100.0), 1) if tot_u > 0 else 0.0,
             "daily_sessions": round(sum(sess_vals) / len(sess_vals), 1) if sess_vals else 0.0,
+            "sessions_valid_days": len(sess_vals),
+            "sessions_zero_lag_days": sess_zero_lag_days,
+            "sessions_lag_detected": bool(sess_zero_lag_days > 0 and len(sess_vals) < n),
             "daily_ad_spend": round(tot_sp / n, 2),
             "daily_contribution_profit": round(tot_gp / n, 2),
             "daily_predict_gross_profit": round(tot_gp / n, 2),
@@ -5097,15 +5889,22 @@ def evaluate_macro_scorecard(
     has_hard_confounder = any(c["code"] in hard_volume_confounders for c in confounders)
 
     # 4. Reconcile against North-Star Targets & Non-Self-Overwriting Prior Expectation Anchor (Item 9b + v2 §1.2)
+    # BUGFIX-13 (CE-02): When true_all_in_break_even_tacos <= 0 on a portfolio with real financial sales,
+    # NEVER fall back to optimistic marginal_break_even_acos (which falsely turned STOP_LOSS losses into MET_EXPECTATION)!
     true_be_tacos = num((financial_prof or {}).get("true_all_in_break_even_tacos"))
+    has_fin_true_be = bool(financial_prof and num(financial_prof.get("total_sales")) > 0.0 and financial_prof.get("true_all_in_break_even_tacos") is not None)
     if is_cross_shop_asin and num(omni_summary.get("omni_true_all_in_break_even_tacos")) > 0:
         be_anchor = num(omni_summary.get("omni_true_all_in_break_even_tacos"))
+    elif has_fin_true_be:
+        be_anchor = true_be_tacos
     elif true_be_tacos > 0:
         be_anchor = true_be_tacos
     else:
         be_anchor = max(8.0, num((financial_prof or {}).get("marginal_break_even_acos") or target_acos))
     if stage_ctx and stage_ctx.get("target_tacos") is not None:
         target_tacos = round(float(stage_ctx["target_tacos"]), 1)
+    elif be_anchor <= 0.0:
+        target_tacos = 0.0
     else:
         target_tacos = round(max(6.0, min(be_anchor * 0.75, max(8.0, target_acos * 0.75))), 1)
 
@@ -5180,11 +5979,18 @@ def evaluate_macro_scorecard(
     )
 
     # Detect proactive profit optimization: toxic ad spend trimmed, sales dipped mildly, yet daily gross profit clearly improved!
+    # BUGFIX-14 (N4 / CE-03): Strictly forbid PROFIT_OPTIMIZATION_ON_TRACK when in STOP_LOSS, when true_be <= 0,
+    # when TACOS is worsening (tacos_delta_pp > 0), or when TACOS remains above true break-even!
+    cur_stage_mode_sc = str((stage_ctx or {}).get("stage_mode") or "GROWTH").upper()
     is_profit_opt_on_track = (
         has_daily_series
+        and cur_stage_mode_sc != "STOP_LOSS"
+        and be_anchor > 0.0
+        and deltas_7d_vs_prior7d["tacos_delta_pp"] <= 0.0
+        and effective_eval_tacos <= max(target_tacos * 1.30, be_anchor * 1.05)
         and -25.0 <= deltas_7d_vs_prior7d["sales_delta_pct"] < 0.0
         and (deltas_7d_vs_prior7d["ad_spend_delta_pct"] <= -8.0 or deltas_7d_vs_prior7d["tacos_delta_pp"] <= -1.5)
-        and (gp_delta_usd >= 3.0 or (prior_7d["daily_predict_gross_profit"] != 0 and gp_delta_pct >= 10.0))
+        and (gp_delta_usd >= 3.0 or (prior_7d["daily_predict_gross_profit"] > 0 and gp_delta_pct >= 10.0))
     )
 
     velocity_shrinkage_guard = False
@@ -5268,6 +6074,14 @@ def evaluate_macro_scorecard(
         verify_date_7d_str = (eval_end_dt_exp + timedelta(days=7)).isoformat()
     except Exception:
         verify_date_7d_str = (curr_gen_dt.date() + timedelta(days=7)).isoformat()
+    # BUGFIX-13 (CE-02): If be_anchor <= 0, expected_tacos_max MUST stay 0.0% (never inflate to 18.9%-21.9%)
+    if be_anchor <= 0.0:
+        exp_tacos_max_val = 0.0
+    elif effective_eval_tacos > target_tacos:
+        exp_tacos_max_val = round(max(target_tacos, min(effective_eval_tacos * 0.92, be_anchor * 0.85)), 1)
+    else:
+        exp_tacos_max_val = round(target_tacos, 1)
+
     next_expectations = {
         "generated_at": curr_gen_dt.isoformat(),
         "generated_date": curr_gen_date,
@@ -5287,12 +6101,22 @@ def evaluate_macro_scorecard(
         "circuit_breaker_daily_sales_floor": round(anchor_sales * 0.82, 2),
         "expected_daily_contribution_profit_target": target_daily_gp,
         "expected_daily_organic_units_min": round(max(0.0, recent_7d["daily_organic_units"] * 0.95), 2),
-        "expected_tacos_max": round(max(target_tacos, min(effective_eval_tacos * 0.92, be_anchor * 0.85)) if effective_eval_tacos > target_tacos else target_tacos, 1),
+        "expected_tacos_max": exp_tacos_max_val,
         "expected_ad_acos_max": round(target_acos, 1),
         "change_budget_cap_usd": (change_budget_stats or {}).get("change_budget_cap_usd"),
         "change_budget_used_usd": (change_budget_stats or {}).get("change_budget_used_usd"),
         "core_keyword_targets": core_kw_targets,
     }
+    rendered_goal_card_00 = (
+        f"阶段模式=`{next_expectations['stage_mode']}"
+        + (f"+PEAK({next_expectations['peak_phase']})" if next_expectations["peak_overlay"] else "")
+        + f"` | 目标ACOS=`{next_expectations['target_acos']:.1f}%` | 目标TACOS=`{next_expectations['target_tacos']:.1f}%`"
+        + f" | TCPA=`${next_expectations['tcpa']:.2f}`"
+        + f" | 日均销额下限=`${next_expectations['expected_daily_sales_min']:.2f}/d`"
+        + f" | 熔断地板=`${next_expectations['circuit_breaker_daily_sales_floor']:.2f}/d`"
+        + f" | 日均贡献毛利目标=`${next_expectations['expected_daily_contribution_profit_target']:.2f}/d`"
+        + f" | TACOS上限=`{next_expectations['expected_tacos_max']:.1f}%`"
+    )
     if write_expectations:
         # BUGFIX-9 (CE-08): Preserve append-indexed history by generated_date/verify_date_7d so daily runs
         # NEVER destroy 7d/14d reconciliation anchors!
@@ -5326,6 +6150,12 @@ def evaluate_macro_scorecard(
             updated_prev = dict(prev_exp)
             updated_prev["history"] = merged_history
             exp_file.write_text(json.dumps(updated_prev, ensure_ascii=False, indent=2), encoding="utf-8")
+        # BUGFIX-18 (N7): Prevent dual expectations files when migrating from legacy_key -> snap_key
+        if existing_exp_path and existing_exp_path.resolve() != exp_file.resolve() and existing_exp_path.exists():
+            try:
+                existing_exp_path.unlink()
+            except Exception:
+                pass
 
     scorecard = {
         "verdict": verdict,
@@ -5340,6 +6170,9 @@ def evaluate_macro_scorecard(
         "stage_reason": (stage_ctx or {}).get("stage_reason", ""),
         "peak_overlay": bool((stage_ctx or {}).get("peak_overlay", False)),
         "peak_phase": (stage_ctx or {}).get("peak_phase", "NONE"),
+        "clearance_stop_loss_overlap_alert": bool((stage_ctx or {}).get("clearance_stop_loss_overlap_alert", False)),
+        "clearance_stop_loss_overlap_note": str((stage_ctx or {}).get("clearance_stop_loss_overlap_note") or ""),
+        "rendered_goal_card_00": rendered_goal_card_00,
         "target_acos": target_acos,
         "target_tacos": target_tacos,
         "tcpa": next_expectations["tcpa"],
@@ -5376,7 +6209,7 @@ def evaluate_macro_scorecard(
         f"buy_box_and_price_7d\tBuyBox={recent_7d['buy_box_pct']:.1f}%\tAvgPrice=${recent_7d['avg_price']:.2f} ({deltas_7d_vs_prior7d['price_delta_pct']:+.1f}%)",
         f"small_bsr_7d\t{recent_7d['small_bsr'] or '--'}\tprior={prior_7d['small_bsr'] or '--'}",
         f"confounders\t{len(confounders)}\t{' ; '.join(c['code'] + ':' + c['detail'] for c in confounders) if confounders else 'NONE'}",
-        f"next_7d_targets\tsales>=${next_expectations['expected_daily_sales_min']:.2f}/d (floor ${next_expectations['circuit_breaker_daily_sales_floor']:.2f}/d)\ttacos<={next_expectations['expected_tacos_max']:.1f}% | acos<={next_expectations['expected_ad_acos_max']:.1f}%",
+        f"next_7d_targets\tsales>=${next_expectations['expected_daily_sales_min']:.2f}/d (floor ${next_expectations['circuit_breaker_daily_sales_floor']:.2f}/d)\tgp_target=${next_expectations['expected_daily_contribution_profit_target']:.2f}/d | tacos<={next_expectations['expected_tacos_max']:.1f}% | acos<={next_expectations['expected_ad_acos_max']:.1f}%",
     ]
     if is_cross_shop_asin and omni_tacos_pct > 0:
         sc_tsv_lines.insert(9, f"omni_tacos_reconciliation\tomni_tacos={omni_tacos_pct:.2f}%\tsingle_shop_tacos={single_shop_recent_tacos:.2f}% (跨店共享购物车统一以全域omni_tacos对账)")
@@ -5680,13 +6513,12 @@ def write_campaigns_tsv(camps, dest):
 def assess_and_write_placements(active_cooldowns, args, camps, dest, locked_campaigns, target_acos, traffic_prof=None, kws=None, xydc_map=None, deal_info=None, financial_prof=None, profile=None, stage_ctx=None, scaled_thresholds=None, active_neg_dict=None):
     """Grade each enabled campaign (v2 TCPA-scaled circuit breakers, 7d attribution lag protection, PEAK post-cooldown, OFF AMAZON, OOB, cohort) into placement_audit.tsv."""
     placement_lines = []
-    # BUGFIX-4: Pre-index active same-campaign negatives by (campaign_low, canonical_term) to detect self-blocked campaigns
-    neg_canon_by_camp: dict[str, set[str]] = defaultdict(set)
+    # BUGFIX-4 + v2.2.1: Pre-index active same-campaign negatives with scope (campaign vs ad_group) & phrase support
+    neg_items_by_camp: dict[str, list[dict]] = defaultdict(list)
     for (nc_k, nq_k), n_item in (active_neg_dict or {}).items():
         nc_low = str(nc_k or "").strip().lower()
-        nq_c = v2p.normalize_close_variant(str((n_item or {}).get("query") or nq_k or ""))
-        if nc_low and nq_c:
-            neg_canon_by_camp[nc_low].add(nq_c)
+        if nc_low and isinstance(n_item, dict):
+            neg_items_by_camp[nc_low].append(n_item)
     st = scaled_thresholds or {}
     rcfg = (stage_ctx or {}).get("config") or v2p.DEFAULT_RULE_CONFIG
     cb_7d_sp = float(st.get("cb_bleed_spend_7d", 15.0))
@@ -5787,12 +6619,13 @@ def assess_and_write_placements(active_cooldowns, args, camps, dest, locked_camp
                 k for k in camp_kws
                 if str(k.get("state") or "enabled").lower().strip() == "enabled"
             ]
-            c_neg_canons = neg_canon_by_camp.get(str(c["name"]).strip().lower(), set())
-            blocked_kws = [
-                str(k.get("keyword_text") or k.get("targeting_text") or "").strip()
-                for k in en_camp_kws
-                if v2p.normalize_close_variant(str(k.get("keyword_text") or k.get("targeting_text") or "")) in c_neg_canons
-            ]
+            c_neg_items = neg_items_by_camp.get(str(c["name"]).strip().lower(), [])
+            blocked_kws = []
+            for k in en_camp_kws:
+                k_txt = str(k.get("keyword_text") or k.get("targeting_text") or "").strip()
+                k_ag = k.get("ad_group_id")
+                if any(any(_negative_blocks_keyword_in_scope(ni, k_txt, k_ag)) for ni in c_neg_items):
+                    blocked_kws.append(k_txt)
             is_self_blocked_camp = bool(en_camp_kws and blocked_kws and len(blocked_kws) == len(en_camp_kws))
             if is_self_blocked_camp:
                 assessment = "SELF_BLOCKED_BY_NEGATIVE"
@@ -6181,6 +7014,10 @@ def analyze_search_terms(
     active_neg_dict, active_neg_camp_pairs, all_neg_queries = extract_active_negatives(
         sts, src=src, camps=camps, asin_campaigns=asin_campaigns, known_negatives_out=known_negatives,
     )
+    active_neg_by_camp_q_low: dict[tuple[str, str], dict] = {
+        (str(cn_k).lower(), str(q_k).lower()): ni_v
+        for (cn_k, q_k), ni_v in active_neg_dict.items()
+    }
     audit_records, unnegative_adjustments = audit_active_negatives(
         active_neg_dict, profile, rules, sr_map, kws=kws, camps=camps, xydc_map=xydc_map,
         group_bid_lookup=group_bid_lookup, camp_group_bid_lookup=camp_group_bid_lookup,
@@ -6669,16 +7506,22 @@ def analyze_search_terms(
         if camp_obj.get("state", "enabled") != "enabled":
             continue
 
+        neg_item_here = active_neg_by_camp_q_low.get((c_name.lower(), ql))
         is_already_negated = (
-            (c_name.lower(), ql) in active_neg_camp_pairs
+            (neg_item_here is not None and _negative_applies_to_entity(neg_item_here, r.get("ad_group_id")))
+            or (neg_item_here is None and (c_name.lower(), ql) in active_neg_camp_pairs)
             or is_known_negative(q, known_negatives)
         )
 
         # ---- Branch A: ASIN Customer Queries (Strictly Product-Targeting Domain, NEVER Keyword Domain) ----
         if is_asin_term(q):
             asin_upper = q.upper()
+            own_asin_l = str((profile or {}).get("asin") or "").strip().lower()
             # Skip if already an explicit asinSameAs target in this campaign (handled by write_targets_tsv with full competitor profile)
             if (c_name, ql) in explicit_asin_targets_by_camp:
+                continue
+            # BUGFIX-17 (EXEC-BUG-4b): NEVER harvest own ASIN as a competitor product target!
+            if own_asin_l and ql == own_asin_l:
                 continue
             if not is_already_negated and not block_non_p0_cuts and ordn == 0 and (clk >= 8 or spend >= max(6.0, float(st_cfg["tcpa"]))):
                 waste.append(f"{asin_upper}\t{c_name}\tspend={spend:.2f}\tclk={int(clk)}\tctr={diag['ctr']}%\tcpc=${diag['cpc']:.2f}\tpos={diag['inferred_placement']}\ttag=BLEEDING_ASIN_QUERY\taction=Negative_Target")
@@ -8458,7 +9301,11 @@ def resolve_entity_action_conflicts(
         if not act or not camp or not ent_low:
             continue
 
-        # 0a. Ironclad Global Pre-Flight Compliance & Hard Domain Firewall Veto
+        # 0a. Ironclad Global Pre-Flight Compliance & Hard Domain Firewall Veto + Own-ASIN Harvest Guard (BUGFIX-17/4b)
+        if act == "Harvest_ASIN":
+            own_asin_res = str((profile or {}).get("asin") or "").strip().lower()
+            if own_asin_res and ent_low == own_asin_res:
+                continue
         if act in POSITIVE_RECOMMENDATION_ACTIONS or re.search(r"(?:Unpause|Harvest|Boost|Elevate|Probe_Bid_Recovery|Recover)", act, re.I):
             fw_hit, _, _ = check_global_compliance_firewall(ent_low, profile, rules)
             if fw_hit:
@@ -8541,6 +9388,39 @@ def resolve_entity_action_conflicts(
     return resolved
 
 
+_AUTO_TARGET_CANON_MAP = {
+    "紧密匹配": ("queryhighrelmatches", "紧密匹配"),
+    "queryhighrelmatches": ("queryhighrelmatches", "紧密匹配"),
+    "close-match": ("queryhighrelmatches", "紧密匹配"),
+    "宽泛匹配": ("querybroadrelmatches", "宽泛匹配"),
+    "querybroadrelmatches": ("querybroadrelmatches", "宽泛匹配"),
+    "loose-match": ("querybroadrelmatches", "宽泛匹配"),
+    "同类商品": ("asinsubstitutesondetailpage", "同类商品"),
+    "asinsubstitutesondetailpage": ("asinsubstitutesondetailpage", "同类商品"),
+    "substitutes": ("asinsubstitutesondetailpage", "同类商品"),
+    "关联商品": ("asinaccessoryrelated", "关联商品"),
+    "asinaccessoryrelated": ("asinaccessoryrelated", "关联商品"),
+    "complements": ("asinaccessoryrelated", "关联商品"),
+}
+
+
+def _canonicalize_auto_target_key(mt: str, ent: str) -> tuple[str, str]:
+    """BUGFIX-17 (EXEC-BUG-4d): Unify auto-target key variants such as
+    `target :: 紧密匹配 (queryHighRelMatches)` <-> `queryhighrelmatches :: 紧密匹配`
+    so bulk adjustments, entity_memory, and live target snapshots match 100%.
+    """
+    mt_l = str(mt or "").lower().strip()
+    ent_l = str(ent or "").lower().strip()
+    # Strip trailing parenthetical alias like '紧密匹配 (queryhighrelmatches)'
+    m_par = re.match(r"^(.+?)\s*\(([^)]+)\)\s*$", ent_l)
+    base_e = m_par.group(1).strip() if m_par else ent_l
+    alias_e = m_par.group(2).strip() if m_par else ""
+    for cand in (base_e, alias_e, mt_l):
+        if cand in _AUTO_TARGET_CANON_MAP:
+            return _AUTO_TARGET_CANON_MAP[cand]
+    return mt_l, ent_l
+
+
 def sync_and_write_entity_full_context(
     *,
     db_root: Path,
@@ -8576,6 +9456,8 @@ def sync_and_write_entity_full_context(
     terms_mem = dict(old_terms_mem)
 
     # Map today's emitted adjustments strictly by (campaign, match_type_low, target_entity_low)
+    # BUGFIX-17 (4d): Also index auto-target canonical keys so `target::紧密匹配 (queryHighRelMatches)`
+    # binds directly to `queryhighrelmatches::紧密匹配` in entity_memory!
     today_adj_map: dict[tuple[str, str, str], dict] = {}
     for a in (deduped_adjustments or []):
         c_a = str(a.get("campaign") or "").strip()
@@ -8583,8 +9465,11 @@ def sync_and_write_entity_full_context(
         e_a = str(a.get("target_entity") or "").lower().strip()
         if c_a and e_a:
             today_adj_map[(c_a, m_a, e_a)] = a
+            cm_a, ce_a = _canonicalize_auto_target_key(m_a, e_a)
+            if (cm_a, ce_a) != (m_a, e_a):
+                today_adj_map[(c_a, cm_a, ce_a)] = a
 
-    # Map inheritance outcomes by (campaign, match_type_low, target_entity_low)
+    # Map inheritance outcomes by (campaign, match_type_low, target_entity_low) + canonical auto-target key
     inheritance_by_key: dict[tuple[str, str, str], dict] = {}
     for irec in (inheritance_records or []):
         ic = str(irec.get("campaign") or "").strip()
@@ -8592,6 +9477,9 @@ def sync_and_write_entity_full_context(
         ie = str(irec.get("target_entity") or "").lower().strip()
         if ic and ie:
             inheritance_by_key[(ic, im, ie)] = irec
+            cim, cie = _canonicalize_auto_target_key(im, ie)
+            if (cim, cie) != (im, ie):
+                inheritance_by_key[(ic, cim, cie)] = irec
 
     # Map latest non-drift ledger event by (campaign, match_type_low, entity_lower)
     ledger_by_ent: dict[tuple[str, str, str], dict] = {}
@@ -8676,6 +9564,11 @@ def sync_and_write_entity_full_context(
                     "recommended_value": today_rec_val,
                     "current_value": today_adj.get("current_value", ""),
                     "current_bid_num": today_adj.get("current_bid_num"),
+                    "is_p0": (
+                        bool(today_adj["is_p0"])
+                        if today_adj.get("is_p0") is not None
+                        else v2p.is_p0_compliance_negative_item(today_adj)
+                    ),
                     "first_recommended_date": first_dt,
                     "last_recommended_date": gen_date_str,
                     "days_pending": days_pend,
@@ -8712,27 +9605,73 @@ def sync_and_write_entity_full_context(
                 "evidence": inh.get("five_dim_evidence", ""),
             }
 
-    kw_7d_lu = {(k.get("campaign_name") or "", (k.get("match_type") or "").lower().strip(), (k.get("keyword_text") or k.get("targeting_text") or "").strip().lower()): k for k in (kws_7d or [])}
-    kw_3d_lu = {(k.get("campaign_name") or "", (k.get("match_type") or "").lower().strip(), (k.get("keyword_text") or k.get("targeting_text") or "").strip().lower()): k for k in (kws_3d or [])}
-    tg_7d_lu = {(t.get("campaign_name") or "", str(t.get("targeting_text") or t.get("expression") or "").strip().lower()): t for t in (targets_7d or [])}
-    tg_3d_lu = {(t.get("campaign_name") or "", str(t.get("targeting_text") or t.get("expression") or "").strip().lower()): t for t in (targets_3d or [])}
+    # BUGFIX-10 (N1): Build 7d/3d lookups with ID binding + enabled > spend > impressions priority!
+    kw_7d_by_id: dict[str, dict] = {}
+    kw_7d_lu: dict[tuple[str, str, str], dict] = {}
+    for k in (kws_7d or []):
+        kid = str(k.get("keyword_id") or "").strip()
+        if kid and kid not in ("0", "None"):
+            if kid not in kw_7d_by_id or _entity_priority_score(k) > _entity_priority_score(kw_7d_by_id[kid]):
+                kw_7d_by_id[kid] = k
+        kk = (k.get("campaign_name") or "", (k.get("match_type") or "").lower().strip(), (k.get("keyword_text") or k.get("targeting_text") or "").strip().lower())
+        if kk[2] and (kk not in kw_7d_lu or _entity_priority_score(k) > _entity_priority_score(kw_7d_lu[kk])):
+            kw_7d_lu[kk] = k
+
+    kw_3d_by_id: dict[str, dict] = {}
+    kw_3d_lu: dict[tuple[str, str, str], dict] = {}
+    for k in (kws_3d or []):
+        kid = str(k.get("keyword_id") or "").strip()
+        if kid and kid not in ("0", "None"):
+            if kid not in kw_3d_by_id or _entity_priority_score(k) > _entity_priority_score(kw_3d_by_id[kid]):
+                kw_3d_by_id[kid] = k
+        kk = (k.get("campaign_name") or "", (k.get("match_type") or "").lower().strip(), (k.get("keyword_text") or k.get("targeting_text") or "").strip().lower())
+        if kk[2] and (kk not in kw_3d_lu or _entity_priority_score(k) > _entity_priority_score(kw_3d_lu[kk])):
+            kw_3d_lu[kk] = k
+
+    tg_7d_by_id: dict[str, dict] = {}
+    tg_7d_lu: dict[tuple[str, str], dict] = {}
+    for t in (targets_7d or []):
+        tid = str(t.get("target_id") or "").strip()
+        if tid and tid not in ("0", "None"):
+            if tid not in tg_7d_by_id or _entity_priority_score(t) > _entity_priority_score(tg_7d_by_id[tid]):
+                tg_7d_by_id[tid] = t
+        tk = (t.get("campaign_name") or "", str(t.get("targeting_text") or t.get("expression") or "").strip().lower())
+        if tk[1] and (tk not in tg_7d_lu or _entity_priority_score(t) > _entity_priority_score(tg_7d_lu[tk])):
+            tg_7d_lu[tk] = t
+
+    tg_3d_by_id: dict[str, dict] = {}
+    tg_3d_lu: dict[tuple[str, str], dict] = {}
+    for t in (targets_3d or []):
+        tid = str(t.get("target_id") or "").strip()
+        if tid and tid not in ("0", "None"):
+            if tid not in tg_3d_by_id or _entity_priority_score(t) > _entity_priority_score(tg_3d_by_id[tid]):
+                tg_3d_by_id[tid] = t
+        tk = (t.get("campaign_name") or "", str(t.get("targeting_text") or t.get("expression") or "").strip().lower())
+        if tk[1] and (tk not in tg_3d_lu or _entity_priority_score(t) > _entity_priority_score(tg_3d_lu[tk])):
+            tg_3d_lu[tk] = t
 
     ctx_rows = []
     tracked_term_keys: set[str] = set()
-    # 1. Process all keywords
-    for k in sorted(kws or [], key=lambda r: -num(r.get("spends"))):
+    seen_kw_ekeys: set[str] = set()
+    # 1. Process all keywords (BUGFIX-10: enabled > spend > impressions first; never let paused duplicate overwrite!)
+    for k in sorted(kws or [], key=lambda r: _entity_priority_score(r), reverse=True):
         cn = k.get("campaign_name") or ""
         mt = (k.get("match_type") or "").lower().strip()
         txt = (k.get("keyword_text") or k.get("targeting_text") or "").strip()
         tl = txt.lower()
         if not cn or not tl:
             continue
+        ekey = f"{cn}::{mt}::{tl}"
+        if ekey in seen_kw_ekeys:
+            continue
+        seen_kw_ekeys.add(ekey)
         tracked_term_keys.add(tl)
         sp30 = num(k.get("spends"))
         od30 = int(num(k.get("orders")))
         ac30 = round(clean_api_acos(k.get("acos"), sp30, num(k.get("sales"))), 1)
-        k7 = kw_7d_lu.get((cn, mt, tl), {})
-        k3 = kw_3d_lu.get((cn, mt, tl), {})
+        kid = str(k.get("keyword_id") or "").strip()
+        k7 = (kw_7d_by_id.get(kid) if kid and kid not in ("0", "None") else None) or kw_7d_lu.get((cn, mt, tl), {})
+        k3 = (kw_3d_by_id.get(kid) if kid and kid not in ("0", "None") else None) or kw_3d_lu.get((cn, mt, tl), {})
         sp7 = round(num(k7.get("spends") or k7.get("spend") or k7.get("cost")), 2) if k7 else 0.0
         od7 = int(num(k7.get("orders"))) if k7 else 0
         ac7 = round(acos(sp7, num(k7.get("sales"))), 1) if k7 and num(k7.get("sales")) > 0 else (999.0 if sp7 > 0 else 0.0)
@@ -8744,7 +9683,6 @@ def sync_and_write_entity_full_context(
         timing_st = "分时生效" if k.get("is_apply_time") else "未应用"
 
         rk = _compute_rank_deltas(tl, xydc_map, sr_map, entity_memory, gen_date_str)
-        ekey = f"{cn}::{mt}::{tl}"
         prev_ent = old_entities_mem.get(ekey) or {}
         l_ev = ledger_by_ent.get((cn, mt, tl)) or ledger_by_ent.get((cn, "*", tl))
         prior_act_str = "--"
@@ -8797,7 +9735,9 @@ def sync_and_write_entity_full_context(
             ]))
 
     # 1b. Process all targets (Auto / Competitor ASIN / Category targets)
-    for t in sorted(targets or [], key=lambda r: -num(r.get("spends"))):
+    # BUGFIX-10 (N1): Sort by (enabled, spends, impressions) and skip duplicate paused ad-group copies!
+    seen_tg_ekeys: set[str] = set()
+    for t in sorted(targets or [], key=lambda r: _entity_priority_score(r), reverse=True):
         if skip_total(t):
             continue
         cn = t.get("campaign_name") or ""
@@ -8810,11 +9750,16 @@ def sync_and_write_entity_full_context(
         tl = txt.lower()
         mt = "asinsameas" if ci_info else (t.get("exp_type_zh") or t.get("exp_type_text") or t.get("match_type") or "target").lower().strip()
         mt_disp = "asinSameAs" if ci_info else mt
+        ekey = f"{cn}::{mt}::{tl}"
+        if ekey in seen_tg_ekeys:
+            continue
+        seen_tg_ekeys.add(ekey)
         sp30 = num(t.get("spends"))
         od30 = int(num(t.get("orders")))
         ac30 = round(clean_api_acos(t.get("acos"), sp30, num(t.get("sales"))), 1)
-        t7 = tg_7d_lu.get((cn, raw_tl), {})
-        t3 = tg_3d_lu.get((cn, raw_tl), {})
+        tid = str(t.get("target_id") or "").strip()
+        t7 = (tg_7d_by_id.get(tid) if tid and tid not in ("0", "None") else None) or tg_7d_lu.get((cn, raw_tl), {})
+        t3 = (tg_3d_by_id.get(tid) if tid and tid not in ("0", "None") else None) or tg_3d_lu.get((cn, raw_tl), {})
         sp7 = round(num(t7.get("spends") or t7.get("spend") or t7.get("cost")), 2) if t7 else 0.0
         od7 = int(num(t7.get("orders"))) if t7 else 0
         ac7 = round(acos(sp7, num(t7.get("sales"))), 1) if t7 and num(t7.get("sales")) > 0 else (999.0 if sp7 > 0 else 0.0)
@@ -8825,8 +9770,8 @@ def sync_and_write_entity_full_context(
         st = str(t3.get("state") or t7.get("state") or t.get("state") or "enabled").lower().strip()
         timing_st = "分时生效" if t.get("is_apply_time") else "未应用"
 
-        ekey = f"{cn}::{mt}::{tl}"
-        prev_ent = old_entities_mem.get(ekey) or old_entities_mem.get(f"{cn}::{mt_disp}::{tl}") or {}
+        canon_mt_t, canon_ent_t = _canonicalize_auto_target_key(mt, tl)
+        prev_ent = old_entities_mem.get(ekey) or old_entities_mem.get(f"{cn}::{mt_disp}::{tl}") or old_entities_mem.get(f"{cn}::{canon_mt_t}::{canon_ent_t}") or {}
         l_ev = ledger_by_ent.get((cn, mt, tl)) or ledger_by_ent.get((cn, "*", tl)) or ledger_by_ent.get((cn, "*", raw_tl))
         prior_act_str = "--"
         if isinstance(prev_ent.get("executed"), dict) and prev_ent["executed"].get("executed_date"):
@@ -8843,13 +9788,19 @@ def sync_and_write_entity_full_context(
             l_new = l_ev.get("new_val") if l_ev.get("new_val") is not None else l_ev.get("new_value")
             prior_act_str = f"{l_dt}:{l_old}->{l_new}({l_ev.get('effect_verdict', '')})"
 
-        today_adj = today_adj_map.get((cn, mt, tl)) or today_adj_map.get((cn, mt, raw_tl))
+        today_adj = (
+            today_adj_map.get((cn, mt, tl))
+            or today_adj_map.get((cn, mt, raw_tl))
+            or today_adj_map.get((cn, canon_mt_t, canon_ent_t))
+        )
         today_act_type = today_adj["action_type"] if today_adj else "--"
         today_rec_val = today_adj["recommended_value"] if today_adj else "--"
 
         ent_record = dict(prev_ent)
         ent_record.update({
             "campaign": cn,
+            "target_id": tid,
+            "ad_group_id": str(t.get("ad_group_id") or "").strip(),
             "match_type": mt_disp,
             "entity": txt,
             "current_bid": eff_bid,
@@ -8867,15 +9818,31 @@ def sync_and_write_entity_full_context(
                 prior_act_str, today_act_type, today_rec_val,
             ]))
 
-    # 2. Persist 100% of emitted adjustments (including search-term Negative_Exact, Harvest_To_Exact, Placement, Strategy, etc.)
+    # 2. Persist 100% of emitted adjustments (including search-term Negative_Exact, Negative_Phrase, Harvest_To_Exact,
+    #    Placement, Strategy, AND BUGFIX-17/4c `mt=='schedule'` under canonical action key!)
     for a in (deduped_adjustments or []):
         cn = str(a.get("campaign") or "").strip()
         mt = str(a.get("match_type") or "").lower().strip()
         txt = str(a.get("target_entity") or "").strip()
         tl = txt.lower()
-        if not cn or not tl or mt == "schedule":
+        if not cn or not tl:
             continue
-        ekey = f"{cn}::{mt}::{tl}"
+        if mt == "schedule":
+            act_k = str(a.get("action_type") or "schedule").lower().strip()
+            ekey = f"{cn}::schedule::{act_k}"
+            ent_record = dict(old_entities_mem.get(ekey) or {})
+            ent_record.update({
+                "campaign": cn,
+                "match_type": "schedule",
+                "entity": txt,
+                "updated_at": gen_date_str,
+            })
+            _apply_entity_mem_state(ent_record, cn, mt, tl, a, None)
+            entities_mem[ekey] = ent_record
+            continue
+        canon_mt_a, canon_ent_a = _canonicalize_auto_target_key(mt, tl)
+        ekey_cand = f"{cn}::{canon_mt_a}::{canon_ent_a}" if (canon_mt_a, canon_ent_a) != (mt, tl) else f"{cn}::{mt}::{tl}"
+        ekey = ekey_cand if ekey_cand in entities_mem else f"{cn}::{mt}::{tl}"
         if ekey not in entities_mem or entities_mem[ekey].get("updated_at") != gen_date_str:
             rk = _compute_rank_deltas(tl, xydc_map, sr_map, entity_memory, gen_date_str)
             ent_record = dict(old_entities_mem.get(ekey) or {})
@@ -8902,9 +9869,9 @@ def sync_and_write_entity_full_context(
         mt = str(d_item.get("match_type") or "").lower().strip()
         txt = str(d_item.get("target_entity") or "").strip()
         tl = txt.lower()
-        if not cn or not tl or mt == "schedule":
+        if not cn or not tl:
             continue
-        ekey = f"{cn}::{mt}::{tl}"
+        ekey = f"{cn}::schedule::{str(d_item.get('action_type') or 'schedule').lower().strip()}" if mt == "schedule" else f"{cn}::{mt}::{tl}"
         if (cn, mt, tl) in today_adj_map:
             continue
         ent_record = dict(entities_mem.get(ekey) or old_entities_mem.get(ekey) or {})
@@ -8921,6 +9888,11 @@ def sync_and_write_entity_full_context(
             "recommended_value": d_item.get("recommended_value", ""),
             "current_value": d_item.get("current_value", ""),
             "current_bid_num": d_item.get("current_bid_num"),
+            "is_p0": (
+                bool(d_item["is_p0"])
+                if d_item.get("is_p0") is not None
+                else v2p.is_p0_compliance_negative_item(d_item)
+            ),
             "first_recommended_date": first_dt_d,
             "last_recommended_date": gen_date_str,
             "days_pending": 0,
@@ -8934,22 +9906,28 @@ def sync_and_write_entity_full_context(
         }
         entities_mem[ekey] = ent_record
 
-    # 2c. Also clear resolved prior pending recommendations for entities not in kws/targets (e.g. search terms / campaign actions)
+    # 2c. Also clear resolved prior pending recommendations for entities not in kws/targets (e.g. search terms / campaign / schedule actions)
     for irec in (inheritance_records or []):
         if irec.get("inheritance_status") in ("EXECUTED_IN_COOLDOWN", "SUPERSEDED_BY_DATA"):
             ic = str(irec.get("campaign") or "").strip()
             im = str(irec.get("match_type") or "").lower().strip()
             ie = str(irec.get("target_entity") or "").lower().strip()
-            ekey = f"{ic}::{im}::{ie}"
-            if ekey in entities_mem and (ic, im, ie) not in today_adj_map:
-                entities_mem[ekey]["pending_recommendation"] = None
-                entities_mem[ekey]["last_inheritance_resolution"] = {
-                    "resolved_date": gen_date_str,
-                    "status": irec["inheritance_status"],
-                    "prior_action": irec.get("prior_action", ""),
-                    "prior_recommended_value": irec.get("prior_recommended_value", ""),
-                    "evidence": irec.get("five_dim_evidence", ""),
-                }
+            cand_ekeys = [f"{ic}::{im}::{ie}"]
+            if im == "schedule" and irec.get("prior_action"):
+                cand_ekeys.append(f"{ic}::schedule::{str(irec.get('prior_action')).lower().strip()}")
+            cim_c, cie_c = _canonicalize_auto_target_key(im, ie)
+            if (cim_c, cie_c) != (im, ie):
+                cand_ekeys.append(f"{ic}::{cim_c}::{cie_c}")
+            for ekey in cand_ekeys:
+                if ekey in entities_mem and (ic, im, ie) not in today_adj_map:
+                    entities_mem[ekey]["pending_recommendation"] = None
+                    entities_mem[ekey]["last_inheritance_resolution"] = {
+                        "resolved_date": gen_date_str,
+                        "status": irec["inheritance_status"],
+                        "prior_action": irec.get("prior_action", ""),
+                        "prior_recommended_value": irec.get("prior_recommended_value", ""),
+                        "evidence": irec.get("five_dim_evidence", ""),
+                    }
 
     # 3. Item 5 Fix: Rolling rank update across ALL xydc_map & tracked terms (NO `if tl not in terms_mem:` freeze!)
     all_rank_terms = set(tracked_term_keys) | {str(kw_x).lower().strip() for kw_x in (xydc_map or {}).keys() if str(kw_x).strip()}
@@ -8968,7 +9946,8 @@ def sync_and_write_entity_full_context(
                 "last_date": gen_date_str,
             }
 
-    mem_payload = {"updated_at": datetime.now().isoformat(), "entities": entities_mem, "terms": terms_mem}
+    # BUGFIX-18 (N7): Anchor entity_memory updated_at to data anchor date (gen_date_str), NOT wall-clock datetime.now()!
+    mem_payload = {"updated_at": f"{gen_date_str}T00:00:00", "entities": entities_mem, "terms": terms_mem}
     mem_file.write_text(json.dumps(mem_payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
     tsv(
@@ -9064,6 +10043,7 @@ def assemble_and_write_adjustments(
     min_act_sp = float(st_cfg["min_action_spend"])
     fail_test_sp = float(st_cfg["fail_test_spend"])
     off_bleed_sp = float(st_cfg.get("off_amazon_bleed_spend", 15.0))
+    eff_tcpa = float(st_cfg.get("tcpa") or stage_ctx_eff.get("tcpa") or 5.0)
     cvr_base_ratio = float(st_cfg["cvr_base_ratio"])
     cvr_prior_k = float(st_cfg["cvr_prior_k"])
     kw_fl_std = float(rcfg.get("bid_floor_kw", 0.25))
@@ -9102,9 +10082,17 @@ def assemble_and_write_adjustments(
     is_high_refund_lv1 = bool(financial_prof and num(financial_prof.get("refund_rate")) >= refund_lv1)
     use_elevated_floor = bool(is_fragile or is_high_refund_lv1)
 
-    # Build fresh 30d/7d/3d keyword & target lookups strictly keyed by (campaign, match_type_low, entity_low)
-    kw_7d_lu = {(k.get("campaign_name") or "", (k.get("match_type") or "").lower().strip(), (k.get("keyword_text") or k.get("targeting_text") or "").strip().lower()): k for k in (kws_7d or [])}
-    kw_3d_lu = {(k.get("campaign_name") or "", (k.get("match_type") or "").lower().strip(), (k.get("keyword_text") or k.get("targeting_text") or "").strip().lower()): k for k in (kws_3d or [])}
+    # Build fresh 30d/7d/3d keyword & target lookups with BUGFIX-10 (N1) enabled > spend > impressions priority!
+    kw_7d_lu: dict[tuple[str, str, str], dict] = {}
+    for k in (kws_7d or []):
+        kk = (k.get("campaign_name") or "", (k.get("match_type") or "").lower().strip(), (k.get("keyword_text") or k.get("targeting_text") or "").strip().lower())
+        if kk[2] and (kk not in kw_7d_lu or _entity_priority_score(k) > _entity_priority_score(kw_7d_lu[kk])):
+            kw_7d_lu[kk] = k
+    kw_3d_lu: dict[tuple[str, str, str], dict] = {}
+    for k in (kws_3d or []):
+        kk = (k.get("campaign_name") or "", (k.get("match_type") or "").lower().strip(), (k.get("keyword_text") or k.get("targeting_text") or "").strip().lower())
+        if kk[2] and (kk not in kw_3d_lu or _entity_priority_score(k) > _entity_priority_score(kw_3d_lu[kk])):
+            kw_3d_lu[kk] = k
     kw_30d_by_camp_mt_ent: dict[tuple[str, str, str], dict] = {}
     kw_30d_by_camp_ent_fallback: dict[tuple[str, str], dict] = {}
     for k in (kws or []):
@@ -9112,12 +10100,22 @@ def assemble_and_write_adjustments(
         mt_k = (k.get("match_type") or "").lower().strip()
         tl_k = (k.get("keyword_text") or k.get("targeting_text") or "").strip().lower()
         if cn_k and tl_k:
-            kw_30d_by_camp_mt_ent[(cn_k, mt_k, tl_k)] = k
-            if (cn_k, tl_k) not in kw_30d_by_camp_ent_fallback or num(k.get("orders")) > num(kw_30d_by_camp_ent_fallback[(cn_k, tl_k)].get("orders")):
+            kk30 = (cn_k, mt_k, tl_k)
+            if kk30 not in kw_30d_by_camp_mt_ent or _entity_priority_score(k) > _entity_priority_score(kw_30d_by_camp_mt_ent[kk30]):
+                kw_30d_by_camp_mt_ent[kk30] = k
+            if (cn_k, tl_k) not in kw_30d_by_camp_ent_fallback or _entity_priority_score(k) > _entity_priority_score(kw_30d_by_camp_ent_fallback[(cn_k, tl_k)]):
                 kw_30d_by_camp_ent_fallback[(cn_k, tl_k)] = k
 
-    tg_7d_lu = {(t.get("campaign_name") or "", str(t.get("targeting_text") or t.get("expression") or "").strip().lower()): t for t in (targets_7d or [])}
-    tg_3d_lu = {(t.get("campaign_name") or "", str(t.get("targeting_text") or t.get("expression") or "").strip().lower()): t for t in (targets_3d or [])}
+    tg_7d_lu: dict[tuple[str, str], dict] = {}
+    for t in (targets_7d or []):
+        tk = (t.get("campaign_name") or "", str(t.get("targeting_text") or t.get("expression") or "").strip().lower())
+        if tk[1] and (tk not in tg_7d_lu or _entity_priority_score(t) > _entity_priority_score(tg_7d_lu[tk])):
+            tg_7d_lu[tk] = t
+    tg_3d_lu: dict[tuple[str, str], dict] = {}
+    for t in (targets_3d or []):
+        tk = (t.get("campaign_name") or "", str(t.get("targeting_text") or t.get("expression") or "").strip().lower())
+        if tk[1] and (tk not in tg_3d_lu or _entity_priority_score(t) > _entity_priority_score(tg_3d_lu[tk])):
+            tg_3d_lu[tk] = t
     tg_30d_by_camp_ent: dict[tuple[str, str], dict] = {}
     for t in (targets or []):
         if skip_total(t):
@@ -9126,9 +10124,15 @@ def assemble_and_write_adjustments(
         raw_t = str(t.get("targeting_text") or t.get("expression") or "").strip().lower()
         ci_t = extract_asin_target_info(t, group_bid_lookup, camp_group_bid_lookup)
         if cn_t and raw_t:
-            tg_30d_by_camp_ent[(cn_t, raw_t)] = t
+            if (cn_t, raw_t) not in tg_30d_by_camp_ent or _entity_priority_score(t) > _entity_priority_score(tg_30d_by_camp_ent[(cn_t, raw_t)]):
+                tg_30d_by_camp_ent[(cn_t, raw_t)] = t
+            _, canon_t_ent = _canonicalize_auto_target_key(str(t.get("exp_type_zh") or t.get("exp_type_text") or ""), raw_t)
+            if canon_t_ent and ((cn_t, canon_t_ent) not in tg_30d_by_camp_ent or _entity_priority_score(t) > _entity_priority_score(tg_30d_by_camp_ent[(cn_t, canon_t_ent)])):
+                tg_30d_by_camp_ent[(cn_t, canon_t_ent)] = t
         if cn_t and ci_t and ci_t.get("asin"):
-            tg_30d_by_camp_ent[(cn_t, ci_t["asin"].lower())] = t
+            al = ci_t["asin"].lower()
+            if (cn_t, al) not in tg_30d_by_camp_ent or _entity_priority_score(t) > _entity_priority_score(tg_30d_by_camp_ent[(cn_t, al)]):
+                tg_30d_by_camp_ent[(cn_t, al)] = t
 
     camp_lookup_all = {c["name"]: c for c in camps if c.get("name")}
 
@@ -9146,6 +10150,7 @@ def assemble_and_write_adjustments(
 
         target_ent_name = "CampaignBaseBid"
         target_ent_match = "bidding"
+        target_ent_ad_group_id = ""
         cur_ent_bid = camp_base_bid_map.get(c["name"], 0.30)
         sole_timing_base = 0.0
         timing_ent_desc = ""
@@ -9159,6 +10164,7 @@ def assemble_and_write_adjustments(
             kw_t = sole_k.get("keyword_text") or sole_k.get("text") or c["name"]
             target_ent_name = kw_t
             target_ent_match = sole_k.get("match_type") or "exact"
+            target_ent_ad_group_id = str(sole_k.get("ad_group_id") or "").strip()
             sk7 = kw_7d_lu.get((c["name"], target_ent_match.lower().strip(), kw_t.lower().strip()), {})
             sk3 = kw_3d_lu.get((c["name"], target_ent_match.lower().strip(), kw_t.lower().strip()), {})
             cur_ent_bid, _, _ = resolve_multi_window_entity_bid(sole_k, sk7, sk3, group_bid_lookup, camp_group_bid_lookup, fallback=cur_ent_bid)
@@ -9177,6 +10183,7 @@ def assemble_and_write_adjustments(
             ci_sole = extract_asin_target_info(sole_t, group_bid_lookup, camp_group_bid_lookup)
             target_ent_name = ci_sole["asin"] if ci_sole else tg_t
             target_ent_match = "asinSameAs" if ci_sole else (sole_t.get("exp_type_zh") or sole_t.get("exp_type_text") or sole_t.get("match_type") or "target")
+            target_ent_ad_group_id = str(sole_t.get("ad_group_id") or "").strip()
             st7_r = tg_7d_lu.get((c["name"], tg_t.lower().strip()), {})
             st3_r = tg_3d_lu.get((c["name"], tg_t.lower().strip()), {})
             cur_ent_bid, _, _ = resolve_multi_window_entity_bid(sole_t, st7_r, st3_r, group_bid_lookup, camp_group_bid_lookup, fallback=cur_ent_bid)
@@ -9242,12 +10249,16 @@ def assemble_and_write_adjustments(
         if c_assessment == "CIRCUIT_BREAKER_SHOCK":
             if stage_perms.get("block_shock_recovery"):
                 continue
-            # BUGFIX-4: Suppress futile Probe_Bid_Recovery if this campaign's target keyword is self-blocked by an active negative!
+            # BUGFIX-4 + v2.2.1: Suppress futile Probe_Bid_Recovery if this campaign's target keyword is self-blocked
+            # by an active same-scope exact close-variant OR phrase negative!
             c_low_shk = str(c.get("name") or "").strip().lower()
-            ent_canon_shk = v2p.normalize_close_variant(target_ent_name)
-            if ent_canon_shk and any(
+            if target_ent_name and target_ent_name != "CampaignBaseBid" and any(
                 str(nc_a or "").strip().lower() == c_low_shk
-                and v2p.normalize_close_variant(str((ni_a or {}).get("query") or nq_a or "")) == ent_canon_shk
+                and any(_negative_blocks_keyword_in_scope(
+                    ni_a if isinstance(ni_a, dict) else {"query": nq_a},
+                    target_ent_name,
+                    target_ent_ad_group_id,
+                ))
                 for (nc_a, nq_a), ni_a in (active_neg_dict or {}).items()
             ):
                 continue
@@ -9328,28 +10339,34 @@ def assemble_and_write_adjustments(
                 "reason": f"[站外OFF AMAZON差异化止血] 单活动站外展位花费 ${off_sp:.2f}（占本活动总花费 {off_sh:.1f}%，{off_od}单，ACOS {off_ac_txt} > 阈值 {eval_target_acos * 1.25:.1f}%）；立即将站外广告预算控制调至最低并切换“动态竞价-仅降低”阻断站外泄洪。",
             })
             if off_sh >= 50.0 and has_camp_min_spend and not shrinkage_guard and not block_non_p0_cuts:
-                off_target_name = target_ent_name if is_single_target else "CampaignDefaultBid"
-                off_match = target_ent_match if is_single_target else "bidding"
-                off_base = cur_ent_bid if is_single_target else camp_base_bid_map.get(c["name"], 0.35)
-                is_off_asin = (str(off_match).lower().strip() == "asinsameas" or is_asin_term(off_target_name))
-                off_floor = (as_fl_frg if is_off_asin else kw_fl_frg) if use_elevated_floor else (as_fl_std if is_off_asin else kw_fl_std)
-                if off_base > off_floor + 0.02:
-                    new_off_bid = max(off_floor, _ceil_cents(off_base * 0.85))
-                    if sole_timing_base > 0 and new_off_bid >= sole_timing_base:
-                        new_off_bid = max(off_floor, round(sole_timing_base - 0.02, 2))
-                    if new_off_bid < off_base and (sole_timing_base <= 0 or new_off_bid < sole_timing_base):
-                        off_t_rec = timing_ent_rec.format(rec_val=new_off_bid) if timing_ent_rec else ""
-                        off_cur_str = f"{single_ent_type_label} (当前基础竞价 ${off_base:.2f}){timing_ent_desc}" if is_single_target else f"${off_base:.2f}"
-                        all_final_adjustments.append({
-                            "action_type": "Anti_Drift_Base_Bid_Throttle",
-                            "campaign": c["name"],
-                            "target_entity": off_target_name,
-                            "match_type": off_match,
-                            "current_bid_num": off_base,
-                            "current_value": off_cur_str,
-                            "recommended_value": f"${new_off_bid:.2f}",
-                            "reason": f"[站外泄洪联动降基础竞价] 该活动 {off_sh:.1f}% 花费流向站外高亏展位（ACOS {off_ac_txt}），同步下调基础竞价 15% 至 ${new_off_bid:.2f} 压缩站外竞拍溢价空间。{off_t_rec}",
-                        })
+                e5_ok, e5_blk_rsn = v2p.evaluate_anti_drift_throttle_gate(
+                    c, eval_target_acos=eval_target_acos, tcpa=eff_tcpa, cfg=rcfg, mode="E5"
+                )
+                if not e5_ok:
+                    all_final_adjustments[-1]["reason"] += f"（防静音保护：{e5_blk_rsn}）"
+                else:
+                    off_target_name = target_ent_name if is_single_target else "CampaignDefaultBid"
+                    off_match = target_ent_match if is_single_target else "bidding"
+                    off_base = cur_ent_bid if is_single_target else camp_base_bid_map.get(c["name"], 0.35)
+                    is_off_asin = (str(off_match).lower().strip() == "asinsameas" or is_asin_term(off_target_name))
+                    off_floor = (as_fl_frg if is_off_asin else kw_fl_frg) if use_elevated_floor else (as_fl_std if is_off_asin else kw_fl_std)
+                    if off_base > off_floor + 0.02:
+                        new_off_bid = max(off_floor, _ceil_cents(off_base * 0.85))
+                        if sole_timing_base > 0 and new_off_bid >= sole_timing_base:
+                            new_off_bid = max(off_floor, round(sole_timing_base - 0.02, 2))
+                        if new_off_bid < off_base and (sole_timing_base <= 0 or new_off_bid < sole_timing_base):
+                            off_t_rec = timing_ent_rec.format(rec_val=new_off_bid) if timing_ent_rec else ""
+                            off_cur_str = f"{single_ent_type_label} (当前基础竞价 ${off_base:.2f}){timing_ent_desc}" if is_single_target else f"${off_base:.2f}"
+                            all_final_adjustments.append({
+                                "action_type": "Anti_Drift_Base_Bid_Throttle",
+                                "campaign": c["name"],
+                                "target_entity": off_target_name,
+                                "match_type": off_match,
+                                "current_bid_num": off_base,
+                                "current_value": off_cur_str,
+                                "recommended_value": f"${new_off_bid:.2f}",
+                                "reason": f"[站外泄洪联动降基础竞价] 该活动 {off_sh:.1f}% 花费流向站外高亏展位（ACOS {off_ac_txt}），同步下调基础竞价 15% 至 ${new_off_bid:.2f} 压缩站外竞拍溢价空间。{off_t_rec}",
+                            })
 
         # Bidding Strategy 2x Amplification Guard (Dynamic Up & Down + High TOS)
         if c_assessment == "UP_AND_DOWN_2X_AMPLIFICATION" or (
@@ -9414,6 +10431,9 @@ def assemble_and_write_adjustments(
                 campaigns_with_placement_change.add(c["name"])
                 camp_new_tos_map[c["name"]] = float(new_tos_val)
         elif is_auto and not real_tos_profitable and not block_non_p0_cuts and (c["tos"] >= 100 or c["pp"] >= 30 or c["ros"] >= 30):
+            near_dark_auto, _ = v2p.is_campaign_near_dark(c, tcpa=eff_tcpa)
+            if near_dark_auto:
+                continue
             g_pp, g_ros, p_note = _recommended_pp_ros(c, 0, min(int(c["ros"]), 15), eval_target_acos)
             goal_tos = 40 if (is_fragile or shrinkage_guard) else 20
             target_tos, rec_pp, rec_ros, pl_path = _step_placement_triple(c["tos"], c["pp"], c["ros"], goal_tos, g_pp, g_ros)
@@ -9423,7 +10443,7 @@ def assemble_and_write_adjustments(
             if rec_str != cur_str:
                 campaigns_with_placement_change.add(c["name"])
                 camp_new_tos_map[c["name"]] = float(target_tos)
-                all_final_adjustments.append({
+                pl_auto_item = {
                     "action_type": "Placement_TOS_PP_ROS",
                     "campaign": c["name"],
                     "target_entity": "CampaignPlacement",
@@ -9432,29 +10452,36 @@ def assemble_and_write_adjustments(
                     "recommended_value": rec_str,
                     "planned_path": pl_path,
                     "reason": f"自动探索仓均衡位置溢价：按单期步长上限下调虚高溢价至 {rec_str}{path_txt}，防范展位漂移至低效商品页失血{p_note}。",
-                })
+                }
+                all_final_adjustments.append(pl_auto_item)
                 if not shrinkage_guard and has_camp_min_spend:
                     drift_target_name = target_ent_name if is_single_target else "CampaignDefaultBid"
                     drift_match = target_ent_match if is_single_target else "bidding"
                     base_bid = cur_ent_bid if is_single_target else camp_base_bid_map.get(c["name"], 0.35)
                     drift_floor = kw_fl_frg if use_elevated_floor else kw_fl_std
                     if base_bid > drift_floor + 0.03 and c.get("acos", 999.0) > eval_target_acos:
-                        new_base_bid = max(drift_floor, _ceil_cents(base_bid * 0.85))
-                        if sole_timing_base > 0 and new_base_bid >= sole_timing_base:
-                            new_base_bid = max(drift_floor, round(sole_timing_base - 0.02, 2))
-                        if new_base_bid < base_bid and (sole_timing_base <= 0 or new_base_bid < sole_timing_base):
-                            drift_rec = timing_ent_rec.format(rec_val=new_base_bid) if timing_ent_rec else ""
-                            cur_val_str = f"{single_ent_type_label} (当前基础竞价 ${base_bid:.2f}){timing_ent_desc}" if is_single_target else f"${base_bid:.2f}"
-                            all_final_adjustments.append({
-                                "action_type": "Anti_Drift_Base_Bid_Throttle",
-                                "campaign": c["name"],
-                                "target_entity": drift_target_name,
-                                "match_type": drift_match,
-                                "current_bid_num": base_bid,
-                                "current_value": cur_val_str,
-                                "recommended_value": f"${new_base_bid:.2f}",
-                                "reason": f"自动仓防展位漂移联动控价：削减 TOS 溢价时同步微调基础竞价至 ${new_base_bid:.2f}（降幅15%），防止预算向低效商品页（PP）泄洪。{drift_rec}",
-                            })
+                        e4_ok, e4_blk_rsn = v2p.evaluate_anti_drift_throttle_gate(
+                            c, eval_target_acos=eval_target_acos, tcpa=eff_tcpa, cfg=rcfg, mode="E4"
+                        )
+                        if not e4_ok:
+                            pl_auto_item["reason"] += f"（防静音保护：{e4_blk_rsn}，基础竞价保持 ${base_bid:.2f} 观察）"
+                        else:
+                            new_base_bid = max(drift_floor, _ceil_cents(base_bid * 0.85))
+                            if sole_timing_base > 0 and new_base_bid >= sole_timing_base:
+                                new_base_bid = max(drift_floor, round(sole_timing_base - 0.02, 2))
+                            if new_base_bid < base_bid and (sole_timing_base <= 0 or new_base_bid < sole_timing_base):
+                                drift_rec = timing_ent_rec.format(rec_val=new_base_bid) if timing_ent_rec else ""
+                                cur_val_str = f"{single_ent_type_label} (当前基础竞价 ${base_bid:.2f}){timing_ent_desc}" if is_single_target else f"${base_bid:.2f}"
+                                all_final_adjustments.append({
+                                    "action_type": "Anti_Drift_Base_Bid_Throttle",
+                                    "campaign": c["name"],
+                                    "target_entity": drift_target_name,
+                                    "match_type": drift_match,
+                                    "current_bid_num": base_bid,
+                                    "current_value": cur_val_str,
+                                    "recommended_value": f"${new_base_bid:.2f}",
+                                    "reason": f"自动仓防展位漂移联动控价：削减 TOS 溢价时同步微调基础竞价至 ${new_base_bid:.2f}（降幅15%），防止预算向低效商品页（PP）泄洪。{drift_rec}",
+                                })
         elif is_exact and (c["tos"] < 40 or c["pp"] > 15 or c["ros"] > 30):
             if real_tos_30.get("spend", 0) >= off_bleed_sp and (real_tos_30.get("orders", 0) == 0 or real_tos_30.get("acos", 0) > eval_target_acos * 1.6):
                 goal_tos = int(c["tos"]) if block_non_p0_cuts else max(20, min(int(c["tos"]), 35))
@@ -9520,6 +10547,9 @@ def assemble_and_write_adjustments(
                 campaigns_with_placement_change.add(c["name"])
                 camp_new_tos_map[c["name"]] = float(rec_tos)
         elif is_broad and not real_tos_profitable and not block_non_p0_cuts and (c["tos"] >= 120 or c["pp"] >= 40 or c["ros"] >= 40):
+            near_dark_broad, _ = v2p.is_campaign_near_dark(c, tcpa=eff_tcpa)
+            if near_dark_broad:
+                continue
             g_pp, g_ros, p_note = _recommended_pp_ros(c, 0, min(int(c["ros"]), 15), eval_target_acos)
             goal_tos = 50 if (is_fragile or shrinkage_guard) else 30
             target_tos, rec_pp, rec_ros, pl_path = _step_placement_triple(c["tos"], c["pp"], c["ros"], goal_tos, g_pp, g_ros)
@@ -9529,7 +10559,7 @@ def assemble_and_write_adjustments(
             if rec_str != cur_str:
                 campaigns_with_placement_change.add(c["name"])
                 camp_new_tos_map[c["name"]] = float(target_tos)
-                all_final_adjustments.append({
+                pl_broad_item = {
                     "action_type": "Placement_TOS_PP_ROS",
                     "campaign": c["name"],
                     "target_entity": "CampaignPlacement",
@@ -9538,29 +10568,36 @@ def assemble_and_write_adjustments(
                     "recommended_value": rec_str,
                     "planned_path": pl_path,
                     "reason": f"广泛拓展仓按步长上限拉平畸形溢价至 {rec_str}{path_txt}，中低TOS网罗长尾词流防CPC虚高{p_note}。",
-                })
+                }
+                all_final_adjustments.append(pl_broad_item)
                 if not shrinkage_guard and has_camp_min_spend:
                     drift_target_name = target_ent_name if is_single_target else "CampaignDefaultBid"
                     drift_match = target_ent_match if is_single_target else "bidding"
                     base_bid = cur_ent_bid if is_single_target else camp_base_bid_map.get(c["name"], 0.35)
                     drift_floor = kw_fl_frg if use_elevated_floor else kw_fl_std
                     if base_bid > drift_floor + 0.03 and c.get("acos", 999.0) > eval_target_acos:
-                        new_base_bid = max(drift_floor, _ceil_cents(base_bid * 0.85))
-                        if sole_timing_base > 0 and new_base_bid >= sole_timing_base:
-                            new_base_bid = max(drift_floor, round(sole_timing_base - 0.02, 2))
-                        if new_base_bid < base_bid and (sole_timing_base <= 0 or new_base_bid < sole_timing_base):
-                            drift_rec = timing_ent_rec.format(rec_val=new_base_bid) if timing_ent_rec else ""
-                            cur_val_str = f"{single_ent_type_label} (当前基础竞价 ${base_bid:.2f}){timing_ent_desc}" if is_single_target else f"${base_bid:.2f}"
-                            all_final_adjustments.append({
-                                "action_type": "Anti_Drift_Base_Bid_Throttle",
-                                "campaign": c["name"],
-                                "target_entity": drift_target_name,
-                                "match_type": drift_match,
-                                "current_bid_num": base_bid,
-                                "current_value": cur_val_str,
-                                "recommended_value": f"${new_base_bid:.2f}",
-                                "reason": f"广泛仓防展位漂移联动控价：削减 TOS 溢价时同步微调基础竞价至 ${new_base_bid:.2f}（降幅15%），封堵长尾预算失控泄洪。{drift_rec}",
-                            })
+                        e4_ok, e4_blk_rsn = v2p.evaluate_anti_drift_throttle_gate(
+                            c, eval_target_acos=eval_target_acos, tcpa=eff_tcpa, cfg=rcfg, mode="E4"
+                        )
+                        if not e4_ok:
+                            pl_broad_item["reason"] += f"（防静音保护：{e4_blk_rsn}，基础竞价保持 ${base_bid:.2f} 观察）"
+                        else:
+                            new_base_bid = max(drift_floor, _ceil_cents(base_bid * 0.85))
+                            if sole_timing_base > 0 and new_base_bid >= sole_timing_base:
+                                new_base_bid = max(drift_floor, round(sole_timing_base - 0.02, 2))
+                            if new_base_bid < base_bid and (sole_timing_base <= 0 or new_base_bid < sole_timing_base):
+                                drift_rec = timing_ent_rec.format(rec_val=new_base_bid) if timing_ent_rec else ""
+                                cur_val_str = f"{single_ent_type_label} (当前基础竞价 ${base_bid:.2f}){timing_ent_desc}" if is_single_target else f"${base_bid:.2f}"
+                                all_final_adjustments.append({
+                                    "action_type": "Anti_Drift_Base_Bid_Throttle",
+                                    "campaign": c["name"],
+                                    "target_entity": drift_target_name,
+                                    "match_type": drift_match,
+                                    "current_bid_num": base_bid,
+                                    "current_value": cur_val_str,
+                                    "recommended_value": f"${new_base_bid:.2f}",
+                                    "reason": f"广泛仓防展位漂移联动控价：削减 TOS 溢价时同步微调基础竞价至 ${new_base_bid:.2f}（降幅15%），封堵长尾预算失控泄洪。{drift_rec}",
+                                })
         elif c["tos"] >= 150 and not real_tos_profitable and has_camp_min_spend and not block_non_p0_cuts:
             step_tos, p_path = v2p.calc_placement_step(c["tos"], 60)
             p_note_str = f"（多期阶梯路径: TOS {p_path}，单期有效降幅<=30%）" if p_path else ""
@@ -9969,10 +11006,12 @@ def assemble_and_write_adjustments(
             t_base_live = num(kw30.get("timing_base_value")) if kw30.get("is_apply_time") else 0.0
             return {
                 "kind": "keyword", "exists": True, "camp_state": c_st, "ent_state": est, "bid": ebid, "timing_base": t_base_live,
+                "ad_group_id": str(kw30.get("ad_group_id") or "").strip(),
                 "sp30": sp30, "od30": od30, "ac30": ac30, "cpc30": cpc30, "sp7": sp7, "od7": od7, "ac7": ac7, "sp3": sp3, "od3": od3, "ac3": ac3, "im3": im3,
                 "oob_hrs": oob_hrs_s, "tib_pct": tib_s,
             }
-        tg30 = tg_30d_by_camp_ent.get((camp_s, ent_s))
+        _, canon_ent_live = _canonicalize_auto_target_key(mt_s, ent_s)
+        tg30 = tg_30d_by_camp_ent.get((camp_s, ent_s)) or tg_30d_by_camp_ent.get((camp_s, canon_ent_live))
         if tg30:
             raw_tk = str(tg30.get("targeting_text") or tg30.get("expression") or "").strip().lower()
             t7 = tg_7d_lu.get((camp_s, raw_tk)) or {}
@@ -9991,11 +11030,13 @@ def assemble_and_write_adjustments(
             t_base_live = num(tg30.get("timing_base_value")) if tg30.get("is_apply_time") else 0.0
             return {
                 "kind": "target", "exists": True, "camp_state": c_st, "ent_state": est, "bid": ebid, "timing_base": t_base_live,
+                "ad_group_id": str(tg30.get("ad_group_id") or "").strip(),
                 "sp30": sp30, "od30": od30, "ac30": ac30, "cpc30": cpc30, "sp7": sp7, "od7": od7, "ac7": ac7, "sp3": sp3, "od3": od3, "ac3": ac3, "im3": im3,
                 "oob_hrs": oob_hrs_s, "tib_pct": tib_s,
             }
         return {
             "kind": "other", "exists": False, "camp_state": c_st, "ent_state": c_st,
+            "ad_group_id": "",
             "bid": camp_base_bid_map.get(camp_s, 0.0), "timing_base": 0.0,
             "sp30": num(c_obj.get("spend")), "od30": int(num(c_obj.get("ord"))), "ac30": num(c_obj.get("acos")), "cpc30": num(c_obj.get("cpc")),
             "sp7": num(c_obj.get("spend_7d")), "od7": int(num(c_obj.get("ord_7d"))), "ac7": num(c_obj.get("acos_7d")),
@@ -10099,7 +11140,10 @@ def assemble_and_write_adjustments(
                 elif p_act == "Negative_Exact" and ((camp_s.lower(), ent_s) in active_neg_pairs_set or ent_s in known_neg_set):
                     backend_executed = True
                     exec_val_desc = "active_negative_confirmed"
-                elif p_act == "Negative_Phrase" and ent_s in known_neg_set:
+                elif p_act == "Negative_Phrase" and (
+                    (camp_s.lower(), ent_s) in active_neg_pairs_set
+                    or (camp_s.upper() == "ALL_NON_EXACT" and ent_s in known_neg_set)
+                ):
                     backend_executed = True
                     exec_val_desc = "negative_phrase_confirmed"
                 elif p_act == "Negative_Target" and ((camp_s.lower(), ent_s) in active_neg_pairs_set or ent_s in known_neg_set):
@@ -10220,8 +11264,15 @@ def assemble_and_write_adjustments(
         ent = str(adj.get("target_entity") or "").strip()
         ent_low = ent.lower()
         mt = str(adj.get("match_type") or "").lower().strip()
-        ekey = f"{camp}::{mt}::{ent_low}"
-        handled_mem_keys.add(ekey)
+        if mt == "schedule":
+            ekey = f"{camp}::schedule::{act.lower().strip()}"
+            handled_mem_keys.add(ekey)
+        else:
+            ekey = f"{camp}::{mt}::{ent_low}"
+            handled_mem_keys.add(ekey)
+            cm_j, ce_j = _canonicalize_auto_target_key(mt, ent_low)
+            if (cm_j, ce_j) != (mt, ent_low):
+                handled_mem_keys.add(f"{camp}::{cm_j}::{ce_j}")
 
         rk = _compute_rank_deltas(ent_low, xydc_map, sr_map, entity_memory, today_str)
         kw_30 = kw_30d_by_camp_mt_ent.get((camp, mt, ent_low)) or (kw_30d_by_camp_ent_fallback.get((camp, ent_low)) if mt in ("", "exact", "phrase", "broad") else {}) or {}
@@ -10234,7 +11285,8 @@ def assemble_and_write_adjustments(
         sp_7 = num(k7.get("spends") or k7.get("spend") or k7.get("cost")) if k7 else 0.0
         ac_7 = acos(sp_7, num(k7.get("sales"))) if k7 and num(k7.get("sales")) > 0 else 999.0
 
-        prev_e = entities_mem.get(ekey) or {}
+        cm_lookup, ce_lookup = _canonicalize_auto_target_key(mt, ent_low)
+        prev_e = entities_mem.get(ekey) or entities_mem.get(f"{camp}::{cm_lookup}::{ce_lookup}") or {}
         l_rec = recent_ledger_by_ent.get((camp, mt, ent_low)) or recent_ledger_by_ent.get((camp, "*", ent_low))
         live_snap = _get_live_entity_snapshot(camp, mt, ent_low)
         exec_rec, pend_rec = _extract_prior_pending_and_executed(prev_e, camp, mt, ent_low, live_snap, l_rec)
@@ -10535,6 +11587,8 @@ def assemble_and_write_adjustments(
             superseded_reason = f"所属活动({live_m['camp_state']})或投放实体({live_m['ent_state']})已非启用状态，无需重复执行"
         elif (p_act in POSITIVE_RECOMMENDATION_ACTIONS or re.search(r"(?:Unpause|Harvest|Boost|Elevate|Probe_Bid_Recovery|Recover)", p_act, re.I)) and fw_hit_m:
             superseded_reason = f"触发全局合规/错品类防火墙({fw_rsn_m})，依法撤销正向推荐"
+        elif p_act == "Harvest_ASIN" and str((profile or {}).get("asin") or "").strip().lower() and ent_m == str((profile or {}).get("asin") or "").strip().lower():
+            superseded_reason = "BUGFIX-17(4b)自ASIN硬拦截：禁止将本品自有ASIN作为竞品定向收割(Harvest_ASIN)，依法撤销"
         elif freeze_expansion and p_act in (
             "Elevate_To_TOS", "Boost_Ascender_TOS", "Increase_Budget",
             "Harvest_To_Exact", "Harvest_ASIN", "Converge_Harvest_To_Exact",
@@ -10543,6 +11597,17 @@ def assemble_and_write_adjustments(
             superseded_reason = "当前阶段/COGS估测/低库存/零广告熔断处于扩量冻结状态，撤销提价/收割/复活/扩预算建议"
         elif camp_m in locked_campaigns:
             superseded_reason = "所属活动近期已发生新活动层参数调整进入冷却观察，暂缓原建议"
+        elif p_act == "Anti_Drift_Base_Bid_Throttle":
+            p_rsn_old = str(pend_m.get("reason") or "")
+            is_e5_m = ("站外" in p_rsn_old or "OFF AMAZON" in p_rsn_old.upper())
+            if not is_e5_m and camp_m not in campaigns_with_placement_change:
+                superseded_reason = "本期该活动未执行展位溢价下调，孤立历史E4防漂移联动降基础竞价自动销账"
+            else:
+                e_ok_m, e_blk_m = v2p.evaluate_anti_drift_throttle_gate(
+                    c_obj_m, eval_target_acos=eval_target_acos, tcpa=eff_tcpa, cfg=rcfg, mode=("E5" if is_e5_m else "E4")
+                )
+                if not e_ok_m:
+                    superseded_reason = f"防静音门禁拦截({e_blk_m})，依法撤销历史{'E5' if is_e5_m else 'E4'}联动降基础竞价建议"
         elif camp_m in campaigns_with_placement_change and p_act in DOWNWARD_BID_ACTIONS:
             superseded_reason = "所属活动本期已下调展位溢价(TOS/PP)，防双重抑制自动销账"
         elif p_act in ("Placement_TOS_PP_ROS", "Placement_TOS", "Placement_PP", "Placement_ROS", "Emergency_Placement_Throttle"):
@@ -10698,14 +11763,18 @@ def assemble_and_write_adjustments(
             elif live_m["exists"] and ((live_m["od7"] >= 1 and live_m["ac7"] <= eval_target_acos * 1.15) or (live_m["od30"] >= 1 and live_m["ac30"] <= eval_target_acos * 1.15)):
                 superseded_reason = "归因延迟新出单且投产达标，撤回原否定建议保护出单词"
         elif p_act in UPWARD_BID_ACTIONS or p_act in ("Raise_Bid", "Increase_Bid"):
-            ent_canon_u = v2p.normalize_close_variant(ent_m)
+            ent_ag_u = live_m.get("ad_group_id") or ""
             is_ent_self_blocked_u = bool(
                 (c_obj_m or {}).get("assessment") == "SELF_BLOCKED_BY_NEGATIVE"
                 or (
-                    ent_canon_u
+                    ent_m
                     and any(
                         str(nc_u or "").strip().lower() == camp_m.lower()
-                        and v2p.normalize_close_variant(str((ni_u or {}).get("query") or nq_u or "")) == ent_canon_u
+                        and any(_negative_blocks_keyword_in_scope(
+                            ni_u if isinstance(ni_u, dict) else {"query": nq_u},
+                            ent_m,
+                            ent_ag_u,
+                        ))
                         for (nc_u, nq_u), ni_u in (active_neg_dict or {}).items()
                     )
                 )
@@ -10769,12 +11838,22 @@ def assemble_and_write_adjustments(
             carry_rsn = sanitize_inherited_reason(raw_carry_rsn, p_act, eff_p_rec, strip_reclamp_note=bool(reclamp_note_m))
             if reclamp_note_m:
                 carry_rsn = f"{carry_rsn}{reclamp_note_m}"
+            # BUGFIX-12 (N3): Explicitly pass `is_p0` through the inheritance pipeline & strip stale [例外 E1] on non-P0!
+            if p_act == "Remove_Negative":
+                inh_is_p0 = True
+            elif pend_m.get("is_p0") is not None:
+                inh_is_p0 = bool(pend_m.get("is_p0"))
+            else:
+                inh_is_p0 = bool(is_p0_ent_m or v2p.is_p0_compliance_negative_item({"action_type": p_act, "reason": carry_rsn}))
+            if not inh_is_p0:
+                carry_rsn = re.sub(r"\[例外\s*E1[^\]]*\]\s*", "", carry_rsn, flags=re.I).strip()
             carry_rsn = f"[待执行继承·连续{d_pend}天] {carry_rsn}"
             memory_vetted_adjustments.append({
                 "action_type": p_act,
                 "campaign": camp_m,
                 "target_entity": ent_disp_m,
                 "match_type": mt_disp_m,
+                "is_p0": inh_is_p0,
                 "current_bid_num": eff_anchor_m if eff_anchor_m > 0 else pend_m.get("current_bid_num"),
                 "current_value": carry_cur_val,
                 "recommended_value": eff_p_rec,
@@ -10805,6 +11884,26 @@ def assemble_and_write_adjustments(
         memory_vetted_adjustments, profile=profile, rules=rules, financial_prof=financial_prof, stage_ctx=stage_ctx_eff,
         kws=kws, camps=camps,
     )
+    # BUGFIX-17 (EXEC-BUG-4b): Any INHERITED_PENDING row dropped by §11.8 conflict resolution MUST be explicitly
+    # updated in inheritance_records to SUPERSEDED_BY_DATA / OVERRIDDEN_BY_CONFLICT (0% silent ghost inheritance!)
+    kept_after_conflict_keys = set()
+    for da in deduped_adjustments:
+        da_c = str(da.get("campaign") or "").strip().lower()
+        da_m = str(da.get("match_type") or "").strip().lower()
+        da_e = str(da.get("target_entity") or "").strip().lower()
+        kept_after_conflict_keys.add((da_c, da_m, da_e))
+        cm_d, ce_d = _canonicalize_auto_target_key(da_m, da_e)
+        kept_after_conflict_keys.add((da_c, cm_d, ce_d))
+    for ir_c in inheritance_records:
+        if ir_c.get("inheritance_status") == "INHERITED_PENDING":
+            ic_l = str(ir_c.get("campaign") or "").strip().lower()
+            im_l = str(ir_c.get("match_type") or "").strip().lower()
+            ie_l = str(ir_c.get("target_entity") or "").strip().lower()
+            cim_l, cie_l = _canonicalize_auto_target_key(im_l, ie_l)
+            if (ic_l, im_l, ie_l) not in kept_after_conflict_keys and (ic_l, cim_l, cie_l) not in kept_after_conflict_keys:
+                ir_c["inheritance_status"] = "SUPERSEDED_BY_DATA"
+                ir_c["resolution_action"] = "OVERRIDDEN_BY_CONFLICT"
+                ir_c["five_dim_evidence"] = f"{ir_c.get('five_dim_evidence', '')} | §11.8 冲突消解/防火墙/阶段门禁裁决覆盖，显式销账".strip(" |")
 
     # Bid Floor Protection SOP (standard + fragile + high-refund) + Strict Dayparting timing_base_value Downward Monotonicity Guard
     vetted_post_floor = []
@@ -11182,6 +12281,10 @@ def write_summary(
             f"\tcogs_missing={stage_ctx.get('cogs_data_missing', False)}\tcogs_estimated={stage_ctx.get('cogs_is_estimated', False)}"
             f"\treason={stage_ctx.get('stage_reason', '')}"
         )
+        if stage_ctx.get("clearance_stop_loss_overlap_alert"):
+            summary.append(
+                f"v2_ce08_clearance_overlap_alert\tTrue\t{stage_ctx.get('clearance_stop_loss_overlap_note', '')}"
+            )
     if scaled_thresholds:
         summary.append(
             f"v2_scaled_thresholds\ttcpa=${scaled_thresholds.get('tcpa', 0):.2f}"
@@ -11232,6 +12335,7 @@ def write_summary(
         summary.append(
             f"macro_next_7d_expectations\tsales_min=${n_exp.get('expected_daily_sales_min', 0):.2f}/d"
             f"\tsales_floor=${n_exp.get('circuit_breaker_daily_sales_floor', 0):.2f}/d"
+            f"\tgp_target=${n_exp.get('expected_daily_contribution_profit_target', 0):.2f}/d"
             f"\ttacos_max={n_exp.get('expected_tacos_max', 0):.1f}%"
             f"\tacos_max={n_exp.get('expected_ad_acos_max', 0):.1f}%"
         )
@@ -11308,6 +12412,18 @@ def write_summary(
         q_pats = rules.get("quarantined_self_title_patterns") or rules.get("_quarantined_is_not")
         summary.append("quarantined_self_contradictory_rules\t" + ", ".join(str(x) for x in q_pats))
     summary.append(f"active_negatives_total\t{len(active_neg_dict)}")
+    self_blocking_count = sum(1 for r in audit_records if r["audit_status"] == "SELF_BLOCKING_NEGATIVE")
+    summary.append(f"self_blocking_negatives_count\t{self_blocking_count}")
+    static_neg_cov = (profile or {}).get("static_negatives_coverage") or evaluate_static_negatives_coverage(None, meta)
+    summary.append(
+        f"static_negatives_coverage\tstatus={static_neg_cov.get('status', 'DATA_MISSING')}"
+        f"\tsp_api_available={static_neg_cov.get('sp_api_available', False)}"
+        f"\ttruncated={static_neg_cov.get('any_truncated', False)}"
+        f"\ttruncated_tools={','.join(static_neg_cov.get('truncated_tools') or []) or 'NONE'}"
+        f"\tnote={static_neg_cov.get('note', '')}"
+    )
+    if static_neg_cov.get("data_missing_flag"):
+        summary.append(f"static_negatives_data_missing\t{static_neg_cov['data_missing_flag']}")
     promoted_active_count = sum(1 for r in audit_records if r["audit_status"] == "PROMOTED_MIGRATED_PROTECTED")
     summary.append(f"promoted_migrated_protected\t{promoted_active_count}")
     migrated_paused_count = sum(1 for r in audit_records if r["audit_status"] == "MIGRATED_BUT_PAUSED_IN_EXACT")
@@ -11589,6 +12705,7 @@ def main() -> None:
     )
 
     # Sync settled v2 stage_ctx & thresholds back to profile & financial_profile.json
+    profile["static_negatives_coverage"] = evaluate_static_negatives_coverage(src=src, meta=meta)
     profile["stage_context"] = {k: v for k, v in stage_ctx.items() if k != "config"}
     profile["stage_mode"] = stage_ctx["stage_mode"]
     profile["peak_overlay"] = stage_ctx["peak_overlay"]

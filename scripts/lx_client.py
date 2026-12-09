@@ -189,13 +189,24 @@ def call_tool(name: str, arguments: dict | None = None) -> Any:
         return {"raw": raw}
 
 
-def help(query: str | None = None) -> Any:
-    args = {"query": query} if query else {}
+def help(query: str | None = None, offset: int | None = None, limit: int | None = None) -> Any:
+    args: dict[str, Any] = {}
+    if query:
+        args["query"] = query
+    if offset is not None:
+        args["offset"] = int(offset)
+    if limit is not None:
+        args["limit"] = int(limit)
     return call_tool("help", args)
 
 
 def search(tool_id: str) -> Any:
     return call_tool("search", {"toolId": tool_id})
+
+
+def approval_status(approval_ref: str) -> Any:
+    """Query status of an asynchronous LingXing write-operation approval reference (4th MCP entrypoint)."""
+    return call_tool("approval_status", {"approvalRef": approval_ref})
 
 
 _searched_tools: set[str] = set()
@@ -244,9 +255,14 @@ def action(tool_id: str, params: dict | None = None) -> Any:
     return res
 
 
-def extract_api_error(obj: Any) -> str | None:
-    """BUGFIX-9 (D3): Detect non-success API error payloads that would otherwise be silently unwrapped as [].
+_OK_API_CODES = {"", "0", "1", "200", "000000", "200000", "success", "ok"}
 
+
+def extract_api_error(obj: Any) -> str | None:
+    """BUGFIX-9 (D3) + MCP-3 (A-03): Detect non-success API error payloads that would otherwise be silently unwrapped as [].
+
+    Whitelists code="1" (e.g. sales_detail_sec_kill / sales_detail_prime_discount returning code=1, msg="操作成功", success=true)
+    while still rejecting explicit success=false or non-success error codes (e.g. code=102).
     Never returns raw auth headers or secrets; truncates diagnostic message cleanly.
     """
     if obj is None:
@@ -260,18 +276,24 @@ def extract_api_error(obj: Any) -> str | None:
         return None
     if obj.get("isError") is True:
         return str(obj.get("msg") or obj.get("message") or obj.get("error") or "mcp_isError=true")[:240]
+    if obj.get("success") is False:
+        msg = obj.get("msg") or obj.get("message") or obj.get("error") or "success=false"
+        return f"code={obj.get('code')} msg={str(msg)[:200]}".strip()
     for key in ("error", "err_msg", "error_message"):
         val = obj.get(key)
         if val not in (None, "", False, 0):
             return f"{key}={str(val)[:200]}"
     code = obj.get("code")
-    if code is not None and str(code).strip() not in ("", "0", "200", "000000", "200000", "success", "ok"):
+    if code is not None and str(code).strip().lower() not in _OK_API_CODES:
         msg = obj.get("msg") or obj.get("message") or obj.get("detail") or ""
         return f"code={code} msg={str(msg)[:200]}".strip()
     data = obj.get("data")
     if isinstance(data, dict):
+        if data.get("success") is False:
+            d_msg = data.get("msg") or data.get("message") or data.get("error") or "data.success=false"
+            return f"data.code={data.get('code')} msg={str(d_msg)[:200]}".strip()
         d_code = data.get("code")
-        if d_code is not None and str(d_code).strip() not in ("", "0", "200", "000000", "200000", "success", "ok"):
+        if d_code is not None and str(d_code).strip().lower() not in _OK_API_CODES:
             d_msg = data.get("msg") or data.get("message") or data.get("detail") or ""
             return f"data.code={d_code} msg={str(d_msg)[:200]}".strip()
         if data.get("error") not in (None, "", False, 0):
@@ -316,7 +338,7 @@ def _declared_total(payload: Any) -> int | None:
     for _ in range(4):
         if not isinstance(cur, dict):
             return None
-        for key in ("total", "total_count", "totalCount", "total_size", "count"):
+        for key in ("total", "total_count", "totalCount", "total_size", "count", "recordsFiltered", "recordsTotal"):
             val = cur.get(key)
             if isinstance(val, bool):
                 continue

@@ -41,7 +41,7 @@
 | **大促叠加态 (`PEAK`)** | `{NONE / PRE_HEAT / PEAK_DAY / POST_COOLDOWN}` | 注明数据窗口锚定日与促销检测结果；`PEAK_DAY` 放宽 ACOS ×1.2 且禁非 P0 砍价，`POST_COOLDOWN` 屏蔽休克回踩 |
 | **目标 ACOS / 目标 TACOS** | `ACOS ≤ {target_acos}%` ｜ `TACOS ≤ {target_tacos}%` | 由阶段公式 + 财务决策口径 `CM%` 推导；若处于 `STOP_LOSS` 明确宣告“广告不可持续区，优先修价/修成本/修退货” |
 | **阈值缩放基准 (`TCPA` & `CVR_base`)** | `TCPA` = `` `${tcpa}` `` ｜ 组合基准 `CVR_base` = `{cvr_base_pct}%` | 失败测试：`≥ {fail_clicks}` 点击或 `` `${fail_spend}` `` 0单；失血熔断：7d `` `${cb_7d}` `` / 3d `` `${cb_3d}` `` 0单；平滑先验 `k={cvr_prior_k}` |
-| **北极星量化底线（下期必对账）** | 日均销额 `≥` `` `${sales_min}/d` ``（地板 `` `${sales_floor}/d` ``）｜ 日均贡献利润目标 `` `${gp_target}/d` `` | 核心词作战表目标 OR 同步写入 `db/expectations/{KEY}_expectations.json` |
+| **北极星量化底线（下期必对账，`### 0.0` 必渲染非空值）** | 日均销额 `≥` `` `${sales_min}/d` ``（熔断地板 `` `${sales_floor}/d` ``）｜ 日均贡献利润目标 `` `${gp_target}/d` `` | 必须从 `macro_scorecard.json`（`rendered_goal_card_00` / `next_7d_expectations`）或 `summary.txt`（`macro_next_7d_expectations`）原样回填，严禁漏印地板或利润目标（`validate_playbook_report.py --strict-goal-card` 硬校验） |
 | **全局变更预算上限 (`§5.4`)** | 占在跑 30d 日均花费 `` `${daily_spend}/d` `` 的 `{35% / 20%}` = `` `${cap_usd}/d` `` | 本期实际占用 `` `${used_usd}/d` `` (`{used_pct}%`)，超额 `{deferred_cnt}` 条排入 `next_cycle_queue.tsv`（P0/P1 豁免） |
 
 ### 0.1 Listing 流量底盘脆弱度分级与本品 IS / IS NOT 核心画像
@@ -86,7 +86,7 @@
 | 北极星核心指标 | 30天日均基线 | 前7天日均 (`T-14~T-8`) | 近7天最新日均 (`T-7~T-1`) | 7天环比变化 (`Δ%`) | 上期设定预期目标 | 达成裁决 |
 |---|---|---|---|---|---|---|
 | 全店真实日均销售额 (USD) | `` `$XXX.XX` `` | `` `$XXX.XX` `` | `` `$XXX.XX` `` | `+X.X%` | `≥` `` `$XXX.XX` ``/天 | 达标 / 预警 |
-| 近7d日均预估毛利 (`predict_gross_profit`) | `` `$XX.XX` `` | `` `$XX.XX` `` | `` `$XX.XX` `` | `+X.X%` | 毛利稳步改善 | 盈利扩张 / 减亏向好 / 承压 |
+| 近7d日均权责贡献毛利 (`daily_contribution_profit`) | `` `$XX.XX` `` | `` `$XX.XX` `` | `` `$XX.XX` `` | `+X.X%` | 达标 `` `${gp_target}/d` `` | 盈利扩张 / 减亏向好 / 承压 |
 | 全店日均总单量 (Units) | `XX.X` 单 | `XX.X` 单 | `XX.X` 单 | `+X.X%` | 稳中有升 | 达标 / 缩量预警 |
 | 日均自然单量与自然单占比 | `XX.X` 单 (`XX.X%`) | `XX.X` 单 (`XX.X%`) | `XX.X` 单 (`XX.X%`) | `+X.X%` | 自然占比持续抬升 | 飞轮扩张 / 承压 |
 | 自然转化率 (`Nature CVR`) vs 广告 `Ad CVR` | `X.XX%` / `XX.X%` | `X.XX%` / `XX.X%` | `X.XX%` / `XX.X%` | `+X.XX pp` | 自然承接稳步提升 | 承接增强 / 波动 |

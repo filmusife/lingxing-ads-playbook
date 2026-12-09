@@ -124,7 +124,7 @@ def normalize_close_variant(phrase: str) -> str:
     """Normalize an Amazon keyword / search term into its canonical close-variant key.
 
     Normalizes case, invisible Unicode (including U+FFFC between words), possessives ('s),
-    trailing apostrophes (coffee grinder'), hyphens (coffee-grinder), punctuation, extra whitespace,
+    trailing apostrophes (widget holder'), hyphens (widget-holder), punctuation, extra whitespace,
     and per-token singular/plural forms.
     """
     raw = INVISIBLE_UNICODE_RE.sub(" ", str(phrase or "")).strip().lower()
@@ -133,7 +133,7 @@ def normalize_close_variant(phrase: str) -> str:
     # Normalize curly apostrophes and strip possessive 's before punctuation removal
     raw = raw.replace("\u2019", "'").replace("\u2018", "'").replace("`", "'")
     raw = re.sub(r"'s\b", "", raw)
-    # Replace punctuation/hyphens/apostrophes with spaces so 'coffee-grinder' == 'coffee grinder'
+    # Replace punctuation/hyphens/apostrophes with spaces so 'widget-holder' == 'widget holder'
     cleaned = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", " ", raw).strip()
     if not cleaned:
         return ""
@@ -339,6 +339,10 @@ DEFAULT_RULE_CONFIG: dict[str, Any] = {
     "low_stock_buffer_days": 14,
     "lead_time_days": None,
     "clearance": False,
+    "e4_min_imp_7d": 1000,
+    "e4_min_clicks_7d": 15,
+    "e4_min_spend_7d": 10.0,
+    "e4_max_imp_drop_pct": -50.0,
 }
 
 
@@ -434,6 +438,10 @@ def resolve_rule_config(rules: dict | None) -> dict[str, Any]:
     cfg["organic_fragile_cvr"] = max(0.0, min(20.0, float(cfg["organic_fragile_cvr"])))
     cfg["organic_fragile_adv_share"] = max(20.0, min(100.0, float(cfg["organic_fragile_adv_share"])))
     cfg["organic_fragile_orders"] = max(1, min(1000, int(cfg["organic_fragile_orders"])))
+    cfg["e4_min_imp_7d"] = max(100, min(50000, int(cfg["e4_min_imp_7d"])))
+    cfg["e4_min_clicks_7d"] = max(3, min(200, int(cfg["e4_min_clicks_7d"])))
+    cfg["e4_min_spend_7d"] = max(2.0, min(500.0, float(cfg["e4_min_spend_7d"])))
+    cfg["e4_max_imp_drop_pct"] = max(-95.0, min(-10.0, float(cfg["e4_max_imp_drop_pct"])))
     return cfg
 
 
@@ -684,6 +692,27 @@ def determine_stage_and_targets(
         else "; ".join(auto_reasons)
     )
 
+    # BUGFIX-18 (CE-08): Non-destructive observability alert ONLY — strictly preserves STOP_LOSS > CLEARANCE priority!
+    clearance_feature_met = bool(
+        cfg.get("clearance")
+        or (inv_denom > 0 and inv_age_181_plus > 0 and (inv_age_181_plus / inv_denom >= 0.50 and dos >= 180))
+    )
+    clearance_stop_loss_overlap_alert = bool(stage_mode == "STOP_LOSS" and clearance_feature_met)
+    clearance_stop_loss_overlap_note = ""
+    if clearance_stop_loss_overlap_alert:
+        age_pct_obs = min(100.0, inv_age_181_plus / inv_denom * 100.0) if inv_denom > 0 else 0.0
+        promo_fee_obs = abs(_safe_float(fin.get("promotion_fee"), 0.0))
+        tot_sales_obs = _safe_float(fin.get("total_sales"), 0.0)
+        ex_promo_be_str = ""
+        if promo_fee_obs > 0 and tot_sales_obs > 0:
+            ex_promo_be = round((pre_ad_contrib + promo_fee_obs) / tot_sales_obs * 100.0, 2)
+            ex_promo_be_str = f"；剔除一次性促销费 ${promo_fee_obs:.2f} 后参考保本={ex_promo_be:.2f}%"
+        clearance_stop_loss_overlap_note = (
+            f"[CE-08 观测告警·高库龄清仓与STOP_LOSS叠加] 当前保持 STOP_LOSS 优先级不变（未改策略门禁），"
+            f"但检测到超180天高库龄清仓特征（>180天={int(inv_age_181_plus)}/{int(inv_denom)}件={age_pct_obs:.1f}%, DOS={dos:.0f}天{ex_promo_be_str}）；"
+            f"如确需清仓请由运营人工评估并显式传入 --stage-mode CLEARANCE 或在 rules.json 设置 clearance=true。"
+        )
+
     # Target ACOS & Target TACOS derivation by Stage Mode (§1.1 & §2.1)
     target_net_margin = _safe_float(cfg.get("target_net_margin"), 10.0)
     refund_lv1 = _safe_float(cfg.get("refund_lv1"), 12.0)
@@ -855,6 +884,8 @@ def determine_stage_and_targets(
         "avg_price": round(avg_price, 2),
         "ad_unsustainable_zone": ad_unsustainable_zone,
         "zero_ad_loss_circuit_breaker": zero_ad_loss_cb,
+        "clearance_stop_loss_overlap_alert": clearance_stop_loss_overlap_alert,
+        "clearance_stop_loss_overlap_note": clearance_stop_loss_overlap_note,
         "cogs_data_missing": cogs_data_missing,
         "cogs_is_estimated": cogs_is_estimated,
         "critical_refund_lv1": critical_refund_lv1,
@@ -1066,7 +1097,7 @@ def build_core_keyword_battlecard(
     def _agg_kws(rows: list[dict] | None) -> dict[str, dict]:
         out: dict[str, dict] = defaultdict(lambda: {"spend": 0.0, "sales": 0.0, "orders": 0, "clicks": 0, "camps": set(), "enabled_camps": set()})
         for r in (rows or []):
-            t = str(r.get("keyword_text") or r.get("targeting_text") or "").strip().lower()
+            t = strip_invisible_unicode(r.get("keyword_text") or r.get("targeting_text") or "").strip().lower()
             if not t:
                 continue
             cn = str(r.get("campaign_name") or "").strip()
@@ -1088,7 +1119,7 @@ def build_core_keyword_battlecard(
     # Also aggregate converting non-ASIN search terms as fallback when portfolio relies on Auto/Broad or lacks xydc_ranks
     perf_st: dict[str, dict] = defaultdict(lambda: {"spend": 0.0, "sales": 0.0, "orders": 0, "clicks": 0, "camps": set(), "enabled_camps": set()})
     for sr in (search_terms or []):
-        q = str(sr.get("query") or "").strip().lower()
+        q = strip_invisible_unicode(sr.get("query") or "").strip().lower()
         if not q or re.fullmatch(r"b0[0-9a-z]{8}", q):
             continue
         cn = str(sr.get("campaign_name") or "").strip()
@@ -1101,11 +1132,22 @@ def build_core_keyword_battlecard(
             if camp_state.get(cn, "enabled") == "enabled":
                 perf_st[q]["enabled_camps"].add(cn)
 
+    # BUGFIX-18 (CE-14): Deduplicate xydc_map keys after stripping U+FFFC / invisible unicode so ghost rows never double-appear!
+    clean_xydc_map: dict[str, dict] = {}
+    for raw_k, raw_v in (xydc_map or {}).items():
+        ck = strip_invisible_unicode(raw_k).strip().lower()
+        if not ck or not isinstance(raw_v, dict):
+            continue
+        prev_v = clean_xydc_map.get(ck)
+        if prev_v is None or _safe_float(raw_v.get("total_traffic")) > _safe_float(prev_v.get("total_traffic")):
+            clean_xydc_map[ck] = raw_v
+    xydc_map = clean_xydc_map
+
     prior_targets_map: dict[str, dict] = {}
     if isinstance(prior_expectations, dict):
         for item in (prior_expectations.get("core_keyword_targets") or []):
             if isinstance(item, dict) and item.get("keyword"):
-                prior_targets_map[str(item["keyword"]).strip().lower()] = item
+                prior_targets_map[strip_invisible_unicode(item["keyword"]).strip().lower()] = item
 
     # Gather candidate universe from xydc_map + converting keywords + converting search terms
     cand_terms: set[str] = set()
@@ -1476,16 +1518,50 @@ def build_brand_display_health(
         brand_covered = bool(brand and any(brand in kt for kt in c_kws)) or (brand and brand in cname.lower())
         battle_hits = sorted(c_kws & battle_terms)
 
-        # NTB telemetry check
-        ntb_ord = c.get("ntb_orders") or c.get("new_to_brand_orders") or c.get("units_sold_new_to_brand")
-        ntb_pct = c.get("ntb_orders_pct") or c.get("percent_of_orders_new_to_brand")
-        ntb_display = (
-            f"{int(_safe_float(ntb_ord))}单 ({_safe_float(ntb_pct):.1f}%)"
-            if ntb_ord is not None
-            else "DATA_MISSING: NTB"
-        )
+        # MCP-2 (A-02): NTB telemetry check — read real LingXing bn_* fields first (preserve 0 as valid, not None!)
+        def _first_present(d: dict, *keys: str):
+            for k in keys:
+                v = d.get(k)
+                if v is not None and str(v).strip() not in ("", "None", "null", "--"):
+                    return v
+            return None
+
+        ntb_ord = _first_present(c, "bn_orders", "ntb_orders", "new_to_brand_orders", "units_sold_new_to_brand")
+        ntb_pct = _first_present(c, "bn_orders_percentage", "ntb_orders_pct", "percent_of_orders_new_to_brand")
+        ntb_sales = _first_present(c, "bn_sales", "ntb_sales", "new_to_brand_sales")
+        ntb_sales_pct = _first_present(c, "bn_sales_percentage", "ntb_sales_pct")
+        branded_search = _first_present(c, "branded_search", "branded_searches")
+        dpv_val = _first_present(c, "dpv", "detail_page_views")
+        vtr_val = _first_present(c, "vtr")
+        vctr_val = _first_present(c, "vctr")
+        cost_type_val = str(c.get("cost_type") or "").strip().upper()
+
+        if ntb_ord is not None:
+            ntb_ord_i = int(_safe_float(ntb_ord))
+            ntb_pct_f = _safe_float(ntb_pct) if ntb_pct is not None else (round(ntb_ord_i / od * 100.0, 1) if od > 0 else 0.0)
+            ntb_display = f"{ntb_ord_i}单 ({ntb_pct_f:.1f}%)"
+            if ntb_sales is not None:
+                ntb_display += f" / 销额${_safe_float(ntb_sales):.2f}"
+                if ntb_sales_pct is not None:
+                    ntb_display += f"({_safe_float(ntb_sales_pct):.1f}%)"
+        else:
+            ntb_display = "DATA_MISSING: NTB"
 
         notes: list[str] = ["归因窗口=14天(不与SP 7天ACOS直接横比)"]
+        if cost_type_val == "VCPM":
+            notes.append("计费模式=vCPM(含浏览归因，须结合NTB/DPV评估)")
+        if dpv_val is not None or branded_search is not None or vtr_val is not None:
+            extra_m = []
+            if dpv_val is not None:
+                extra_m.append(f"DPV={int(_safe_float(dpv_val))}")
+            if branded_search is not None:
+                extra_m.append(f"品牌搜索={int(_safe_float(branded_search))}")
+            if vtr_val is not None:
+                extra_m.append(f"VTR={_safe_float(vtr_val):.1f}%")
+            if vctr_val is not None:
+                extra_m.append(f"vCTR={_safe_float(vctr_val):.1f}%")
+            if extra_m:
+                notes.append("品牌触达(" + ", ".join(extra_m) + ")")
         if is_shared:
             notes.append(f"多品共享保护({int(_safe_float(c.get('shared_asin_count'), 2))}个ASIN，禁止单品视角误关)")
         if fmt == "SBV":
@@ -1544,29 +1620,173 @@ def build_brand_display_health(
     return bd_rows
 
 
+_E1_PREFIX_STRIP_RE = re.compile(r"\[例外\s*E1[^\]]*\]\s*", re.I)
+
+
 def is_p0_compliance_negative_item(item: dict | None) -> bool:
-    """BUGFIX-8: Scope E1 (P0_COMPLIANCE_NEGATIVE) strictly to P0 contraband / hard-misfit (IS NOT / competitor brand)
-    and safety Remove_Negative actions — NEVER tag routine Stage-2 migration isolation or routine efficiency negatives as E1 P0!
+    """BUGFIX-8 + BUGFIX-12 (N3): Scope E1 (P0_COMPLIANCE_NEGATIVE) strictly to P0 contraband / hard-misfit
+    (IS NOT / competitor brand) and safety Remove_Negative actions.
+
+    Always strips any inherited `[例外 E1...]` prefix BEFORE keyword inspection and defaults to False
+    when neither explicit `is_p0=True` nor genuine compliance/IS-NOT/self-block evidence is present!
     """
     if not isinstance(item, dict):
-        return True
+        return False
     act = str(item.get("action_type") or "").strip()
     if act == "Remove_Negative":
         return True
     if "is_p0" in item and item.get("is_p0") is not None:
         return bool(item.get("is_p0"))
-    rsn = str(item.get("reason") or "")
+    raw_rsn = str(item.get("reason") or "")
+    rsn = _E1_PREFIX_STRIP_RE.sub("", raw_rsn).strip()
     rsn_low = rsn.lower()
-    if any(k in rsn for k in ("合规", "违禁", "物理冲突", "硬冲突", "错品", "竞品品牌", "IS NOT", "is_not", "防火墙", "自锁")):
-        return True
-    if any(k in rsn_low for k in ("firewall", "contraband", "hard_misfit", "competitor_brand", "self_blocking")):
-        return True
-    # Routine Stage-2 isolation or non-P0 efficiency negatives must NOT carry [例外 E1·P0合规/错品]
+    # Explicit routine-negative signals are never P0 unless is_p0=True was set above
     if act in ("Negative_Exact", "Negative_Phrase", "Negative_Target") and any(
         k in rsn for k in ("移词二阶段闭环隔离", "非独立投放词由宽泛/自动匹配触发", "竞品ASIN商品投放否定", "高耗零单词根词组否定", "极端亏损非核心词根否定")
     ):
         return False
-    return True
+    if any(k in rsn for k in ("违禁", "物理冲突", "硬冲突", "竞品品牌", "IS NOT", "is_not", "防火墙", "自锁", "合规风险", "合规暂停")):
+        return True
+    if any(k in rsn_low for k in ("firewall", "contraband", "hard_misfit", "competitor_brand", "self_blocking")):
+        return True
+    return False
+
+
+def is_campaign_near_dark(
+    camp: dict[str, Any] | None,
+    *,
+    tcpa: float = 0.0,
+) -> tuple[bool, str]:
+    """Detect whether an enabled campaign is already nearly silent in the recent 7d window
+    so non-emergency placement cuts do not push it to permanent zero impressions.
+
+    Returns (is_near_dark, reason).
+    """
+    c = camp or {}
+    imp_7d = int(round(_safe_float(c.get("imp_7d"), 0.0)))
+    clk_7d = int(round(_safe_float(c.get("clk_7d"), 0.0)))
+    spend_7d = _safe_float(c.get("spend_7d"), 0.0)
+    min_live_spend = max(2.0, round(0.5 * max(0.0, _safe_float(tcpa, 0.0)), 2))
+    if imp_7d < 200 and clk_7d < 3 and spend_7d < min_live_spend:
+        return (
+            True,
+            f"近7d曝光已极低(曝光{imp_7d}<200/点击{clk_7d}<3/花费${spend_7d:.2f}<${min_live_spend:.2f})，暂缓非紧急降溢价防彻底静音",
+        )
+    return False, ""
+
+
+def evaluate_anti_drift_throttle_gate(
+    camp: dict[str, Any] | None,
+    *,
+    eval_target_acos: float,
+    tcpa: float = 0.0,
+    cfg: dict[str, Any] | None = None,
+    mode: str = "E4",
+) -> tuple[bool, str]:
+    """§5.1 E4/E5 Anti-Starvation & Drift-Risk Gate (v2.2.2).
+
+    Prevents `Anti_Drift_Base_Bid_Throttle` (-15% linked base-bid cut) from firing on
+    already low-exposure, low-click, contracted, or recently-recovering campaigns where
+    there is no real PP/ROS/OFF flood risk and stacking a base-bid cut on top of a TOS
+    cut would silence impressions altogether.
+
+    Returns (allowed: bool, block_reason: str).
+    """
+    c = camp or {}
+    rc = cfg if isinstance(cfg, dict) else DEFAULT_RULE_CONFIG
+    target_acos = max(1.0, _safe_float(eval_target_acos, 20.0))
+    tcpa_val = max(0.0, _safe_float(tcpa, 0.0))
+
+    imp_7d = int(round(_safe_float(c.get("imp_7d"), 0.0)))
+    clk_7d = int(round(_safe_float(c.get("clk_7d"), 0.0)))
+    spend_7d = _safe_float(c.get("spend_7d"), 0.0)
+    ord_7d = int(round(_safe_float(c.get("ord_7d"), 0.0)))
+    acos_7d = _safe_float(c.get("acos_7d"), 0.0)
+    ord_3d = int(round(_safe_float(c.get("ord_3d"), 0.0)))
+    acos_3d = _safe_float(c.get("acos_3d"), 0.0)
+    delta_imp_pct = _safe_float(c.get("delta_imp_pct"), 0.0)
+    rp7 = c.get("real_placements_7d") if isinstance(c.get("real_placements_7d"), dict) else {}
+
+    mode_u = str(mode or "E4").strip().upper()
+
+    if mode_u == "E5":
+        min_e5_spend = max(8.0, round(1.0 * tcpa_val, 2))
+        if imp_7d < 300 or spend_7d < min_e5_spend or delta_imp_pct <= -70.0:
+            return (
+                False,
+                f"近7d整体流量已偏低或萎缩(曝光{imp_7d}/花费${spend_7d:.2f}/ΔImp {delta_imp_pct:+.1f}%)，"
+                "仅切最小化站外策略、拦截E5联动降基础竞价防误杀站内曝光",
+            )
+        if rp7:
+            off_7d = rp7.get("OFF") if isinstance(rp7.get("OFF"), dict) else {}
+            off_7d_sp = _safe_float(off_7d.get("spend"), 0.0)
+            min_off_7d = max(3.0, round(0.5 * tcpa_val, 2))
+            if off_7d_sp < min_off_7d:
+                return (
+                    False,
+                    f"近7d站外OFF AMAZON花费已降至${off_7d_sp:.2f}(<${min_off_7d:.2f})，"
+                    "仅切最小化站外策略、无须叠加E5降基础竞价",
+                )
+        return True, ""
+
+    # Default: E4 (Auto / Broad TOS-cut anti-drift gate)
+    min_imp_7d = int(rc.get("e4_min_imp_7d", 1000))
+    min_clk_7d = int(rc.get("e4_min_clicks_7d", 15))
+    min_sp_7d = max(_safe_float(rc.get("e4_min_spend_7d"), 10.0), round(1.5 * tcpa_val, 2))
+    max_imp_drop = _safe_float(rc.get("e4_max_imp_drop_pct"), -50.0)
+
+    # Gate 1: Must have sufficient recent 7d delivery volume (never trigger on 30d legacy spend alone)
+    if imp_7d < min_imp_7d or clk_7d < min_clk_7d or spend_7d < min_sp_7d:
+        return (
+            False,
+            f"近7d体量不足(曝光{imp_7d}<{min_imp_7d}或点击{clk_7d}<{min_clk_7d}或花费${spend_7d:.2f}<${min_sp_7d:.2f})，"
+            "为防压TOS再降基础竞价导致静音断流已拦截E4联动降价",
+        )
+
+    # Gate 2: Must not already be in steep impression contraction vs 30d baseline
+    if delta_imp_pct <= max_imp_drop:
+        return (
+            False,
+            f"近3d日均曝光已大幅回落({delta_imp_pct:+.1f}% <= {max_imp_drop:.0f}%)，"
+            "存在静音断流风险，已拦截E4联动降基础竞价",
+        )
+
+    # Gate 3: Do not stack E4 cut when recent 7d or 3d efficiency is already converting cleanly
+    if ord_7d >= 1 and 0.0 < acos_7d <= target_acos * 1.15:
+        return (
+            False,
+            f"近7d已出单且投产受控({ord_7d}单, ACOS {acos_7d:.1f}% <= {target_acos * 1.15:.1f}%)，"
+            "无须叠加E4联动降基础竞价",
+        )
+    if ord_3d >= 1 and 0.0 < acos_3d <= target_acos * 1.25:
+        return (
+            False,
+            f"近3d已出单且投产向好({ord_3d}单, ACOS {acos_3d:.1f}% <= {target_acos * 1.25:.1f}%)，"
+            "已拦截E4联动降基础竞价",
+        )
+
+    # Gate 4: When 7d real placement data exists, require either high active 7d spend or actual PP/ROS bleed
+    if rp7:
+        pp_7d = rp7.get("PP") if isinstance(rp7.get("PP"), dict) else {}
+        ros_7d = rp7.get("ROS") if isinstance(rp7.get("ROS"), dict) else {}
+        non_tos_sp = _safe_float(pp_7d.get("spend"), 0.0) + _safe_float(ros_7d.get("spend"), 0.0)
+        non_tos_ord = int(round(_safe_float(pp_7d.get("orders"), 0.0) + _safe_float(ros_7d.get("orders"), 0.0)))
+        non_tos_sales = _safe_float(pp_7d.get("sales"), 0.0) + _safe_float(ros_7d.get("sales"), 0.0)
+        non_tos_acos = (non_tos_sp / non_tos_sales * 100.0) if non_tos_sales > 0 else (999.0 if non_tos_sp > 0 else 0.0)
+
+        high_active_burner = spend_7d >= max(20.0, round(3.0 * tcpa_val, 2))
+        non_tos_bleeding = (
+            non_tos_sp >= max(5.0, round(1.0 * tcpa_val, 2))
+            and (non_tos_ord == 0 or non_tos_acos > target_acos * 1.25)
+        )
+        if not high_active_burner and not non_tos_bleeding:
+            return (
+                False,
+                f"近7d非顶展(PP/ROS)花费仅${non_tos_sp:.2f}且未出现失血泄洪，"
+                "仅单动TOS观察、拦截E4联动降基础竞价",
+            )
+
+    return True, ""
 
 
 def classify_action_lever(action_type: str, item: dict | None = None) -> str:

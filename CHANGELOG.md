@@ -1,6 +1,106 @@
 # Changelog (`lingxing-ads-playbook`)
 
-All notable deterministic bugfixes and calibrated rule changes to the `lingxing-ads-playbook` skill are recorded in this file.
+All notable deterministic bugfixes, MCP contract syncs, and calibrated rule updates to the `lingxing-ads-playbook` skill are recorded in this file.
+
+---
+
+## [v2.2.2] — 2026-12-08 (E4/E5 Anti-Starvation & Low-Exposure Guard)
+
+### Root Cause & Motivation
+- Checking legacy 30d spend via `OR` allowed Exception E4 (`Anti_Drift_Base_Bid_Throttle`, `-15%` linked base-bid cut) to stack on top of a TOS reduction even when a campaign's recent 7d delivery had already contracted to low exposure, recent 7d non-TOS (PP/ROS) bleed was negligible, or recent 3d/7d ACOS had already recovered—creating avoidable double-cut impression starvation risk.
+
+### Changes Implemented
+1. **New Pure Gate Functions (`scripts/v2_policy.py`)**:
+   - Added `evaluate_anti_drift_throttle_gate(camp, eval_target_acos, tcpa, cfg, mode="E4"|"E5")`:
+     - **E4 (Auto/Broad TOS-cut anti-drift)** requires all 4 gates: (1) sufficient recent 7d volume (`imp_7d >= e4_min_imp_7d` [1000], `clk_7d >= e4_min_clicks_7d` [15], `spend_7d >= max(e4_min_spend_7d [10.0], 1.5×TCPA)`); (2) no steep impression contraction (`delta_imp_pct > e4_max_imp_drop_pct` [-50.0%]); (3) not already recovering/converting cleanly in 7d (`ord_7d >= 1 and acos_7d <= target × 1.15`) or 3d (`ord_3d >= 1 and acos_3d <= target × 1.25`); (4) when 7d placement data exists, either high active 7d spend (`>= max($20, 3.0×TCPA)`) or active PP/ROS bleed (`>= max($5, 1.0×TCPA)` with 0 orders or over-target ACOS).
+     - **E5 (OFF AMAZON ≥ 50% anti-drift)** requires active recent overall delivery (`imp_7d >= 300`, `spend_7d >= max($8, 1.0×TCPA)`, `delta_imp_pct > -70%`) and active 7d OFF AMAZON bleed (`off_7d_spend >= max($3, 0.5×TCPA)` when 7d placement data exists); otherwise only switches strategy to `Minimize Off-Amazon` without cutting base bid.
+   - Added `is_campaign_near_dark(camp, tcpa)`: pauses non-emergency auto/broad placement cuts when a campaign is already nearly silent (`imp_7d < 200`, `clk_7d < 3`, `spend_7d < max($2, 0.5×TCPA)`).
+   - Added optional Appendix A rule overrides (`e4_min_imp_7d`, `e4_min_clicks_7d`, `e4_min_spend_7d`, `e4_max_imp_drop_pct`) to `DEFAULT_RULE_CONFIG` and `resolve_rule_config` (100% backward compatible).
+2. **Engine & Inheritance Integration (`scripts/analyze_ads_bundle.py`)**:
+   - Wired `evaluate_anti_drift_throttle_gate` and `is_campaign_near_dark` across Auto E4, Broad E4, OFF AMAZON E5, and historical recommendation inheritance (`§11.7b`), appending transparent `（防静音保护：...）` notes to paired `Placement_TOS_PP_ROS` / `Update_Bidding_Strategy` reasons when E4/E5 is blocked.
+3. **Documentation Sync**:
+   - Updated `SKILL.md` (`v2.2.2`, §5.1 E4/E5 & Appendix A), `references/analysis-framework.md` (§22.2), and `references/product-rules-template.json`.
+
+---
+
+## [v2.2.1] — 2026-12-08 (Static Negatives Read-API Sync)
+
+### Governance & Strategy Gate Summary
+- **Strategy / Threshold Changes (`THRESHOLD` / `RULE_*`)**: **`0`** modifications (pure upstream read-API sync + static-negative scope/parsing adaptation; zero edits to `v2_policy.py` thresholds, bid steps, mode priorities, 13-section report structure, or 7-column `bulk_adjustments.tsv`).
+- **Zero Deletions (Deprecate Only)**: Legacy removed upstream APIs (`ad_sp_negative_target_list`, `ad_hsa_negative_keywords`, `ad_hsa_negative_targets`) remain explicitly documented as `DEPRECATED` with replacement mappings in `references/tool-params.md`.
+
+### New Static Negative Read APIs Integrated (5 Endpoints)
+1. **Adaptive Live-Schema Probing (`scripts/fetch_ads_bundle.py`, `scripts/lx_client.py`)**:
+   - Added `_probe_tool_schema` + `_build_strict_schema_params` + `_call_negative_list_adaptive`: probes `lx.search(tool_id)` at most once per fetch session, caches declared `properties`/`required`/`types`, strictly filters outgoing keys (`additionalProperties: false`, **0 HTTP 422**), and auto-unlocks full pagination (`page`/`length`) and `campaign_id`/`portfolio_id` filters whenever upstream schemas expand.
+   - Added `"recordsFiltered"` / `"recordsTotal"` support to `lx_client._declared_total()`.
+2. **`ad_sp_negative_keyword_profile_list` → `sp_negative_keywords.json`**:
+   - Current schema (`profile_id` required; `negative_level`/`match_type`/`state`/`keyword`/`accurate` optional; default unpaginated page + `recordsFiltered`).
+   - Uses campaign-level pull (`negative_level=["campaign"], state="enabled"`) + prioritized targeted reverse-lookup (`≤ 40` deduplicated enabled keyword probes prioritizing 0-imp/low-imp & core exact/phrase/broad terms with reserved `negativePhrase` truncation-split slots) using `accurate="1"` plus deterministic singular/plural & hyphen close-variant probes (`widget holders`, `widget-holder`); merges with `search_terms.json` (`st_negatives[]`/`kw_negatives[]`) by `keyword_id`.
+3. **`ad_sp_negative_target_profile_list` → `sp_negative_targets.json`**:
+   - Queries per active SP `campaign_id=[cid]` (`state="enabled"`, plus `negative_level=["campaign"]` supplement when truncated); deduplicates by `target_id` and merges with `search_terms.json`.
+4. **`ad_sb_negative_keyword_profile_list` & `ad_sb_negative_target_profile_list` → `hsa_negative_keywords.json` & `hsa_negative_targets.json`**:
+   - Queries real local/shared SB & SBV `(campaign_id=[cid], ad_group_id=[ag_id])` pairs (with required `accurate="0"` for keywords and automatic `ad_campaign_group_report(sponsored_type=["sb","sbv","hsa"])` discovery for shared SB campaigns missing local `ad_group_id`), splitting truncated SB keyword queries by `negativePhrase`/`negativeExact`.
+5. **`ad_sd_negative_target_profile_list` → `sd_negative_targets.json`**:
+   - Queries real local/shared SD campaigns passing **single-string `campaign_id`** (never a list), deduplicated by `target_id`.
+6. **Honest Truncation Telemetry & Campaign vs Ad-Group Scope Semantics (`scripts/analyze_ads_bundle.py`)**:
+   - Persists per-tool `recordsFiltered`, `fetched_raw_rows`, `returned_rows`, `truncated`, `schema_has_pagination`, and `schema_has_campaign_filter` in `meta.json["static_negatives_meta"]` and `static_negatives_meta.json`.
+   - Upgraded `extract_active_negatives` to merge all 5 static negative JSON files (`sp_negative_*`, `hsa_negative_*`, `sd_negative_targets.json`), `search_terms.json`, and active operation logs (replaying chronological state so archived/deleted negatives are excluded) while preserving real `keyword_id`/`target_id`/`negative_level`/`created_at`/`source`.
+   - Unified campaign-level (`negative_level="活动层级"` / `"campaign"`, `ad_group_id="0"`) vs ad-group-level (`"组层级"` / `"ad_group"`) scope checks across `audit_active_negatives`, `assess_and_write_placements`, shock/recovery suppression (`Probe_Bid_Recovery`), inheritance guards, and search-term deduplication.
+   - Added `evaluate_static_negatives_coverage` distinguishing `COMPLETE`, `PARTIAL_TRUNCATED`, and `DATA_MISSING`.
+
+---
+
+## [v2.2.0] — 2026-12-05 (Upstream API Contract Sync & Data-Integrity Fixes)
+
+### Governance & Strategy Gate Summary
+- **Strategy / Threshold Changes (`THRESHOLD` / `RULE_*`)**: **`0`** live modifications under strict calibration governance (`≥ 8` Grade A/B pre-registered mature executed samples required across `≥ 2` cycles or `≥ 2` ASINs). `STOP_LOSS > CLEARANCE` trigger priority remains untouched (`CE-08` only adds a non-destructive observability alert); rating telemetry (`stars`/`ratings`) is observational only.
+- **Shadow Hypotheses Updated**: Refreshed `H-01`..`H-07`, added **`H-08`** (`证据不足`), and expanded the governance framework to **27 rules** in [`references/hypothesis-registry.md`](references/hypothesis-registry.md).
+- **Zero Deletions**: 13-section report structure, 7-column `bulk_adjustments.tsv` schema, `rules.json` Appendix A defaults, and all existing decision rules are preserved 100% intact; removed upstream APIs are retained as `DEPRECATED` with explicit replacements in `references/tool-params.md`.
+
+### Upstream API Contract & Field Sync (`MCP-1` .. `MCP-4`)
+
+1. **`MCP-1` [P0 HIGH] — Replace Removed SB Placement / Static-Negative / HSA / SD Calls**:
+   - **Fix** (`scripts/fetch_ads_bundle.py`, `scripts/analyze_ads_bundle.py`):
+     - Switched SB/SBV 7d placements to official **`get_sb_campaign_placement_report`** (single `YYYY-MM-DD - YYYY-MM-DD` range call; parses `spends`/`bn_*`/`vtr`/`dpv` with legacy aliases; fixed `_detect_ad_format` handling `st == "sbv"`).
+     - Stopped blind calls to deprecated `ad_sp_negative_target_list`, `ad_hsa_campaigns`, `ad_sd_product_ads`, and `ad_hsa_negative_*` (marked `DEPRECATED`); replaced SD ASIN enrichment with `ad_campaign_product_report(sponsored_type=["sd"])` and HSA ASIN enrichment with `ad_campaign_report.creative_asins`.
+     - Derived structured SP active negatives directly from `search_terms.json` `st_negatives[]`/`kw_negatives[]` (`negative_id`, `match_type`, `ng_level`), supplemented by safe-degrading read-only `ad_operation_log_standard(search_type="negative_target")`.
+
+2. **`MCP-2` [P1 HIGH] — `bn_*` NTB & Brand/Video Telemetry Mapping**:
+   - **Root Cause**: Upstream reports return NTB fields under `bn_orders`/`bn_orders_percentage`/`bn_sales`/`bn_sales_percentage`/`bn_cvr`/`branded_search`/`dpv`/`video_5second_views`/`vtr`/`vctr`, while legacy parsing only checked `ntb_orders`/`new_to_brand_orders`, falsely reporting `DATA_MISSING: NTB`.
+   - **Fix** (`scripts/analyze_ads_bundle.py`, `scripts/v2_policy.py`): Prioritize `bn_*` fields (preserving `0` as valid rather than `None`) with full backward compatibility for `ntb_*`/`new_to_brand_*`.
+
+3. **`MCP-3` [P1 MED-HIGH] — `lx_client.extract_api_error()` `code="1"` Success Whitelist & 4th Entrypoint**:
+   - **Fix** (`scripts/lx_client.py`): Whitelisted `code="1"` (`msg="操作成功"` / `success=true`) while continuing to reject `success=false` and error codes (`code=102`); added `offset`/`limit` to `help()` and exposed `approval_status(approval_ref)`.
+
+4. **`MCP-4` [P1 MED] — Parameter Schema Fixes, Zero-Cost Field Parsing & Credit Guardrails**:
+   - **Fix** (`scripts/fetch_ads_bundle.py`, `scripts/xydc_client.py`, `scripts/analyze_ads_bundle.py`, `references/tool-params.md`, `references/mcp-connection.md`, `SKILL.md`):
+     - Removed unsupported `sku` from `ad_campaign_keyword_report`; enforced `asin`/`msku` either-or required logic and `≤31d` span clamp on `advertising_ad_analyze_keyword`; clarified `sales_detail_prime_discount` coupon semantics (`coupon_records`) and added safe-degrading `sales_promotional_listing_detail`; aligned `get_sb_campaign_placement_report` (`profile_id` str + `sort_field`/`sort_type`) and `ad_operation_log_standard` (`log_type`/`report_date`/`profile_id` str/`page`/`order`) strictly to live `additionalProperties=False` schemas.
+     - Added zero-cost parsing of `stars`/`ratings`/`strikethrough`/`subscribe` (`rating_summary`, observational only), `trafficRatio`/`searchTermZh`/`searchTermDiffState`/`sbv`/`ac`/`oor`/`sor` (`page_size ≤ 10000`, `sort_field="traffic"`, `\ufffc` strip on ingest), BSR 10-country guard (`US/CA/MX/BR/UK/DE/FR/IT/ES/JP`), `creation_date`/`off_amazon_settings`/`placement_home`/`cost_type`/`PLACEMENT_AMAZON_BUSINESS → B2B`, and FBA `out_stock_date_list`/`low_inventory_level_fee_applied`/`estimated_excess_quantity`.
+     - Documented deprecated upstream tools, `get_sp_campaign_placement_report` strict `profile_id` str rule, and the **500-credit redline** (forbid `generate_category_insight_resource` in daily automated runs; prefer 5-credit `search_market_insight_categories` + weekly-cached `get_keyword_aba_trends`).
+
+### Deterministic Bugfixes Implemented (`BUGFIX-10` .. `BUGFIX-18`)
+
+1. **`BUGFIX-10` [P0 HIGH] — Multi-Ad-Group Entity Key Overwrite Prevention (`scripts/analyze_ads_bundle.py`)**:
+   - Bind cross-window rows by `keyword_id`/`target_id` first, enforce strict `_entity_priority_score` (`state=='enabled' > spends > impressions`) across `_snapshot_keywords`, `_snapshot_targets`, `sync_and_write_entity_full_context`, and `assemble_and_write_adjustments`, preventing paused duplicate ad-group rows from overwriting active enabled bids.
+2. **`BUGFIX-11` [P0 HIGH] — `Negative_Phrase` Self-Blocking Active Broad/Phrase Keywords (`scripts/analyze_ads_bundle.py`)**:
+   - Detect phrase negatives from `st_negatives[]`/`neg_status`, run `v2p.is_phrase_negative_blocking_kw` against enabled keywords in scope, never exempt phrase self-blocking via `enabled_other`, and emit P0 `Remove_Negative` (`match_type="negativePhrase"`, `is_p0=True`, carrying `negative_id`).
+3. **`BUGFIX-12` [P0 HIGH] — Eliminate False `[例外 E1]` Tags on Routine Negatives (`scripts/v2_policy.py`, `scripts/analyze_ads_bundle.py`)**:
+   - Strip `[例外 E1...]` prefix before keyword checking and default to `return False` in `is_p0_compliance_negative_item`; persist and forward explicit `is_p0` through `entity_memory` and `§11.7b` inheritance.
+4. **`BUGFIX-13` [P0 HIGH] — Negative `true_all_in_break_even_tacos` Must Not Fall Back to `marginal_be` (`scripts/analyze_ads_bundle.py`)**:
+   - Preserve real `be_anchor <= 0` when `true_all_in_break_even_tacos <= 0` (never fall back to optimistic `marginal_break_even_acos`), preventing false `MET_EXPECTATION` and inflated `expected_tacos_max` under `STOP_LOSS`.
+5. **`BUGFIX-14` [P1 HIGH] — Block False `PROFIT_OPTIMIZATION_ON_TRACK` on `STOP_LOSS` / Worsening TACOS (`scripts/analyze_ads_bundle.py`)**:
+   - Gate `is_profit_opt_on_track` strictly on `stage_mode != "STOP_LOSS"`, `be_anchor > 0`, `tacos_delta_pp <= 0`, and `effective_eval_tacos <= max(target_tacos*1.30, be_anchor*1.05)`.
+6. **`BUGFIX-15` [P1 HIGH] — Synchronous `nature_cvr`/`adv_rate` Recomputation, Buy Box Backfill & Trailing 0-Session Lag Telemetry (`scripts/analyze_ads_bundle.py`)**:
+   - Recompute `adv_rate` and `nature_cvr` whenever negative `nature_order_items` is recovered via direct orders; backfill `buy_box_percentage` from valid daily performance rows; track `sessions_valid_days`, `sessions_zero_lag_days`, and `sessions_lag_detected` in `macro_scorecard`.
+7. **`BUGFIX-16` [P1 HIGH] — Prevent Next-Day Archiving of Verified `timing_base_value` Edits (`scripts/analyze_ads_bundle.py`)**:
+   - Tag dayparted bid diffs with `bid_basis="timing_base_value"` and exempt verified `timing_base_value` non-bouncing edits from retroactive `DAYPARTING_SNAPSHOT_DRIFT_ARCHIVED`.
+8. **`BUGFIX-17` [P1 MED-HIGH] — Zero Silent Inheritance Evaporation (`scripts/analyze_ads_bundle.py`)**:
+   - Blocked self-ASIN `Harvest_ASIN` across generation, conflict resolution, and `§11.7b`; synchronized conflict-dropped inherited items back into `recommendation_inheritance.tsv` as `SUPERSEDED_BY_DATA` (`OVERRIDDEN_BY_CONFLICT`); persisted `mt=="schedule"` in `entity_memory`; added `_canonicalize_auto_target_key` and scoped `Negative_Phrase` persistence cleanly.
+9. **`BUGFIX-18` [P1 MED] — Price-Sensitive Accrual GP, Dedup, Data-Anchored Memory, Goal Card & Non-Destructive Alert**:
+   - Upgraded daily contribution profit to price-sensitive accrual formula `S*(1 - var_rate) - U*fix_u - A` (`profit_basis="price_sensitive_accrual_contribution_profit"`, with safe fallback when breakdown is absent).
+   - Added `dedup_entity_rows` in `fetch_ads_bundle.py` deduplicating paginated entities by ID; anchored `entity_memory.updated_at` to `gen_date_str`; prevented dual `expectations.json` files on key migration; stripped `\ufffc` and deduplicated `xydc_ranks` & `core_keyword_battlecard.tsv`.
+   - Added `gp_target`, `rendered_goal_card_00`, and `validate_goal_card_00` in `validate_playbook_report.py` (backward-compatible `[WARN]` by default, `[FAIL]` with `--strict-goal-card`).
+   - Added non-destructive `clearance_stop_loss_overlap_alert` / `clearance_stop_loss_overlap_note` in `v2_policy.py` / `summary.txt` when `STOP_LOSS` overlaps `>180d` high-aging clearance criteria (without altering `STOP_LOSS > CLEARANCE` trigger priority).
 
 ---
 

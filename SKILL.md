@@ -2,8 +2,8 @@
 name: lingxing-ads-playbook
 description: 用领星 MCP (LingXing-MCP) + 西柚洞察 MCP (xydc-mcp) 按 ASIN+站点拉取 30d/14d/7d/3d 广告、真实四展位、财务毛利、库存、自然/广告双轨排名与竞品流量活数据，先定产品阶段与经营目标，再做产品匹配优先的 SP/SB/SBV/SD 深度诊断，输出 13 节广告调整手册（含 0.0 阶段目标卡）与零冲突批量表。用户给 ASIN+国家/站点、提到领星广告、广告组合、SP 优化、搜索词否定、基础竞价、位置溢价、分时、或输入 /lingxing-ads、/广告调整 时使用。不用于写 Listing 文案、选品，或没有活数据的空泛广告理论。
 metadata:
-  short-description: Stage-aware Lingxing + Xiyou Amazon ads audit and adjustment playbook (v2)
-  version: 2.1.0
+  short-description: Stage-aware Lingxing + Xiyou Amazon ads audit and adjustment playbook (v2.2.2)
+  version: 2.2.2
 ---
 
 # 领星广告调整手册 v2（阶段驱动 · 利润约束 · 自然排名导向）
@@ -36,7 +36,7 @@ L3 只是约束，任何 L3 优化不得以牺牲 L1/L2 为代价。不要把机
 
 | 模式 | 自动触发条件（按自上而下优先级） | 经营目标 | 目标 ACOS（BE = 决策口径全口径保本，见 §2） | TACOS 护栏 |
 |---|---|---|---|---|
-| `STOP_LOSS` 止损 | `CM ≤ 0`（零广告即亏）或全口径保本 `< 8%` | 止血，优先修复价格/COGS/退货结构 | **广告不可持续区**：不硬压无意义 3% 地板，也不虚设 12% 目标；仅以 `8%` 作极简防守参考，保留品牌防守与已验证盈利精准词，冻结全部扩量 | `0% ~ min(8%, CM%)`，广告仅做最小防守 |
+| `STOP_LOSS` 止损 | `CM ≤ 0`（零广告即亏）或全口径保本 `< 8%`（若同时满足 `>180d` 高库龄清仓特征，保持 `STOP_LOSS` 优先级不变，仅输出 `CE-08` 观测告警供人工裁决） | 止血，优先修复价格/COGS/退货结构 | **广告不可持续区**：不硬压无意义 3% 地板，也不虚设 12% 目标；仅以 `8%` 作极简防守参考，保留品牌防守与已验证盈利精准词，冻结全部扩量 | `0% ~ min(8%, CM%)`，广告仅做最小防守 |
 | `CLEARANCE` 清仓 | `rules.json` 声明 `clearance=true`，或 `> 180` 天库龄占比 `≥ 50%` 且 `DOS ≥ 180` 天 | 尽快去化库存、降低长期仓储/移除损失 | 放宽至 `≤ CM%`（可接受至保本），须满足单件清仓损失 `<` 继续持有/移除成本 | `≤ CM%` |
 | `LAUNCH` 新品/冲排名 | 评论 `< 30`（或显式指定 `--mode LAUNCH`） | 核心词自然位进首页、积累评论与转化样本 | `≤ BE × 1.30`（可由 `launch_acos_multiplier` 覆盖），**必须设置投资周期（默认 6 周）与累计投资上限 `launch_budget_cap`** | `≤ CM% + 10pp`，超上限自动转 `GROWTH` |
 | `DEFEND` 护盘 | 北极星缩量防线激活，或底盘为 `ORGANIC_FRAGILE` | 守住单量地板、稳住自然位 | 维持可持续参考线（`BE × 0.78 ~ 0.85` 结合当前 30d ACOS），不以压低 ACOS 为目标 | `≤ CM% × 0.85`（允许短期上浮，但不得击穿 L1 止损线） |
@@ -92,7 +92,7 @@ L3 只是约束，任何 L3 优化不得以牺牲 L1/L2 为代价。不要把机
 
 店铺/Profile、Listing 与属性、FBA 库存（含 `>180` 天库龄与 `days_of_supply`）、活动（竞价策略、日预算、TOS/PP/ROS/OFF AMAZON、OOB、人群溢价 `Cohort%`）、广告组默认基础竞价、关键词（匹配方式 + 基础竞价 / `timing_base_value` + CPC + 亚马逊建议竞价 + 直接/间接 ACOS）、搜索词、自动/ASIN 投放、广告商品、财务利润、业务报告（Sessions/购物车率）、西柚 6 接口、促销记录、Listing 改动日志。
 
-缺哪层就标 `DATA_MISSING` 并降低该层建议强度；绝不编造数字；领星连不上时指导配置，不用旧数据冒充现状。
+缺哪层就标 `DATA_MISSING` 并降低该层建议强度；绝不编造数字；领星连不上时指导配置，不用旧数据冒充现状。已下架的领星接口（`ad_sp_negative_target_list`、`ad_hsa_campaigns`、`ad_sd_product_ads`、`ad_hsa_negative_*`、`ad_hsa_campaign_placement_reports`）已标 `DEPRECATED` 并切换至 `v2.2.1` 新上线的 5 个 SP/SB/SD 静态否定只读列表接口（`ad_sp_negative_keyword_profile_list`、`ad_sp_negative_target_profile_list`、`ad_sb_negative_keyword_profile_list`、`ad_sb_negative_target_profile_list`、`ad_sd_negative_target_profile_list`，含实时 Schema 自适应与截断透传 `meta.json["static_negatives_meta"]`）、`search_terms.json (st_negatives[])`、`ad_campaign_report.creative_asins`、`ad_campaign_product_report(sd)` 与 `get_sb_campaign_placement_report`（详见 [references/tool-params.md](references/tool-params.md)）。**西柚额度红线**：严禁日常自动流程调用 500 Credits 的 `generate_category_insight_resource`，类目趋势改用 5 Credits 的 `search_market_insight_categories` 及周级缓存 `get_keyword_aba_trends`。
 
 ### 3.2 时间窗口分工（修正归因滞后）
 
@@ -149,8 +149,8 @@ L3 只是约束，任何 L3 优化不得以牺牲 L1/L2 为代价。不要把机
 - **E1**：P0 违禁/错品暂停与否定；
 - **E2**：失血/休克熔断纠偏（`Probe_Bid_Recovery`、`Emergency_Placement_Throttle`）；
 - **E3** `Compensated_Base_Bid_Floor`：本期确实下调 TOS 时同步托底基础竞价，保持有效顶展竞价不跌穿拍卖底线（若因 `STRATEGY_STATE` 占先而未动 TOS，E3 一并顺延下期）；
-- **E4** `Anti_Drift_Base_Bid_Throttle`（自动/广泛仓）：高 ACOS 且非缩量期下调 TOS 时，PP/ROS 封顶 `≤ 15%` 并联动微降默认基础竞价 `-15%` 防详情页泄洪（未动 TOS 时一并顺延下期）；
-- **E5** `Anti_Drift_Base_Bid_Throttle`（站外）：非缩量活动 `OFF AMAZON ≥ 50%` 站外严重泄洪时联动微降默认基础竞价 `-15%`。
+- **E4** `Anti_Drift_Base_Bid_Throttle`（自动/广泛仓）：高 ACOS 且非缩量期下调 TOS 时，PP/ROS 封顶 `≤ 15%` 并联动微降默认基础竞价 `-15%` 防详情页泄洪（未动 TOS 时一并顺延下期）；**v2.2.2 防静音门禁**：必须同时满足近期活跃体量（`imp_7d ≥ 1000`、`clk_7d ≥ 15`、`spend_7d ≥ max($10, 1.5×TCPA)`）、曝光未大幅萎缩（`ΔImp > -50%`）、近 7d/3d 未达标好转且存在高花费或非顶展（PP/ROS）活跃出血，否则拦截 E4 仅单动 TOS 防低曝光活动静音；若近 7d 已极度低量（`imp_7d < 200` 且 `clk_7d < 3` 且 `spend_7d < max($2, 0.5×TCPA)`）则同步暂缓非紧急降溢价；
+- **E5** `Anti_Drift_Base_Bid_Throttle`（站外）：非缩量活动 `OFF AMAZON ≥ 50%` 站外严重泄洪且近 7d 整体与站外均仍在活跃花费（`imp_7d ≥ 300`、`spend_7d ≥ max($8, 1.0×TCPA)`、`ΔImp > -70%`，且存在 7d 展位数据时 `off_7d_spend ≥ max($3, 0.5×TCPA)`）时联动微降默认基础竞价 `-15%`，否则仅切换最小化站外策略、不叠加砍基础竞价。
 
 ### 5.2 以“有效竞价”为被控变量与统一步长上限
 
@@ -251,7 +251,7 @@ TOS/PP/ROS 作用于整个活动内全部词。针对单个核心词的展位策
 - 意图分桶 + N-Gram 出血词根词组否定（TCPA/CVR 缩放阈值，P0 零冷静期，保护核心功能词根及非精准仓在投关键词词干/单复数）。
 - **单复数/标点近义精确否定防自锁铁律（P0 硬红线）**：亚马逊 Exact Match 与 Negative Exact Match 对**单复数（如 `widget holder` ↔ `widget holders`、`spice mill` ↔ `spices mill`）、连字符（`widget-holder`）、撇号/标点（`widget holder'`）及近义词形视为同一词组**；在同一活动/广告组内对在投关键词的单复数或标点近义搜索词添加 `Negative_Exact` 会直接**把该在投关键词的曝光锁死归零**！系统在生成端（Branch B/C/C-else、N-Gram）、继承端（§11.7b）与冲突仲裁端（`resolve_entity_action_conflicts`）全链路强制拦截自锁否定；同时 `audit_active_negatives` 反向体检若发现后台已存在同活动自锁否定，立即标记 `SELF_BLOCKING_NEGATIVE` 并输出 `Remove_Negative`（且禁止对自锁断流词误触发 `Probe_Bid_Recovery`）。
 - 两阶段移词软交接：第 1 阶段按倒推竞价入精准仓（已存在但暂停则 `Unpause_Keyword`），源仓保留 3~5 天软过渡；第 2 阶段仅限同广告类型（`SP → SP`，严禁跨类型将 SP 精准词否定写入 `SB/SBV/SD`）且仅限非精准活动（按实际关键词结构判定，而非仅看活动名称），精准仓出单稳态后再在源仓 `Negative_Exact`（`PEAK_DAY` 期间暂缓非 P0 常规隔离）。
-- 同步 SP 静态否定（`ad_sp_negative_target_list`，不传 `state`）与 HSA 静态否定，新否定 100% 去重；严格执行含 `SELF_BLOCKING_NEGATIVE` 的五态否定审计。
+- 同步 SP/SB/SD 静态否定（`v2.2.1` 接入 5 个新接口 `ad_sp_negative_keyword_profile_list` / `ad_sp_negative_target_profile_list` / `ad_sb_negative_keyword_profile_list` / `ad_sb_negative_target_profile_list` / `ad_sd_negative_target_profile_list`，原 `ad_sp_negative_target_list` 与 `ad_hsa_negative_*` 保留 `DEPRECATED` 留档），融合 `search_terms.json` 与操作日志 100% 去重；严格区分**活动级否定**（`negative_level="活动层级"` / `ad_group_id="0"`，作用于该活动全部广告组）与**广告组级否定**（`negative_level="组层级"`，精准匹配同 `ad_group_id`），执行含 `SELF_BLOCKING_NEGATIVE` 的五态否定审计，并在 `meta.json["static_negatives_meta"]` 如实透传 `recordsFiltered` 与截断状态。
 
 ### 7.8 熔断、观察期与台账闭环
 
@@ -316,7 +316,7 @@ TOS/PP/ROS 作用于整个活动内全部词。针对单个核心词的展位策
   python ~/.gemini/config/skills/lingxing-ads-playbook/scripts/validate_playbook_report.py \
       --report <手册路径> --analysis-dir <analysis目录> --bulk-tsv <批量表路径> [--rules <rules.json>]
   ```
-  （审计历史 v1 旧报告时可附加 `--legacy-v1` 兼容不含 `0.0` 的旧版结构。）
+  （审计历史 v1 旧报告时可附加 `--legacy-v1` 兼容不含 `0.0` 的旧版结构；新产出 v2.2+ 手册推荐附加 `--strict-goal-card` 强校验 `### 0.0` 非空销额熔断地板与日均贡献利润目标，默认模式输出兼容告警不破坏既有报告。）
 - 所有输出写入组合 `outputs/`，文件名带 `YYYYMMDD-HHmmss`，禁止覆盖历史文件。
 
 ### 9.4 安全底线
@@ -356,6 +356,7 @@ TOS/PP/ROS 作用于整个活动内全部词。针对单个核心词的展位策
 | `organic_flywheel_cvr` / `organic_flywheel_adv_share` / `organic_flywheel_orders` / `organic_flywheel_sessions` | `5.0` / `75.0` / `45` / `1500` | `ORGANIC_FLYWHEEL` 判定门槛 |
 | `organic_fragile_cvr` / `organic_fragile_adv_share` / `organic_fragile_orders` | `1.0` / `90.0` / `15` | `ORGANIC_FRAGILE` 判定门槛 |
 | `low_stock_buffer_days` / `lead_time_days` | `14` / `null` | 低库存禁加码缓冲天数；若设置 `lead_time_days`，有效预警线为 `max(low_stock_buffer_days, lead_time_days + 7)` |
+| `e4_min_imp_7d` / `e4_min_clicks_7d` / `e4_min_spend_7d` / `e4_max_imp_drop_pct` | `1000` / `15` / `10.0` / `-50.0` | `v2.2.2` E4 自动/广泛防漂移联动降基础竞价的防静音体量与曝光回落门槛 |
 
 ## 附录 B：脚本实现契约（代码底层保障，报告严禁违背）
 

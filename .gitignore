@@ -16,3 +16,5 @@ snapshots/
 scratch/
 .DS_Store
 Thumbs.db
+mcp_config.json
+config.toml

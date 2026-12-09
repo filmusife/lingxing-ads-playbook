@@ -9,6 +9,7 @@ import json
 import os
 import re
 import sys
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -88,6 +89,59 @@ class FetchSpec:
     required: bool = False
 
 
+def dedup_entity_rows(rows: list[dict], id_field: str) -> list[dict]:
+    """BUGFIX-18 (N5): Deduplicate paginated report rows sharing the same entity ID
+    (e.g. targets.json overlapping page boundary target_id duplicates), preserving summary/total rows without IDs.
+    """
+    if not isinstance(rows, list):
+        return rows
+    out: list[dict] = []
+    seen: dict[str, int] = {}
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        eid = str(r.get(id_field) or "").strip()
+        if not eid or eid in ("0", "None", "null"):
+            out.append(r)
+            continue
+        if eid in seen:
+            prev_idx = seen[eid]
+            prev_r = out[prev_idx]
+            # Prefer enabled state or higher spend/impressions if duplicate row differs
+            new_score = (
+                1 if str(r.get("state") or "").lower().strip() == "enabled" else 0,
+                _safe_num(r.get("spends")),
+                _safe_num(r.get("impressions")),
+            )
+            prev_score = (
+                1 if str(prev_r.get("state") or "").lower().strip() == "enabled" else 0,
+                _safe_num(prev_r.get("spends")),
+                _safe_num(prev_r.get("impressions")),
+            )
+            if new_score > prev_score:
+                out[prev_idx] = r
+            continue
+        seen[eid] = len(out)
+        out.append(r)
+    return out
+
+
+_SPEC_DEDUP_ID_FIELDS = {
+    "targets": "target_id",
+    "targets_14d": "target_id",
+    "targets_7d": "target_id",
+    "targets_3d": "target_id",
+    "keywords": "keyword_id",
+    "keywords_14d": "keyword_id",
+    "keywords_7d": "keyword_id",
+    "keywords_3d": "keyword_id",
+    "campaigns": "campaign_id",
+    "campaigns_14d": "campaign_id",
+    "campaigns_7d": "campaign_id",
+    "campaigns_3d": "campaign_id",
+}
+
+
 def run_specs(specs: list[FetchSpec], outdir: Path, max_workers: int = DEFAULT_CONCURRENCY) -> dict[str, int]:
     """Run independent endpoint pulls concurrently, then save each result in the main thread."""
     counts: dict[str, int] = {}
@@ -105,6 +159,9 @@ def run_specs(specs: list[FetchSpec], outdir: Path, max_workers: int = DEFAULT_C
                     raise
                 print(f"Warning: could not fetch {spec.key}: {exc}", file=sys.stderr)
                 continue
+            dedup_id = _SPEC_DEDUP_ID_FIELDS.get(spec.key)
+            if dedup_id and isinstance(rows, list):
+                rows = dedup_entity_rows(rows, dedup_id)
             save(outdir / spec.filename, rows)
             counts[spec.key] = len(rows) if isinstance(rows, list) else 1
     return counts
@@ -438,7 +495,8 @@ def build_report_specs(
     if portfolio_id:
         grp_extra["portfolio_id"] = [str(portfolio_id)]
 
-    kw_extra = dict(sku_extra)
+    # MCP-4 (A-04): ad_campaign_keyword_report schema does NOT accept `sku`; pass portfolio_id only
+    kw_extra: dict[str, Any] = {}
     if portfolio_id:
         kw_extra["portfolio_id"] = [str(portfolio_id)]
 
@@ -504,19 +562,33 @@ def build_report_specs(
         required=False,
     ))
 
-    # Keyword Analysis (ABA search rank / search volume)
+    # Keyword Analysis (ABA search rank / search volume) — MCP-4 (A-05): asin/msku either-or required & <=31d span clamp
     bounds = split_window(w30)
-    if bounds:
+    asin_clean = str(asin).strip() if asin else ""
+    sku_clean = str(sku).strip() if sku else ""
+    if bounds and (asin_clean or sku_clean):
+        ka_start, ka_end = bounds[0], bounds[1]
+        try:
+            d_s = datetime.strptime(ka_start[:10], "%Y-%m-%d").date()
+            d_e = datetime.strptime(ka_end[:10], "%Y-%m-%d").date()
+            if (d_e - d_s).days > 30:
+                ka_start = (d_e - timedelta(days=30)).isoformat()
+        except Exception:
+            pass
+        ka_params: dict[str, Any] = {
+            "start_date": ka_start,
+            "end_date": ka_end,
+            "profile_id": pid_int,
+            "limit": 100,
+        }
+        if asin_clean:
+            ka_params["asin"] = [asin_clean]
+        else:
+            ka_params["msku"] = [sku_clean]
         out.append(FetchSpec(
             key="keyword_analysis",
             filename="keyword_analysis.json",
-            fetch=paginated("advertising_ad_analyze_keyword", {
-                "start_date": bounds[0],
-                "end_date": bounds[1],
-                "asin": [asin] if asin else None,
-                "profile_id": pid_int,
-                "limit": 100,
-            }, 20),
+            fetch=paginated("advertising_ad_analyze_keyword", ka_params, 20),
         ))
     return out
 
@@ -730,8 +802,11 @@ def probe_deal_and_promotions(
         "prime_days": [],
         "promotion_days": [],
         "price_summary": {},
+        "rating_summary": {},
         "sec_kill_records": [],
         "prime_discount_records": [],
+        "coupon_records": [],
+        "promotional_listing_records": [],
         "financial_promotions": {
             "promotion_discount": 0.0,
             "promotion_amount": 0.0,
@@ -753,6 +828,7 @@ def probe_deal_and_promotions(
             deal_info["prime_days"] = xydc_deal.get("prime_days", [])
             deal_info["promotion_days"] = xydc_deal.get("promotion_days", [])
             deal_info["price_summary"] = xydc_deal.get("price_summary", {})
+            deal_info["rating_summary"] = xydc_deal.get("rating_summary", {})
             deal_info["last_deal_date"] = xydc_deal.get("last_deal_date")
             deal_info["days_since_last_deal"] = xydc_deal.get("days_since_last_deal")
             if xydc_deal.get("has_deal_history"):
@@ -804,6 +880,8 @@ def probe_deal_and_promotions(
                                 if not deal_info.get("last_deal_date") or str(deal_info["last_deal_date"])[:10] < p_end:
                                     deal_info["last_deal_date"] = p_end
 
+            # MCP-4 (A-06): sales_detail_prime_discount in LingXing actually returns Coupons (优惠券);
+            # preserve prime_discount_records key for backward compatibility and also populate coupon_records.
             pd_res = lx.action("sales_detail_prime_discount", {
                 "storeId": str(sid),
                 "sellerSku": str(msku),
@@ -821,7 +899,38 @@ def probe_deal_and_promotions(
                     records = inner_data.get("records") if isinstance(inner_data, dict) else None
                     if records and isinstance(records, list):
                         deal_info["prime_discount_records"] = records
+                        deal_info["coupon_records"] = records
                         deal_info["has_deal_history"] = True
+
+            # MCP-4 (A-06): Also probe sales_promotional_listing_detail (Lightning Deal / Prime Exclusive)
+            # Live schema (additionalProperties=False): requires camelCase sellerSku, storeId, startTime/endTime (yyyy-MM-dd),
+            # sortField, sortType, pageNum, pageSize.
+            try:
+                pl_res = lx.action("sales_promotional_listing_detail", {
+                    "storeId": str(sid),
+                    "sellerSku": str(msku),
+                    "startTime": str(start_date)[:10],
+                    "endTime": str(end_date)[:10],
+                    "sortField": "startTime",
+                    "sortType": "desc",
+                    "pageNum": 1,
+                    "pageSize": 20,
+                })
+                if isinstance(pl_res, dict) and not lx.extract_api_error(pl_res):
+                    pl_rows: list[dict] = []
+                    pl_data_obj = pl_res.get("data", {})
+                    if isinstance(pl_data_obj, dict):
+                        pl_inner = pl_data_obj.get("data", {})
+                        pl_recs = pl_inner.get("records") if isinstance(pl_inner, dict) else pl_data_obj.get("records")
+                        if isinstance(pl_recs, list):
+                            pl_rows = [r for r in pl_recs if isinstance(r, dict)]
+                    if not pl_rows:
+                        pl_rows = lx.rows(pl_res)
+                    if pl_rows:
+                        deal_info["promotional_listing_records"] = pl_rows
+                        deal_info["has_deal_history"] = True
+            except Exception:
+                pass
         except Exception as exc:
             print(f"[LingXing-MCP] Optional sec_kill probe skipped: {exc}", file=sys.stderr)
 
@@ -966,7 +1075,7 @@ def _detect_ad_format(row: dict[str, Any]) -> str:
     ag_ct = str(row.get("ad_group_creative_type") or "").upper()
     if st == "sd" or at.startswith("sd"):
         return "SD"
-    if at == "sbv" or ct == "VIDEO" or "VIDEO" in ag_ct:
+    if st == "sbv" or at == "sbv" or ct == "VIDEO" or "VIDEO" in ag_ct:
         return "SBV"
     if st in ("hsa", "sb") or at.startswith(("sb", "hsa")):
         return "SB"
@@ -994,6 +1103,506 @@ def _extract_campaign_asins(row: dict[str, Any]) -> set[str]:
     return found
 
 
+def _normalize_st_neg_match_type(raw_mt: str, label: str = "", is_asin: bool = False) -> str:
+    s = f"{raw_mt} {label}".lower()
+    if "词组" in s or "phrase" in s:
+        return "negativePhrase"
+    if "精准" in s or "精确" in s or "exact" in s:
+        return "negativeExact"
+    if "brand" in s or "品牌" in s:
+        return "asinBrandSameAs"
+    if is_asin or "商品" in s or "target" in s or "asin" in s:
+        return "asinSameAs" if is_asin else "negativeTarget"
+    return "negativeExact"
+
+
+# ==============================================================================
+# ADAPTIVE SCHEMA CAPABILITY PROBING FOR STATIC NEGATIVE PROFILE LIST APIS (v2.2.1)
+# ==============================================================================
+
+_TOOL_SCHEMA_CACHE: dict[str, dict[str, Any]] = {}
+_TOOL_SCHEMA_LOCK = threading.Lock()
+
+# Baseline live schemas verified 2026-12-08 (used ONLY as offline/error fallback when lx.search cannot be queried).
+_DEFAULT_NEG_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
+    "ad_sp_negative_keyword_profile_list": {
+        "properties": {
+            "profile_id": "string",
+            "negative_level": "array",
+            "match_type": "string",
+            "state": "string",
+            "keyword": "string",
+            "accurate": "string",
+        },
+        "required": ["profile_id"],
+        "additionalProperties": False,
+    },
+    "ad_sp_negative_target_profile_list": {
+        "properties": {
+            "profile_id": "string",
+            "portfolio_id": "array",
+            "campaign_id": "array",
+            "ad_group_id": "array",
+            "negative_level": "array",
+            "negative_type": "array",
+            "state": "string",
+            "target": "string",
+            "accurate": "string",
+            "report_type": "string",
+            "negativeDateType": "string",
+            "report_date": "string",
+        },
+        "required": ["profile_id"],
+        "additionalProperties": False,
+    },
+    "ad_sb_negative_keyword_profile_list": {
+        "properties": {
+            "profile_id": "string",
+            "campaign_id": "array",
+            "ad_group_id": "array",
+            "accurate": "string",
+            "match_type": "string",
+            "state": "string",
+            "keyword": "string",
+        },
+        "required": ["accurate", "profile_id", "campaign_id", "ad_group_id"],
+        "additionalProperties": False,
+    },
+    "ad_sb_negative_target_profile_list": {
+        "properties": {
+            "profile_id": "string",
+            "campaign_id": "array",
+            "ad_group_id": "array",
+            "negative_type": "string",
+            "state": "string",
+            "target": "string",
+        },
+        "required": ["profile_id", "campaign_id", "ad_group_id"],
+        "additionalProperties": False,
+    },
+    "ad_sd_negative_target_profile_list": {
+        "properties": {
+            "profile_id": "string",
+            "campaign_id": "string",
+            "negative_type": "string",
+            "state": "string",
+            "target": "string",
+        },
+        "required": ["profile_id", "campaign_id"],
+        "additionalProperties": False,
+    },
+}
+
+
+def clear_tool_schema_cache() -> None:
+    """Clear cached MCP inputSchema capabilities (for tests or forced schema refresh)."""
+    with _TOOL_SCHEMA_LOCK:
+        _TOOL_SCHEMA_CACHE.clear()
+
+
+def _parse_schema_capabilities(tool_id: str, input_schema: dict[str, Any], from_live_search: bool) -> dict[str, Any]:
+    raw_props = input_schema.get("properties")
+    prop_types: dict[str, str] = {}
+    if isinstance(raw_props, dict):
+        for k, v in raw_props.items():
+            if isinstance(v, dict):
+                prop_types[str(k)] = str(v.get("type") or "").strip().lower()
+            elif isinstance(v, str):
+                prop_types[str(k)] = v.strip().lower()
+            else:
+                prop_types[str(k)] = ""
+    prop_names = set(prop_types.keys())
+    required = {str(x) for x in (input_schema.get("required") or []) if str(x).strip()}
+    page_key = next((k for k in ("page", "pageNum", "offset") if k in prop_names), None)
+    size_key = next((k for k in ("length", "page_size", "pageSize", "limit") if k in prop_names), None)
+    return {
+        "tool_id": tool_id,
+        "properties": prop_names,
+        "prop_types": prop_types,
+        "required": required,
+        "additional_properties": bool(input_schema.get("additionalProperties", False)),
+        "has_pagination": page_key is not None,
+        "page_key": page_key,
+        "size_key": size_key,
+        "has_campaign_filter": "campaign_id" in prop_names,
+        "has_portfolio_filter": "portfolio_id" in prop_names,
+        "has_ad_group_filter": "ad_group_id" in prop_names,
+        "from_live_search": from_live_search,
+    }
+
+
+def _probe_tool_schema(tool_id: str, force_refresh: bool = False) -> dict[str, Any]:
+    """Probe and cache a tool's live MCP inputSchema at most once per fetch session.
+
+    Guarantees strict additionalProperties=False compliance (0 HTTP 422) and automatically
+    unlocks pagination (`page`/`length`) or campaign/portfolio filters whenever LingXing adds them.
+    """
+    with _TOOL_SCHEMA_LOCK:
+        if not force_refresh and tool_id in _TOOL_SCHEMA_CACHE:
+            return _TOOL_SCHEMA_CACHE[tool_id]
+
+    live_schema: dict[str, Any] | None = None
+    # If an offline unit test patched lx.action without patching lx.search, avoid an accidental real HTTP call.
+    search_is_real = getattr(lx.search, "__module__", "") == "lx_client"
+    action_is_real = getattr(lx.action, "__module__", "") == "lx_client"
+    if not (search_is_real and not action_is_real):
+        try:
+            res = lx.search(tool_id)
+            if isinstance(res, dict) and not lx.extract_api_error(res):
+                data_obj = res.get("data")
+                if isinstance(data_obj, dict) and isinstance(data_obj.get("inputSchema"), dict):
+                    live_schema = data_obj["inputSchema"]
+                elif isinstance(res.get("inputSchema"), dict):
+                    live_schema = res["inputSchema"]
+        except Exception:
+            live_schema = None
+
+    if live_schema and isinstance(live_schema.get("properties"), dict):
+        parsed = _parse_schema_capabilities(tool_id, live_schema, from_live_search=True)
+    else:
+        fallback = _DEFAULT_NEG_TOOL_SCHEMAS.get(tool_id) or {"properties": {}, "required": [], "additionalProperties": False}
+        parsed = _parse_schema_capabilities(tool_id, fallback, from_live_search=False)
+
+    with _TOOL_SCHEMA_LOCK:
+        _TOOL_SCHEMA_CACHE[tool_id] = parsed
+    return parsed
+
+
+def _build_strict_schema_params(
+    tool_id: str,
+    raw_params: dict[str, Any],
+    schema_info: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Filter raw_params strictly to keys declared in schema_info['properties'], coercing scalar/array types
+    and verifying all required keys are present and non-empty (returns None if a required key is missing)."""
+    allowed = schema_info.get("properties") or set()
+    prop_types = schema_info.get("prop_types") or {}
+    required = schema_info.get("required") or set()
+
+    out: dict[str, Any] = {}
+    for k, v in (raw_params or {}).items():
+        if allowed and k not in allowed:
+            continue
+        if v is None:
+            continue
+        expected_t = str(prop_types.get(k) or "").lower()
+        if expected_t == "string":
+            if isinstance(v, (list, tuple)):
+                cleaned = [str(x).strip() for x in v if str(x).strip()]
+                if not cleaned:
+                    continue
+                val = cleaned[0]
+            else:
+                val = str(v).strip()
+            if val == "":
+                continue
+            out[k] = val
+        elif expected_t == "array":
+            if isinstance(v, (list, tuple)):
+                arr = [str(x).strip() for x in v if x is not None and str(x).strip() != ""]
+            else:
+                s = str(v).strip()
+                arr = [s] if s != "" else []
+            if not arr:
+                continue
+            out[k] = arr
+        elif expected_t in ("integer", "number"):
+            if isinstance(v, bool):
+                continue
+            try:
+                out[k] = int(v) if expected_t == "integer" else float(v)
+            except (TypeError, ValueError):
+                continue
+        else:
+            if isinstance(v, str) and v.strip() == "":
+                continue
+            if isinstance(v, list) and not v:
+                continue
+            out[k] = v
+
+    for req_k in required:
+        rv = out.get(req_k)
+        if rv is None or rv == "" or rv == []:
+            return None
+    return out
+
+
+def _extract_records_filtered(payload: Any) -> int | None:
+    """Extract recordsFiltered / recordsTotal / total from a LingXing response envelope."""
+    cur = payload
+    for _ in range(4):
+        if not isinstance(cur, dict):
+            return None
+        for key in ("recordsFiltered", "recordsTotal", "total", "total_count", "totalCount"):
+            val = cur.get(key)
+            if isinstance(val, bool):
+                continue
+            if isinstance(val, int) and val >= 0:
+                return val
+            if isinstance(val, str) and val.strip().isdigit():
+                return int(val.strip())
+        cur = cur.get("data")
+    return None
+
+
+def _call_negative_list_adaptive(
+    tool_id: str,
+    raw_params: dict[str, Any],
+    schema_info: dict[str, Any],
+    max_pages: int = 20,
+    page_size: int = 100,
+) -> dict[str, Any]:
+    """Execute a static negative profile list call using strict schema filtering and automatic pagination
+    whenever the live schema exposes `page`/`pageNum`/`offset`."""
+    base_strict = _build_strict_schema_params(tool_id, raw_params, schema_info)
+    if base_strict is None:
+        return {
+            "rows": [],
+            "records_filtered": None,
+            "truncated": False,
+            "calls_made": 0,
+            "api_error": None,
+            "skipped_missing_required": True,
+        }
+
+    if not schema_info.get("has_pagination"):
+        res = lx.action(tool_id, base_strict)
+        err = lx.extract_api_error(res)
+        if err:
+            return {
+                "rows": [],
+                "records_filtered": None,
+                "truncated": False,
+                "calls_made": 1,
+                "api_error": err,
+                "skipped_missing_required": False,
+            }
+        chunk = lx.rows(res)
+        rec_f = _extract_records_filtered(res)
+        trunc = bool(rec_f is not None and len(chunk) < rec_f)
+        return {
+            "rows": chunk,
+            "records_filtered": rec_f,
+            "truncated": trunc,
+            "calls_made": 1,
+            "api_error": None,
+            "skipped_missing_required": False,
+        }
+
+    # Forward-compatible full pagination once LingXing opens `page`/`pageNum`/`offset` + `length`/`page_size`/`limit`
+    page_key = schema_info.get("page_key") or "page"
+    size_key = schema_info.get("size_key")
+    is_offset_mode = (page_key == "offset")
+    collected: list[dict] = []
+    rec_f_best: int | None = None
+    calls_made = 0
+    last_err: str | None = None
+    eff_page_size = max(1, int(page_size))
+
+    for idx in range(max_pages):
+        p_raw = dict(raw_params)
+        p_raw[page_key] = len(collected) if is_offset_mode else (idx + 1)
+        if size_key:
+            p_raw[size_key] = eff_page_size
+        strict_p = _build_strict_schema_params(tool_id, p_raw, schema_info)
+        if strict_p is None:
+            break
+        res = lx.action(tool_id, strict_p)
+        calls_made += 1
+        err = lx.extract_api_error(res)
+        if err:
+            last_err = err
+            break
+        chunk = lx.rows(res)
+        rf = _extract_records_filtered(res)
+        if rf is not None:
+            rec_f_best = rf if rec_f_best is None else max(rec_f_best, rf)
+        if not chunk:
+            break
+        collected.extend(chunk)
+        if not size_key and idx == 0:
+            eff_page_size = len(chunk)
+        if rec_f_best is not None and len(collected) >= rec_f_best:
+            break
+        if len(chunk) < eff_page_size and (rec_f_best is None or len(collected) >= rec_f_best):
+            break
+
+    trunc = bool(rec_f_best is not None and len(collected) < rec_f_best)
+    return {
+        "rows": collected,
+        "records_filtered": rec_f_best,
+        "truncated": trunc,
+        "calls_made": calls_made,
+        "api_error": last_err,
+        "skipped_missing_required": False,
+    }
+
+
+def _normalize_negative_level_and_ag(raw_level: Any, raw_ag: Any) -> tuple[str, str, str]:
+    """Normalize LingXing negative_level ('活动层级'/'组层级'/'campaign'/'ad_group') and ad_group_id.
+    Returns (scope_level, raw_level_label, clean_ad_group_id)."""
+    lvl_s = str(raw_level or "").strip()
+    lvl_l = lvl_s.lower()
+    ag_s = str(raw_ag or "").strip()
+    ag_is_empty = ag_s in ("", "0", "None", "null")
+    if "活动" in lvl_s or lvl_l in ("campaign", "campaign_level"):
+        return "campaign", lvl_s or "活动层级", "0"
+    if "组" in lvl_s or lvl_l in ("ad_group", "adgroup", "group"):
+        return "ad_group", lvl_s or "组层级", "" if ag_is_empty else ag_s
+    if ag_is_empty:
+        return "campaign", lvl_s or "活动层级", "0"
+    return "ad_group", lvl_s or "组层级", ag_s
+
+
+def _extract_target_text_and_type(row: dict[str, Any]) -> tuple[str, str]:
+    """Extract normalized target text (ASIN or brand/value) and match_type from SP/SB/SD negative target row."""
+    raw_exp = row.get("expression")
+    raw_mt = str(row.get("negative_type") or row.get("match_type") or row.get("expression_type") or "").strip()
+    exp_val = str(row.get("exp_value") or row.get("exp_value_zh") or "").strip()
+    if isinstance(raw_exp, list):
+        for sub in raw_exp:
+            if isinstance(sub, dict):
+                stype = str(sub.get("type") or "").strip()
+                sval = str(sub.get("value") or "").strip()
+                if stype and (not raw_mt or raw_mt in ("手动", "自动")):
+                    raw_mt = stype
+                if sval and not exp_val:
+                    exp_val = sval
+    if not exp_val:
+        for fld in ("target_text", "negative_text", "targeting_text", "asin"):
+            val = str(row.get(fld) or "").strip()
+            if val and val not in ("None", "null", "--"):
+                exp_val = val
+                break
+    m_asin = re.search(r"(B0[0-9A-Z]{8})", exp_val, re.I)
+    if m_asin:
+        return m_asin.group(1).upper(), ("asinSameAs" if not raw_mt or raw_mt in ("手动", "自动") else raw_mt)
+    mt_norm = raw_mt if raw_mt and raw_mt not in ("手动", "自动") else "negativeTarget"
+    return exp_val, mt_norm
+
+
+def _generate_close_variant_probes(kw_text: str) -> list[str]:
+    """Generate deterministic singular/plural and hyphen close-variant probe strings for a keyword
+    (to catch Amazon Exact/Negative-Exact close-variant self-blockers under accurate='1')."""
+    clean = re.sub(r"\s+", " ", v2p.strip_invisible_unicode(kw_text or "")).strip().lower()
+    if not clean:
+        return []
+    variants: list[str] = []
+    tokens = clean.split(" ")
+
+    def _flip_word(w: str) -> list[str]:
+        res: list[str] = []
+        if len(w) <= 2 or not w.isalpha():
+            return res
+        sing = v2p.singularize_token(w)
+        if sing != w:
+            res.append(sing)
+        else:
+            if w.endswith("y") and len(w) > 3 and w[-2] not in "aeiou":
+                res.append(w[:-1] + "ies")
+            elif w.endswith(("s", "x", "z", "ch", "sh")):
+                res.append(w + "es")
+            else:
+                res.append(w + "s")
+        return res
+
+    # Last-token plural/singular flip (e.g. 'widget holder' <-> 'widget holders', 'spice mill' <-> 'spice mills')
+    for alt_last in _flip_word(tokens[-1]):
+        cand = " ".join(tokens[:-1] + [alt_last])
+        if cand != clean and cand not in variants:
+            variants.append(cand)
+    # Two-word hyphen/space variant (e.g. 'widget holder' <-> 'widget-holder')
+    if len(tokens) == 2:
+        hyph = f"{tokens[0]}-{tokens[1]}"
+        if hyph != clean and hyph not in variants:
+            variants.append(hyph)
+    elif "-" in clean:
+        spaced = re.sub(r"\s+", " ", clean.replace("-", " ")).strip()
+        if spaced and spaced != clean and spaced not in variants:
+            variants.append(spaced)
+    return variants
+
+
+def _init_tool_meta(tool_id: str, schema_info: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "tool_id": tool_id,
+        "called": False,
+        "calls_made": 0,
+        "recordsFiltered": 0,
+        "recordsFiltered_max": 0,
+        "fetched_raw_rows": 0,
+        "returned_rows": 0,
+        "matched_rows": 0,
+        "truncated": False,
+        "truncated_queries": 0,
+        "schema_has_pagination": bool(schema_info.get("has_pagination")),
+        "schema_has_campaign_filter": bool(schema_info.get("has_campaign_filter")),
+        "schema_has_portfolio_filter": bool(schema_info.get("has_portfolio_filter")),
+        "schema_from_live_search": bool(schema_info.get("from_live_search")),
+        "schema_properties": sorted(schema_info.get("properties") or []),
+        "api_errors": [],
+    }
+
+
+def _finalize_static_negatives_meta(tools_meta: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    sp_kw_m = tools_meta.get("ad_sp_negative_keyword_profile_list") or {}
+    sp_tg_m = tools_meta.get("ad_sp_negative_target_profile_list") or {}
+    sb_kw_m = tools_meta.get("ad_sb_negative_keyword_profile_list") or {}
+    sb_tg_m = tools_meta.get("ad_sb_negative_target_profile_list") or {}
+    sd_tg_m = tools_meta.get("ad_sd_negative_target_profile_list") or {}
+
+    def _tool_ok(m: dict[str, Any]) -> bool:
+        return bool(m.get("called")) and int(m.get("calls_made") or 0) > 0 and not (m.get("api_errors") and int(m.get("fetched_raw_rows") or 0) == 0 and int(m.get("recordsFiltered") or 0) == 0 and len(m.get("api_errors") or []) >= int(m.get("calls_made") or 0))
+
+    sp_kw_ok = _tool_ok(sp_kw_m)
+    sp_tg_ok = _tool_ok(sp_tg_m)
+    sp_api_available = sp_kw_ok or sp_tg_ok
+    any_api_available = any(_tool_ok(m) for m in tools_meta.values())
+
+    truncated_tools: list[str] = []
+    for tid, m in tools_meta.items():
+        if m.get("truncated"):
+            truncated_tools.append(tid)
+
+    any_truncated = bool(truncated_tools)
+    if not sp_api_available:
+        coverage_status = "DATA_MISSING"
+        coverage_note = (
+            "SP 静态否定只读接口未返回有效结果（可能调用降级或历史快照），"
+            "仅基于 search_terms.json 推断活跃否定，零曝光静态否定不可见。"
+        )
+    elif any_truncated:
+        trunc_desc = ", ".join(
+            f"{tid}(拉回={tools_meta[tid].get('fetched_raw_rows', 0)}/recordsFiltered={tools_meta[tid].get('recordsFiltered_max', tools_meta[tid].get('recordsFiltered', 0))})"
+            for tid in truncated_tools
+        )
+        coverage_status = "PARTIAL_TRUNCATED"
+        coverage_note = (
+            f"静态否定接口已接通，但部分查询受当前无翻页上限截断: {trunc_desc}；"
+            f"已通过活动级拉取+在投词定向反查+search_terms.json 融合补齐，但不可声称 100% 全量，"
+            f"待领星开放 page/length 或 campaign_id 筛选后将自动升级全量翻页。"
+        )
+    else:
+        coverage_status = "COMPLETE"
+        coverage_note = "全量静态否定接口返回完整且未截断（SP/SB/SD 实时覆盖）。"
+
+    return {
+        "schema_version": "v2.2.1",
+        "coverage_status": coverage_status,
+        "sp_api_available": sp_api_available,
+        "has_live_api_data": any_api_available,
+        "any_truncated": any_truncated,
+        "truncated_tools": truncated_tools,
+        "sp_keyword_truncated": bool(sp_kw_m.get("truncated")),
+        "sp_target_truncated": bool(sp_tg_m.get("truncated")),
+        "sb_keyword_truncated": bool(sb_kw_m.get("truncated")),
+        "sb_target_truncated": bool(sb_tg_m.get("truncated")),
+        "sd_target_truncated": bool(sd_tg_m.get("truncated")),
+        "coverage_note": coverage_note,
+        "tools": tools_meta,
+    }
+
+
 def fetch_sp_static_negatives(
     sid: str,
     profile_id: str,
@@ -1003,12 +1612,20 @@ def fetch_sp_static_negatives(
     portfolio_id: str | None,
     outdir: Path,
     max_workers: int = DEFAULT_CONCURRENCY,
+    local_keywords: list[dict] | None = None,
+    static_neg_meta_out: dict[str, Any] | None = None,
+    max_kw_probes: int = 40,
 ) -> dict[str, int]:
-    """Fetch static SP negative keywords and negative targets scoped strictly to this portfolio/ASIN's SP campaigns.
+    """Sync SP static negative keywords & targets via newly launched LingXing read APIs
+    (`ad_sp_negative_keyword_profile_list` & `ad_sp_negative_target_profile_list`) with adaptive
+    live-schema capability probing, merged with structured `search_terms.json` (`st_negatives[]`/`kw_negatives[]`)
+    and optional read-only `ad_operation_log_standard(search_type="negative_target")`.
 
-    Never passes `state` (rejected by schema `additionalProperties: false`) and never queries store-wide unfiltered rows.
+    DEPRECATED upstream tool: `ad_sp_negative_target_list` (code=102) is never called.
+    Honest truncation telemetry (`recordsFiltered`, `truncated`, `schema_has_pagination`, `schema_has_campaign_filter`)
+    is persisted to `static_neg_meta_out` and `static_negatives_meta.json`.
     """
-    acct_param = _account_id_param(sid, profile_id)
+    pid_str = str(profile_id or "").strip()
     group_name_by_id: dict[str, str] = {}
     for g in (local_ad_groups if isinstance(local_ad_groups, list) else []):
         if not isinstance(g, dict):
@@ -1018,129 +1635,691 @@ def fetch_sp_static_negatives(
         if gid and gname:
             group_name_by_id[gid] = gname
 
-    sp_camp_by_id: dict[int, dict[str, Any]] = {}
-    archived_sp_by_id: dict[int, dict[str, Any]] = {}
-    candidates = [c for c in (local_campaigns if isinstance(local_campaigns, list) else []) if isinstance(c, dict)]
-    candidates.sort(key=lambda c: _safe_num(c.get("spends")), reverse=True)
-
-    for c in candidates:
+    sp_camp_by_id: dict[str, dict[str, Any]] = {}
+    sp_camp_by_name: dict[str, dict[str, Any]] = {}
+    for c in (local_campaigns if isinstance(local_campaigns, list) else []):
+        if not isinstance(c, dict) or _is_brand_or_display_campaign(c):
+            continue
         cid_str = str(c.get("campaign_id") or c.get("key") or "").strip()
         cname = str(c.get("name") or c.get("campaign_name") or "").strip()
-        if not cid_str.isdigit() or not cname:
-            continue
-        if _is_brand_or_display_campaign(c):
-            continue
         if portfolio_id:
             c_pf = str(c.get("portfolio_id") or "").strip()
             if c_pf and c_pf != str(portfolio_id).strip():
                 continue
-        else:
-            if asin_keys and cid_str not in asin_keys and cname not in asin_keys:
-                continue
-        cid_int = int(cid_str)
-        st = str(c.get("state") or "").strip().lower()
-        if st == "archived":
-            archived_sp_by_id[cid_int] = c
-        else:
-            sp_camp_by_id[cid_int] = c
-        if not portfolio_id and len(sp_camp_by_id) >= 35:
-            break
+        elif asin_keys and cid_str not in asin_keys and cname not in asin_keys:
+            continue
+        if cid_str:
+            sp_camp_by_id[cid_str] = c
+        if cname:
+            sp_camp_by_name[cname] = c
 
-    if not sp_camp_by_id and archived_sp_by_id:
-        for cid_int, c in list(archived_sp_by_id.items())[:15]:
-            sp_camp_by_id[cid_int] = c
+    def _matches_target_sp_scope(cid_s: str, cname: str, c_pf: str = "") -> bool:
+        if sp_camp_by_id or sp_camp_by_name:
+            if cid_s and cid_s in sp_camp_by_id:
+                return True
+            if cname and cname in sp_camp_by_name:
+                return True
+            return False
+        if asin_keys:
+            return (cid_s in asin_keys) or (cname in asin_keys)
+        if portfolio_id:
+            return (not c_pf) or (str(c_pf).strip() == str(portfolio_id).strip())
+        return True
 
     neg_keywords: list[dict] = []
     neg_targets: list[dict] = []
+    kw_index_by_id: dict[str, int] = {}
+    kw_index_by_tuple: dict[str, int] = {}
+    tg_index_by_id: dict[str, int] = {}
+    tg_index_by_tuple: dict[str, int] = {}
 
-    if sp_camp_by_id:
-        tasks: list[tuple[str, int]] = []
-        for cid_int in sp_camp_by_id:
-            tasks.append(("keyword", cid_int))
-            tasks.append(("target", cid_int))
+    def _upsert_kw(rec: dict[str, Any]) -> None:
+        kid = str(rec.get("keyword_id") or rec.get("negative_id") or "").strip()
+        cid_s = str(rec.get("campaign_id") or "").strip()
+        cname = str(rec.get("campaign_name") or "").strip()
+        scope_lvl = str(rec.get("scope_level") or "campaign").strip().lower()
+        ag_s = str(rec.get("ad_group_id") or "").strip() if scope_lvl == "ad_group" else "0"
+        mt = str(rec.get("match_type") or "negativeExact").strip()
+        q_low = str(rec.get("keyword_text") or rec.get("negative_text") or "").strip().lower()
+        tup_k = f"{cid_s or cname}:{scope_lvl}:{ag_s}:{mt}:{q_low}"
 
-        def _pull_one(ttype: str, cid_val: int) -> list[dict]:
-            # Strict schema compliance: only sid/profile_id, campaign_id, target_type, offset, length (+ next_token)
-            req_params: dict[str, Any] = {
-                **acct_param,
-                "campaign_id": int(cid_val),
-                "target_type": ttype,
-                "offset": 0,
-                "length": 200,
-            }
-            return _paginate_cursor("ad_sp_negative_target_list", req_params, max_pages=15)
+        existing_idx = kw_index_by_id.get(kid) if kid else None
+        if existing_idx is None:
+            existing_idx = kw_index_by_tuple.get(tup_k)
+        if existing_idx is not None:
+            prev = neg_keywords[existing_idx]
+            # Enrich spend/sales/orders/clicks & metadata without losing API keyword_id/created_at/negative_level
+            if kid and not prev.get("keyword_id"):
+                prev["keyword_id"] = kid
+                prev["negative_id"] = kid
+                kw_index_by_id[kid] = existing_idx
+            for fld in ("created_at", "creation_date", "negative_level", "campaign_state", "portfolio_name"):
+                if rec.get(fld) and not prev.get(fld):
+                    prev[fld] = rec[fld]
+            for num_f in ("spends", "sales", "orders", "clicks"):
+                if _safe_num(rec.get(num_f)) > _safe_num(prev.get(num_f)):
+                    prev[num_f] = rec[num_f]
+            if rec.get("raw_label") and not prev.get("raw_label"):
+                prev["raw_label"] = rec["raw_label"]
+            prev_src = str(prev.get("source") or "")
+            new_src = str(rec.get("source") or "")
+            if new_src and new_src not in prev_src:
+                prev["source"] = f"{prev_src}+{new_src}" if prev_src else new_src
+            return
 
-        seen_kw_ids: set[str] = set()
-        seen_tg_ids: set[str] = set()
-        workers = max(1, min(max_workers, len(tasks), 6))
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futs = [(ttype, cid_int, pool.submit(_pull_one, ttype, cid_int)) for ttype, cid_int in tasks]
-            for ttype, cid_int, fut in futs:
-                try:
-                    rows = fut.result()
-                except Exception as exc:
-                    print(
-                        f"Warning: ad_sp_negative_target_list({ttype}, campaign_id={cid_int}) failed: {exc}",
-                        file=sys.stderr,
-                    )
-                    continue
-                c_meta = sp_camp_by_id.get(cid_int) or {}
-                c_name = str(c_meta.get("name") or c_meta.get("campaign_name") or "")
-                c_pf_id = str(c_meta.get("portfolio_id") or portfolio_id or "")
-                for r in rows:
-                    if not isinstance(r, dict):
-                        continue
-                    ag_raw = r.get("ad_group_id")
-                    ag_str = str(ag_raw or "").strip()
-                    is_ag_scope = ag_raw not in (None, 0, "0", "")
-                    tid_str = str(r.get("target_id") or f"{cid_int}:{ag_str}:{r.get('negative_match_type')}:{r.get('negative_text')}")
-                    enriched = dict(r)
-                    enriched["campaign_name"] = c_name
-                    enriched["portfolio_id"] = c_pf_id
-                    enriched["ad_group_name"] = group_name_by_id.get(ag_str, "") if is_ag_scope else ""
-                    enriched["scope_level"] = "ad_group" if is_ag_scope else "campaign"
-                    enriched["ad_product"] = "SP"
-                    if ttype == "keyword":
-                        if tid_str in seen_kw_ids:
-                            continue
-                        seen_kw_ids.add(tid_str)
-                        enriched["keyword_text"] = str(r.get("negative_text") or "")
-                        enriched["match_type"] = str(r.get("negative_match_type") or "")
-                        neg_keywords.append(enriched)
-                    else:
-                        if tid_str in seen_tg_ids:
-                            continue
-                        seen_tg_ids.add(tid_str)
-                        enriched["target_text"] = str(r.get("negative_text") or "")
-                        neg_targets.append(enriched)
+        idx = len(neg_keywords)
+        neg_keywords.append(rec)
+        if kid:
+            kw_index_by_id[kid] = idx
+        kw_index_by_tuple[tup_k] = idx
 
-    if sp_camp_by_id and not neg_keywords and not neg_targets:
-        st_neg_cnt = 0
-        st_path = outdir / "search_terms.json"
-        if st_path.exists():
-            try:
-                st_data = json.loads(st_path.read_text(encoding="utf-8"))
-                if isinstance(st_data, list):
-                    for sr in st_data:
-                        if isinstance(sr, dict):
-                            nv = str(sr.get("st_negative") or sr.get("kw_negative") or "").strip()
-                            if nv and nv not in ("--", "0", "null", "None"):
-                                st_neg_cnt += 1
-            except Exception:
-                pass
-        if st_neg_cnt > 0:
-            print(
-                f"Warning: [D3 Static Negative Gap] ad_sp_negative_target_list returned 0 rows across "
-                f"{len(sp_camp_by_id)} SP campaigns, while search_terms.json contains {st_neg_cnt} negated rows. "
-                "Static negative coverage may be incomplete; falling back to search_terms st_negative/kw_negative.",
-                file=sys.stderr,
+    def _upsert_tg(rec: dict[str, Any]) -> None:
+        tid = str(rec.get("target_id") or rec.get("negative_id") or "").strip()
+        cid_s = str(rec.get("campaign_id") or "").strip()
+        cname = str(rec.get("campaign_name") or "").strip()
+        scope_lvl = str(rec.get("scope_level") or "campaign").strip().lower()
+        ag_s = str(rec.get("ad_group_id") or "").strip() if scope_lvl == "ad_group" else "0"
+        t_low = str(rec.get("target_text") or rec.get("exp_value") or rec.get("negative_text") or "").strip().lower()
+        tup_k = f"{cid_s or cname}:{scope_lvl}:{ag_s}:{t_low}"
+
+        existing_idx = tg_index_by_id.get(tid) if tid else None
+        if existing_idx is None:
+            existing_idx = tg_index_by_tuple.get(tup_k)
+        if existing_idx is not None:
+            prev = neg_targets[existing_idx]
+            if tid and not prev.get("target_id"):
+                prev["target_id"] = tid
+                prev["negative_id"] = tid
+                tg_index_by_id[tid] = existing_idx
+            for fld in ("created_at", "creation_date", "negative_level", "expression", "exp_value", "campaign_state", "portfolio_name"):
+                if rec.get(fld) and not prev.get(fld):
+                    prev[fld] = rec[fld]
+            for num_f in ("spends", "sales", "orders", "clicks"):
+                if _safe_num(rec.get(num_f)) > _safe_num(prev.get(num_f)):
+                    prev[num_f] = rec[num_f]
+            prev_src = str(prev.get("source") or "")
+            new_src = str(rec.get("source") or "")
+            if new_src and new_src not in prev_src:
+                prev["source"] = f"{prev_src}+{new_src}" if prev_src else new_src
+            return
+
+        idx = len(neg_targets)
+        neg_targets.append(rec)
+        if tid:
+            tg_index_by_id[tid] = idx
+        tg_index_by_tuple[tup_k] = idx
+
+    # ------------------------------------------------------------------
+    # 1. Live API: `ad_sp_negative_keyword_profile_list` (Adaptive Schema)
+    # ------------------------------------------------------------------
+    kw_tool = "ad_sp_negative_keyword_profile_list"
+    kw_schema = _probe_tool_schema(kw_tool)
+    kw_meta = _init_tool_meta(kw_tool, kw_schema)
+    kw_meta["mode"] = (
+        "adaptive_campaign_or_portfolio_filter"
+        if (kw_schema.get("has_campaign_filter") or kw_schema.get("has_portfolio_filter"))
+        else "campaign_level_plus_targeted_keyword_reverse_lookup"
+    )
+    kw_meta["probes_executed"] = 0
+
+    def _ingest_sp_kw_rows(api_rows: list[dict]) -> int:
+        matched = 0
+        for r in api_rows:
+            if not isinstance(r, dict):
+                continue
+            st_s = str(r.get("state") or "enabled").strip().lower()
+            if st_s in ("archived", "deleted", "paused", "removed", "0"):
+                continue
+            cid_s = str(r.get("campaign_id") or "").strip()
+            cname = str(r.get("campaign_name") or "").strip()
+            c_pf = str(r.get("portfolio_id") or "").strip()
+            if not _matches_target_sp_scope(cid_s, cname, c_pf):
+                continue
+            kw_txt = v2p.strip_invisible_unicode(str(r.get("keyword_text") or "")).strip()
+            if not kw_txt:
+                continue
+            matched += 1
+            kid = str(r.get("keyword_id") or "").strip()
+            scope_lvl, raw_lvl_lbl, ag_clean = _normalize_negative_level_and_ag(
+                r.get("negative_level"), r.get("ad_group_id")
             )
+            mt_norm = _normalize_st_neg_match_type(str(r.get("match_type") or ""), raw_lvl_lbl, is_asin=False)
+            c_meta = sp_camp_by_id.get(cid_s) or sp_camp_by_name.get(cname) or {}
+            ag_name = str(r.get("ad_group_name") or group_name_by_id.get(ag_clean) or "").strip() if scope_lvl == "ad_group" else ""
+            rec = {
+                "keyword_id": kid,
+                "negative_id": kid,
+                "negative_ids": [kid] if kid else [],
+                "keyword_text": kw_txt,
+                "negative_text": kw_txt,
+                "match_type": mt_norm,
+                "negative_match_type": mt_norm,
+                "negative_level": raw_lvl_lbl,
+                "ng_level": scope_lvl,
+                "scope_level": scope_lvl,
+                "state": st_s or "enabled",
+                "campaign_id": int(cid_s) if cid_s.isdigit() else cid_s,
+                "campaign_name": cname or str(c_meta.get("name") or c_meta.get("campaign_name") or ""),
+                "campaign_state": str(r.get("campaign_state") or c_meta.get("state") or ""),
+                "ad_group_id": "0" if scope_lvl == "campaign" else ag_clean,
+                "ad_group_name": ag_name,
+                "portfolio_id": c_pf or str(c_meta.get("portfolio_id") or portfolio_id or ""),
+                "portfolio_name": str(r.get("portfolio_name") or c_meta.get("portfolio_name") or ""),
+                "created_at": str(r.get("created_at") or ""),
+                "creation_date": r.get("creation_date"),
+                "ad_product": "SP",
+                "source": kw_tool,
+                "spends": _safe_num(r.get("spends")),
+                "sales": _safe_num(r.get("sales")),
+                "orders": int(_safe_num(r.get("orders"))),
+                "clicks": int(_safe_num(r.get("clicks"))),
+            }
+            _upsert_kw(rec)
+        return matched
 
+    if pid_str:
+        # Forward-compatible Branch A: schema supports campaign_id or portfolio_id directly
+        if kw_schema.get("has_campaign_filter") and sp_camp_by_id:
+            target_sp_cids = sorted(
+                sp_camp_by_id.keys(),
+                key=lambda cid: (
+                    0 if str(sp_camp_by_id[cid].get("state") or "").lower() == "enabled" else 1,
+                    -_safe_num(sp_camp_by_id[cid].get("spends")),
+                ),
+            )[:40]
+            for cid in target_sp_cids:
+                kw_meta["called"] = True
+                res_k = _call_negative_list_adaptive(
+                    kw_tool,
+                    {"profile_id": pid_str, "campaign_id": [cid], "state": "enabled"},
+                    kw_schema,
+                )
+                kw_meta["calls_made"] += res_k["calls_made"]
+                if res_k["api_error"]:
+                    kw_meta["api_errors"].append(f"cid={cid}:{res_k['api_error']}")
+                    continue
+                rf = res_k["records_filtered"]
+                if rf is not None:
+                    kw_meta["recordsFiltered"] += rf
+                    kw_meta["recordsFiltered_max"] = max(kw_meta["recordsFiltered_max"], rf)
+                kw_meta["fetched_raw_rows"] += len(res_k["rows"])
+                kw_meta["matched_rows"] += _ingest_sp_kw_rows(res_k["rows"])
+                if res_k["truncated"]:
+                    kw_meta["truncated"] = True
+                    kw_meta["truncated_queries"] += 1
+        elif kw_schema.get("has_portfolio_filter") and portfolio_id:
+            kw_meta["called"] = True
+            res_k = _call_negative_list_adaptive(
+                kw_tool,
+                {"profile_id": pid_str, "portfolio_id": [str(portfolio_id).strip()], "state": "enabled"},
+                kw_schema,
+            )
+            kw_meta["calls_made"] += res_k["calls_made"]
+            if res_k["api_error"]:
+                kw_meta["api_errors"].append(f"pf={portfolio_id}:{res_k['api_error']}")
+            else:
+                rf = res_k["records_filtered"]
+                if rf is not None:
+                    kw_meta["recordsFiltered"] = rf
+                    kw_meta["recordsFiltered_max"] = rf
+                kw_meta["fetched_raw_rows"] += len(res_k["rows"])
+                kw_meta["matched_rows"] += _ingest_sp_kw_rows(res_k["rows"])
+                if res_k["truncated"]:
+                    kw_meta["truncated"] = True
+                    kw_meta["truncated_queries"] += 1
+        else:
+            # Current 2026-12-08 Schema Branch B:
+            # Step 1: Campaign-level pull (negative_level=["campaign"], state="enabled")
+            kw_meta["called"] = True
+            res_cl = _call_negative_list_adaptive(
+                kw_tool,
+                {"profile_id": pid_str, "negative_level": ["campaign"], "state": "enabled"},
+                kw_schema,
+            )
+            kw_meta["calls_made"] += res_cl["calls_made"]
+            api_down = False
+            if res_cl["api_error"]:
+                kw_meta["api_errors"].append(f"campaign_level:{res_cl['api_error']}")
+                api_down = True
+            else:
+                rf_cl = res_cl["records_filtered"]
+                if rf_cl is not None:
+                    kw_meta["recordsFiltered"] = max(kw_meta["recordsFiltered"], rf_cl)
+                    kw_meta["recordsFiltered_max"] = max(kw_meta["recordsFiltered_max"], rf_cl)
+                kw_meta["fetched_raw_rows"] += len(res_cl["rows"])
+                kw_meta["matched_rows"] += _ingest_sp_kw_rows(res_cl["rows"])
+                if res_cl["truncated"]:
+                    kw_meta["truncated"] = True
+                    kw_meta["truncated_queries"] += 1
+
+            # Step 2: Targeted reverse-lookup on active enabled SP keywords (priority: 0-imp / low-imp / core exact-phrase-broad)
+            if not api_down:
+                kw_rows_src = local_keywords
+                if kw_rows_src is None:
+                    kw_json_path = outdir / "keywords.json"
+                    if kw_json_path.exists():
+                        try:
+                            kw_rows_src = json.loads(kw_json_path.read_text(encoding="utf-8"))
+                        except Exception:
+                            kw_rows_src = []
+                    else:
+                        kw_rows_src = []
+
+                kw_priority: dict[str, dict[str, Any]] = {}
+                for kr in (kw_rows_src if isinstance(kw_rows_src, list) else []):
+                    if not isinstance(kr, dict):
+                        continue
+                    if str(kr.get("state") or "").strip().lower() != "enabled":
+                        continue
+                    k_cid = str(kr.get("campaign_id") or "").strip()
+                    k_cname = str(kr.get("campaign_name") or "").strip()
+                    if not _matches_target_sp_scope(k_cid, k_cname, str(kr.get("portfolio_id") or "")):
+                        continue
+                    k_txt = re.sub(r"\s+", " ", v2p.strip_invisible_unicode(str(kr.get("keyword_text") or ""))).strip().lower()
+                    if not k_txt or len(k_txt) < 2:
+                        continue
+                    k_imp = int(_safe_num(kr.get("impressions")))
+                    k_sp = _safe_num(kr.get("spends"))
+                    k_mt = str(kr.get("match_type") or "").strip().lower()
+                    mt_rank = 0 if k_mt == "exact" else (1 if k_mt == "phrase" else 2)
+                    slot = kw_priority.get(k_txt)
+                    if slot is None:
+                        kw_priority[k_txt] = {
+                            "text": k_txt,
+                            "has_zero_imp": k_imp == 0,
+                            "min_imp": k_imp,
+                            "mt_rank": mt_rank,
+                            "max_spend": k_sp,
+                        }
+                    else:
+                        slot["has_zero_imp"] = slot["has_zero_imp"] or (k_imp == 0)
+                        slot["min_imp"] = min(slot["min_imp"], k_imp)
+                        slot["mt_rank"] = min(slot["mt_rank"], mt_rank)
+                        slot["max_spend"] = max(slot["max_spend"], k_sp)
+
+                ordered_kws = sorted(
+                    kw_priority.values(),
+                    key=lambda x: (
+                        0 if x["has_zero_imp"] else 1,
+                        0 if x["min_imp"] < 100 else 1,
+                        x["mt_rank"],
+                        -x["max_spend"],
+                        x["text"],
+                    ),
+                )
+
+                # Build deduplicated probe schedule capped at max_kw_probes (default <= 40).
+                # Explicitly reserve `phrase_reserve` slots so truncated primary keywords are NEVER starved of
+                # `match_type="negativePhrase"` follow-up splits even on 45+ keyword portfolios; unused reserve
+                # slots are backfilled with remaining unprobed keywords afterward.
+                probe_budget = max(0, int(max_kw_probes))
+                phrase_reserve = (
+                    min(4, probe_budget // 4)
+                    if probe_budget >= 10
+                    else (1 if probe_budget >= 4 else 0)
+                )
+                initial_cap = max(0, probe_budget - phrase_reserve)
+                planned_probes: list[tuple[str, str, str | None]] = []
+                seen_probes: set[tuple[str, str, str | None]] = set()
+
+                def _enqueue_probe(q_txt: str, acc: str = "1", mt_f: str | None = None, cap: int = initial_cap) -> bool:
+                    key_p = (q_txt.lower().strip(), acc, mt_f)
+                    if not key_p[0] or key_p in seen_probes or len(planned_probes) >= cap:
+                        return False
+                    seen_probes.add(key_p)
+                    planned_probes.append(key_p)
+                    return True
+
+                # Allocate initial_cap across primary enabled keywords (~65%), close-variant probes, then overflow primary keywords
+                primary_cap = max(1, int(initial_cap * 0.65)) if initial_cap >= 4 else initial_cap
+                for item in ordered_kws[:primary_cap]:
+                    _enqueue_probe(item["text"], "1", None, cap=initial_cap)
+                # Close-variant probes (plural/singular flip + hyphen) for top zero-imp & core keywords
+                for item in ordered_kws:
+                    if len(planned_probes) >= initial_cap:
+                        break
+                    for var_q in _generate_close_variant_probes(item["text"]):
+                        _enqueue_probe(var_q, "1", None, cap=initial_cap)
+                # Overflow primary keywords up to initial_cap (leaving phrase_reserve intact!)
+                for item in ordered_kws[primary_cap:]:
+                    if len(planned_probes) >= initial_cap:
+                        break
+                    _enqueue_probe(item["text"], "1", None, cap=initial_cap)
+
+                truncated_primary_kws: list[str] = []
+                probes_done = 0
+
+                def _exec_kw_probe(q_txt: str, acc_v: str, mt_f: str | None) -> bool:
+                    nonlocal probes_done
+                    p_args: dict[str, Any] = {
+                        "profile_id": pid_str,
+                        "state": "enabled",
+                        "keyword": q_txt,
+                        "accurate": acc_v,
+                    }
+                    if mt_f:
+                        p_args["match_type"] = mt_f
+                    res_p = _call_negative_list_adaptive(kw_tool, p_args, kw_schema)
+                    probes_done += 1
+                    kw_meta["calls_made"] += res_p["calls_made"]
+                    kw_meta["probes_executed"] += 1
+                    if res_p["api_error"]:
+                        kw_meta["api_errors"].append(f"kw={q_txt}:{res_p['api_error']}")
+                        return False
+                    rf_p = res_p["records_filtered"]
+                    if rf_p is not None:
+                        kw_meta["recordsFiltered_max"] = max(kw_meta["recordsFiltered_max"], rf_p)
+                    kw_meta["fetched_raw_rows"] += len(res_p["rows"])
+                    kw_meta["matched_rows"] += _ingest_sp_kw_rows(res_p["rows"])
+                    if res_p["truncated"]:
+                        kw_meta["truncated"] = True
+                        kw_meta["truncated_queries"] += 1
+                        return True
+                    return False
+
+                for q_txt, acc_v, mt_f in planned_probes:
+                    if probes_done >= initial_cap:
+                        break
+                    was_trunc = _exec_kw_probe(q_txt, acc_v, mt_f)
+                    if was_trunc and mt_f is None:
+                        truncated_primary_kws.append(q_txt)
+
+                # Priority Phase 2: Follow-up negativePhrase split for truncated primary keywords using reserved slots
+                for q_txt in truncated_primary_kws:
+                    if probes_done >= probe_budget:
+                        break
+                    key_ph = (q_txt, "1", "negativePhrase")
+                    if key_ph in seen_probes:
+                        continue
+                    seen_probes.add(key_ph)
+                    _exec_kw_probe(q_txt, "1", "negativePhrase")
+
+                # Phase 3: Backfill any unused reserve slots with remaining unprobed enabled keywords
+                if probes_done < probe_budget:
+                    for item in ordered_kws:
+                        if probes_done >= probe_budget:
+                            break
+                        q_rem = item["text"].lower().strip()
+                        key_rem = (q_rem, "1", None)
+                        if not q_rem or key_rem in seen_probes:
+                            continue
+                        seen_probes.add(key_rem)
+                        _exec_kw_probe(q_rem, "1", None)
+
+    kw_meta["returned_rows"] = len(neg_keywords)
+
+    # ------------------------------------------------------------------
+    # 2. Live API: `ad_sp_negative_target_profile_list` (Per active SP campaign_id)
+    # ------------------------------------------------------------------
+    tg_tool = "ad_sp_negative_target_profile_list"
+    tg_schema = _probe_tool_schema(tg_tool)
+    tg_meta = _init_tool_meta(tg_tool, tg_schema)
+
+    def _ingest_sp_tg_rows(api_rows: list[dict]) -> int:
+        matched = 0
+        for r in api_rows:
+            if not isinstance(r, dict):
+                continue
+            st_s = str(r.get("state") or "enabled").strip().lower()
+            if st_s in ("archived", "deleted", "paused", "removed", "0"):
+                continue
+            cid_s = str(r.get("campaign_id") or "").strip()
+            cname = str(r.get("campaign_name") or "").strip()
+            c_pf = str(r.get("portfolio_id") or "").strip()
+            if not _matches_target_sp_scope(cid_s, cname, c_pf):
+                continue
+            t_txt, t_mt = _extract_target_text_and_type(r)
+            if not t_txt:
+                continue
+            matched += 1
+            tid = str(r.get("target_id") or r.get("key") or "").strip()
+            scope_lvl, raw_lvl_lbl, ag_clean = _normalize_negative_level_and_ag(
+                r.get("negative_level"), r.get("ad_group_id")
+            )
+            c_meta = sp_camp_by_id.get(cid_s) or sp_camp_by_name.get(cname) or {}
+            ag_name = str(r.get("ad_group_name") or group_name_by_id.get(ag_clean) or "").strip() if scope_lvl == "ad_group" else ""
+            rec = {
+                "target_id": tid,
+                "negative_id": tid,
+                "negative_ids": [tid] if tid else [],
+                "expression": r.get("expression"),
+                "exp_value": str(r.get("exp_value") or t_txt),
+                "target_text": t_txt,
+                "negative_text": t_txt,
+                "match_type": t_mt,
+                "negative_match_type": t_mt,
+                "negative_level": raw_lvl_lbl,
+                "ng_level": scope_lvl,
+                "scope_level": scope_lvl,
+                "state": st_s or "enabled",
+                "campaign_id": int(cid_s) if cid_s.isdigit() else cid_s,
+                "campaign_name": cname or str(c_meta.get("name") or c_meta.get("campaign_name") or ""),
+                "campaign_state": str(r.get("campaign_state") or c_meta.get("state") or ""),
+                "ad_group_id": "0" if scope_lvl == "campaign" else ag_clean,
+                "ad_group_name": ag_name,
+                "portfolio_id": c_pf or str(c_meta.get("portfolio_id") or portfolio_id or ""),
+                "portfolio_name": str(r.get("portfolio_name") or c_meta.get("portfolio_name") or ""),
+                "created_at": str(r.get("created_at") or ""),
+                "creation_date": r.get("creation_date"),
+                "ad_product": "SP",
+                "source": tg_tool,
+                "spends": _safe_num(r.get("spends")),
+                "sales": _safe_num(r.get("sales")),
+                "orders": int(_safe_num(r.get("orders"))),
+                "clicks": int(_safe_num(r.get("clicks"))),
+            }
+            _upsert_tg(rec)
+        return matched
+
+    if pid_str:
+        enabled_sp_cids = [
+            cid for cid, c in sp_camp_by_id.items()
+            if str(c.get("state") or "").strip().lower() == "enabled"
+        ]
+        target_tg_cids = enabled_sp_cids if enabled_sp_cids else list(sp_camp_by_id.keys())
+        target_tg_cids.sort(key=lambda cid: -_safe_num(sp_camp_by_id[cid].get("spends")))
+        target_tg_cids = target_tg_cids[:40]
+
+        if target_tg_cids and tg_schema.get("has_campaign_filter"):
+            for cid in target_tg_cids:
+                tg_meta["called"] = True
+                res_t = _call_negative_list_adaptive(
+                    tg_tool,
+                    {"profile_id": pid_str, "campaign_id": [cid], "state": "enabled"},
+                    tg_schema,
+                )
+                tg_meta["calls_made"] += res_t["calls_made"]
+                if res_t["api_error"]:
+                    tg_meta["api_errors"].append(f"cid={cid}:{res_t['api_error']}")
+                    continue
+                rf_t = res_t["records_filtered"]
+                if rf_t is not None:
+                    tg_meta["recordsFiltered"] += rf_t
+                    tg_meta["recordsFiltered_max"] = max(tg_meta["recordsFiltered_max"], rf_t)
+                tg_meta["fetched_raw_rows"] += len(res_t["rows"])
+                tg_meta["matched_rows"] += _ingest_sp_tg_rows(res_t["rows"])
+                if res_t["truncated"]:
+                    tg_meta["truncated"] = True
+                    tg_meta["truncated_queries"] += 1
+                    # Also explicitly pull campaign-level target negatives so they aren't hidden behind >25 ad-group rows
+                    if not tg_schema.get("has_pagination") and "negative_level" in (tg_schema.get("properties") or set()):
+                        res_tcl = _call_negative_list_adaptive(
+                            tg_tool,
+                            {
+                                "profile_id": pid_str,
+                                "campaign_id": [cid],
+                                "negative_level": ["campaign"],
+                                "state": "enabled",
+                            },
+                            tg_schema,
+                        )
+                        tg_meta["calls_made"] += res_tcl["calls_made"]
+                        if not res_tcl["api_error"]:
+                            tg_meta["fetched_raw_rows"] += len(res_tcl["rows"])
+                            tg_meta["matched_rows"] += _ingest_sp_tg_rows(res_tcl["rows"])
+        elif portfolio_id and tg_schema.get("has_portfolio_filter"):
+            tg_meta["called"] = True
+            res_t = _call_negative_list_adaptive(
+                tg_tool,
+                {"profile_id": pid_str, "portfolio_id": [str(portfolio_id).strip()], "state": "enabled"},
+                tg_schema,
+            )
+            tg_meta["calls_made"] += res_t["calls_made"]
+            if res_t["api_error"]:
+                tg_meta["api_errors"].append(f"pf={portfolio_id}:{res_t['api_error']}")
+            else:
+                rf_t = res_t["records_filtered"]
+                if rf_t is not None:
+                    tg_meta["recordsFiltered"] = rf_t
+                    tg_meta["recordsFiltered_max"] = rf_t
+                tg_meta["fetched_raw_rows"] += len(res_t["rows"])
+                tg_meta["matched_rows"] += _ingest_sp_tg_rows(res_t["rows"])
+                if res_t["truncated"]:
+                    tg_meta["truncated"] = True
+                    tg_meta["truncated_queries"] += 1
+
+    tg_meta["returned_rows"] = len(neg_targets)
+
+    # ------------------------------------------------------------------
+    # 3. Merge structured `search_terms.json` (`st_negatives[]`/`kw_negatives[]`)
+    #    (enriches spend/sales/orders and ensures zero loss under API truncation or offline tests)
+    # ------------------------------------------------------------------
+    st_path = outdir / "search_terms.json"
+    if st_path.exists():
+        try:
+            st_data = json.loads(st_path.read_text(encoding="utf-8"))
+        except Exception:
+            st_data = []
+        for sr in (st_data if isinstance(st_data, list) else []):
+            if not isinstance(sr, dict):
+                continue
+            cid_s = str(sr.get("campaign_id") or "").strip()
+            cname = str(sr.get("campaign_name") or "").strip()
+            if sp_camp_by_id and cid_s and cid_s not in sp_camp_by_id and cname not in sp_camp_by_name:
+                continue
+            q = str(sr.get("query") or "").strip()
+            if not q:
+                continue
+            is_asin_q = bool(re.fullmatch(r"b0[0-9a-z]{8}", q.lower()))
+            ag_raw = sr.get("ad_group_id")
+            ag_str = str(ag_raw or "").strip()
+            ag_name = str(sr.get("ad_group_name") or group_name_by_id.get(ag_str) or "").strip()
+            c_meta = sp_camp_by_id.get(cid_s) or sp_camp_by_name.get(cname) or {}
+            c_pf_id = str(c_meta.get("portfolio_id") or portfolio_id or "")
+
+            struct_list: list[dict] = []
+            for skey in ("st_negatives", "kw_negatives"):
+                sval = sr.get(skey)
+                if isinstance(sval, list):
+                    for entry in sval:
+                        if isinstance(entry, dict):
+                            struct_list.append(entry)
+
+            label_str = str(sr.get("st_negative") or sr.get("kw_negative") or "").strip()
+            if not struct_list:
+                if not label_str or label_str in ("--", "0", "null", "None"):
+                    continue
+                struct_list = [{
+                    "negative_id": [],
+                    "match_type": label_str,
+                    "ng_level": "ad_group" if ("广告组" in label_str or ag_raw not in (None, 0, "0", "")) else "campaign",
+                }]
+
+            for entry in struct_list:
+                raw_ids = entry.get("negative_id")
+                if isinstance(raw_ids, list):
+                    id_list = [str(x).strip() for x in raw_ids if str(x).strip()]
+                elif raw_ids is not None and str(raw_ids).strip():
+                    id_list = [str(raw_ids).strip()]
+                else:
+                    id_list = []
+                primary_id = id_list[0] if id_list else ""
+                mt_norm = _normalize_st_neg_match_type(str(entry.get("match_type") or ""), label_str, is_asin=is_asin_q)
+                scope_lvl, raw_lvl_lbl, ag_clean = _normalize_negative_level_and_ag(
+                    entry.get("ng_level") or label_str, ag_raw
+                )
+                rec = {
+                    "negative_id": primary_id,
+                    "negative_ids": id_list,
+                    "campaign_id": int(cid_s) if cid_s.isdigit() else cid_s,
+                    "campaign_name": cname,
+                    "ad_group_id": "0" if scope_lvl == "campaign" else (ag_raw if ag_raw not in (None, "") else ag_clean),
+                    "ad_group_name": ag_name if scope_lvl == "ad_group" else "",
+                    "portfolio_id": c_pf_id,
+                    "negative_level": raw_lvl_lbl,
+                    "ng_level": scope_lvl,
+                    "scope_level": scope_lvl,
+                    "ad_product": "SP",
+                    "state": "enabled",
+                    "negative_text": q,
+                    "negative_match_type": mt_norm,
+                    "match_type": mt_norm,
+                    "raw_label": label_str or str(entry.get("match_type") or ""),
+                    "source": "search_terms_structured",
+                    "spends": _safe_num(sr.get("spends")),
+                    "sales": _safe_num(sr.get("sales")),
+                    "orders": int(_safe_num(sr.get("orders"))),
+                    "clicks": int(_safe_num(sr.get("clicks"))),
+                }
+                if is_asin_q or mt_norm in ("negativeTarget", "asinSameAs", "asinBrandSameAs"):
+                    rec["target_id"] = primary_id
+                    rec["target_text"] = q.upper() if is_asin_q else q
+                    rec["exp_value"] = rec["target_text"]
+                    _upsert_tg(rec)
+                else:
+                    rec["keyword_id"] = primary_id
+                    rec["keyword_text"] = q
+                    _upsert_kw(rec)
+
+    # 4. Optional read-only negative-target operation log supplement (safe degradation on any error)
+    op_log_count = 0
+    try:
+        if pid_str:
+            end_d = date.today().isoformat()
+            start_d = (date.today() - timedelta(days=28)).isoformat()
+            op_params: dict[str, Any] = {
+                "profile_id": pid_str,
+                "log_type": "history",
+                "report_date": f"{start_d} - {end_d}",
+                "page": 1,
+                "order": [],
+                "ads_type": ["sp"],
+                "search_type": "negative_target",
+            }
+            if portfolio_id and str(portfolio_id).strip():
+                op_params["portfolio_id"] = [str(portfolio_id).strip()]
+            op_res = lx.action("ad_operation_log_standard", op_params)
+            if isinstance(op_res, dict) and not lx.extract_api_error(op_res):
+                op_rows = lx.rows(op_res)
+                if op_rows:
+                    save(outdir / "sp_negative_op_logs.json", op_rows)
+                    op_log_count = len(op_rows)
+    except Exception:
+        pass
+
+    kw_meta["returned_rows"] = len(neg_keywords)
+    tg_meta["returned_rows"] = len(neg_targets)
+    tools_store = static_neg_meta_out.setdefault("tools", {}) if isinstance(static_neg_meta_out, dict) else {}
+    tools_store[kw_tool] = kw_meta
+    tools_store[tg_tool] = tg_meta
+    finalized = _finalize_static_negatives_meta(tools_store)
+    if isinstance(static_neg_meta_out, dict):
+        static_neg_meta_out.clear()
+        static_neg_meta_out.update(finalized)
+    save(outdir / "static_negatives_meta.json", finalized)
+
+    print(
+        f"[v2.2.1 Static Negatives SP] keywords={len(neg_keywords)} (api_calls={kw_meta['calls_made']}, "
+        f"truncated={kw_meta['truncated']}), targets={len(neg_targets)} (api_calls={tg_meta['calls_made']}, "
+        f"truncated={tg_meta['truncated']}), op_logs={op_log_count}; coverage={finalized['coverage_status']}.",
+        file=sys.stderr,
+    )
     save(outdir / "sp_negative_keywords.json", neg_keywords)
     save(outdir / "sp_negative_targets.json", neg_targets)
     return {
         "sp_negative_keywords": len(neg_keywords),
         "sp_negative_targets": len(neg_targets),
+        "sp_negative_op_logs": op_log_count,
     }
 
 
@@ -1154,8 +2333,10 @@ def probe_shared_brand_and_hsa_intelligence(
     multi_win: dict[str, str],
     outdir: Path,
     max_workers: int = DEFAULT_CONCURRENCY,
+    local_ad_groups: list[dict] | None = None,
+    static_neg_meta_out: dict[str, Any] | None = None,
 ) -> dict[str, int]:
-    """Detect cross-portfolio shared SB/SBV/SD campaigns containing target ASIN, and pull HSA negatives & 7d placements."""
+    """Detect cross-portfolio shared SB/SBV/SD campaigns containing target ASIN, and pull SB/SD static negatives & 7d placements."""
     extra_counts: dict[str, int] = {}
     asin_up = asin.strip().upper()
     pid_str = str(profile_id)
@@ -1198,9 +2379,10 @@ def probe_shared_brand_and_hsa_intelligence(
     except Exception as exc:
         print(f"Warning: store-wide brand campaign probe failed: {exc}", file=sys.stderr)
 
-    # Enrich missing creative_asins from ad_hsa_campaigns and ad_sd_product_ads if needed
+    # MCP-1 (A-01): Enrich SD creative ASINs via official ad_campaign_product_report(sponsored_type=["sd"]).
+    # DEPRECATED upstream tools `ad_hsa_campaigns` & `ad_sd_product_ads` (code=102) are no longer called;
+    # SB/SBV ASINs are already extracted directly from `ad_campaign_report.creative_asins`.
     camp_asin_map: dict[str, set[str]] = {}
-    has_missing_hsa_asins = False
     has_sd_campaigns = False
     for c in store_brand_camps_30d:
         cid_s = str(c.get("campaign_id") or c.get("key") or "").strip()
@@ -1211,29 +2393,31 @@ def probe_shared_brand_and_hsa_intelligence(
             fmt = _detect_ad_format(c)
             if fmt == "SD":
                 has_sd_campaigns = True
-            else:
-                has_missing_hsa_asins = True
-
-    if has_missing_hsa_asins:
-        try:
-            hsa_list = _paginate_cursor("ad_hsa_campaigns", {**acct_param, "offset": 0, "length": 200}, max_pages=10)
-            for hc in hsa_list:
-                cid_s = str(hc.get("campaign_id") or "").strip()
-                if cid_s and not camp_asin_map.get(cid_s):
-                    camp_asin_map[cid_s] = _extract_campaign_asins(hc)
-        except Exception:
-            pass
 
     if has_sd_campaigns:
         try:
-            sd_ads = _paginate_cursor("ad_sd_product_ads", {**acct_param, "offset": 0, "length": 200}, max_pages=10)
+            pid_int_sd = int(pid_str) if pid_str.isdigit() else pid_str
+            sd_ads = lx.paginate(
+                "ad_campaign_product_report",
+                {
+                    "report_date": w30,
+                    "profile_id": pid_int_sd,
+                    "sponsored_type": ["sd"],
+                    "page": 1,
+                    "length": 100,
+                    "sort_field": "spends",
+                    "sort_type": "desc",
+                    "with_ring": False,
+                },
+                max_pages=10,
+            )
             for sa in sd_ads:
                 cid_s = str(sa.get("campaign_id") or "").strip()
-                a_val = str(sa.get("asin") or "").strip().upper()
+                a_val = str(sa.get("asin") or sa.get("advertised_asin") or "").strip().upper()
                 if cid_s and re.fullmatch(r"B0[0-9A-Z]{8}", a_val):
                     camp_asin_map.setdefault(cid_s, set()).add(a_val)
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"Warning: ad_campaign_product_report(sd) degraded gracefully: {exc}", file=sys.stderr)
 
     matched_raw: list[tuple[dict, list[str]]] = []
     for c in store_brand_camps_30d:
@@ -1312,8 +2496,9 @@ def probe_shared_brand_and_hsa_intelligence(
     save(outdir / "shared_brand_campaigns.json", shared_campaigns)
     extra_counts["shared_brand_campaigns"] = len(shared_campaigns)
 
-    # Collect local + shared HSA/SB/SBV campaigns for conditional HSA negative & placement pulls
+    # Collect local + shared HSA/SB/SBV and SD campaigns for conditional static negative & placement pulls
     relevant_hsa_by_cid: dict[str, dict[str, Any]] = {}
+    relevant_sd_by_cid: dict[str, dict[str, Any]] = {}
     for lc in (local_campaigns if isinstance(local_campaigns, list) else []):
         if not isinstance(lc, dict):
             continue
@@ -1322,237 +2507,491 @@ def probe_shared_brand_and_hsa_intelligence(
         if not cid_s or not cname:
             continue
         fmt = _detect_ad_format(lc)
-        if fmt not in ("SB", "SBV"):
+        if fmt not in ("SB", "SBV", "SD"):
             continue
         if not portfolio_id:
             lc_asins = camp_asin_map.get(cid_s) or _extract_campaign_asins(lc)
             if asin_up not in lc_asins and cid_s not in asin_keys and cname not in asin_keys:
                 continue
-        relevant_hsa_by_cid[cid_s] = {
+        entry_meta = {
             "campaign_name": cname,
             "portfolio_id": str(lc.get("portfolio_id") or portfolio_id or ""),
             "portfolio_name": str(lc.get("portfolio_name") or ""),
             "ad_format": fmt,
             "is_shared_multi_asin_campaign": False,
         }
+        if fmt in ("SB", "SBV"):
+            relevant_hsa_by_cid[cid_s] = entry_meta
+        elif fmt == "SD":
+            relevant_sd_by_cid[cid_s] = entry_meta
 
     for sc in shared_campaigns:
         cid_s = str(sc.get("campaign_id") or "").strip()
         fmt = str(sc.get("ad_format") or _detect_ad_format(sc))
+        entry_meta = {
+            "campaign_name": str(sc.get("campaign_name") or sc.get("name") or ""),
+            "portfolio_id": str(sc.get("portfolio_id") or ""),
+            "portfolio_name": str(sc.get("portfolio_name") or ""),
+            "ad_format": fmt,
+            "is_shared_multi_asin_campaign": bool(sc.get("is_shared_multi_asin_campaign", True)),
+        }
         if cid_s and fmt in ("SB", "SBV"):
-            relevant_hsa_by_cid[cid_s] = {
-                "campaign_name": str(sc.get("campaign_name") or sc.get("name") or ""),
-                "portfolio_id": str(sc.get("portfolio_id") or ""),
-                "portfolio_name": str(sc.get("portfolio_name") or ""),
-                "ad_format": fmt,
-                "is_shared_multi_asin_campaign": bool(sc.get("is_shared_multi_asin_campaign", True)),
-            }
+            relevant_hsa_by_cid[cid_s] = entry_meta
+        elif cid_s and fmt == "SD":
+            relevant_sd_by_cid[cid_s] = entry_meta
+
+    # Load existing tools_meta (if fetch_sp_static_negatives already populated static_neg_meta_out or disk file)
+    tools_store: dict[str, dict[str, Any]] = {}
+    if isinstance(static_neg_meta_out, dict) and isinstance(static_neg_meta_out.get("tools"), dict):
+        tools_store.update(static_neg_meta_out["tools"])
+    elif (outdir / "static_negatives_meta.json").exists():
+        try:
+            prev_m = json.loads((outdir / "static_negatives_meta.json").read_text(encoding="utf-8"))
+            if isinstance(prev_m, dict) and isinstance(prev_m.get("tools"), dict):
+                tools_store.update(prev_m["tools"])
+        except Exception:
+            pass
+
+    if not relevant_hsa_by_cid and not relevant_sd_by_cid:
+        return extra_counts
+
+    # ------------------------------------------------------------------
+    # 1 & 2. Official SB/SBV Static Negatives (`ad_sb_negative_keyword_profile_list`
+    #        & `ad_sb_negative_target_profile_list`, replacing DEPRECATED `ad_hsa_negative_*`)
+    # ------------------------------------------------------------------
+    if relevant_hsa_by_cid:
+        ag_source = local_ad_groups
+        if ag_source is None:
+            ag_path = outdir / "ad_groups.json"
+            if ag_path.exists():
+                try:
+                    ag_source = json.loads(ag_path.read_text(encoding="utf-8"))
+                except Exception:
+                    ag_source = []
+            else:
+                ag_source = []
+
+        hsa_ad_groups_by_cid: dict[str, list[tuple[str, str]]] = {}
+        seen_ag_pairs: set[tuple[str, str]] = set()
+        for g in (ag_source if isinstance(ag_source, list) else []):
+            if not isinstance(g, dict):
+                continue
+            g_cid = str(g.get("campaign_id") or "").strip()
+            g_id = str(g.get("ad_group_id") or g.get("key") or "").strip()
+            g_name = str(g.get("name") or g.get("ad_group_name") or "").strip()
+            if g_cid in relevant_hsa_by_cid and g_id and g_id != "0" and (g_cid, g_id) not in seen_ag_pairs:
+                seen_ag_pairs.add((g_cid, g_id))
+                hsa_ad_groups_by_cid.setdefault(g_cid, []).append((g_id, g_name))
+
+        # Discover ad_group_id for cross-portfolio shared SB/SBV campaigns missing from portfolio-filtered ad_groups.json
+        missing_ag_cids = [cid for cid in relevant_hsa_by_cid if not hsa_ad_groups_by_cid.get(cid)]
+        if missing_ag_cids:
+            try:
+                sb_ag_rows = lx.paginate(
+                    "ad_campaign_group_report",
+                    base_report_params(pid_str, w30, {"with_ring": 0, "sponsored_type": ["sb", "sbv", "hsa"]}),
+                    max_pages=4,
+                )
+                for g in sb_ag_rows:
+                    if not isinstance(g, dict):
+                        continue
+                    g_cid = str(g.get("campaign_id") or "").strip()
+                    g_id = str(g.get("ad_group_id") or g.get("key") or "").strip()
+                    g_name = str(g.get("name") or g.get("ad_group_name") or "").strip()
+                    if g_cid in relevant_hsa_by_cid and g_id and g_id != "0" and (g_cid, g_id) not in seen_ag_pairs:
+                        seen_ag_pairs.add((g_cid, g_id))
+                        hsa_ad_groups_by_cid.setdefault(g_cid, []).append((g_id, g_name))
+            except Exception as exc:
+                print(f"Warning: SB ad_group discovery degraded gracefully: {exc}", file=sys.stderr)
+
+        sb_kw_tool = "ad_sb_negative_keyword_profile_list"
+        sb_tg_tool = "ad_sb_negative_target_profile_list"
+        sb_kw_schema = _probe_tool_schema(sb_kw_tool)
+        sb_tg_schema = _probe_tool_schema(sb_tg_tool)
+        sb_kw_meta = _init_tool_meta(sb_kw_tool, sb_kw_schema)
+        sb_tg_meta = _init_tool_meta(sb_tg_tool, sb_tg_schema)
+
+        hsa_neg_kws: list[dict] = []
+        hsa_neg_tgs: list[dict] = []
+        seen_sb_kw_ids: set[str] = set()
+        seen_sb_tg_ids: set[str] = set()
+
+        for cid, meta_h in relevant_hsa_by_cid.items():
+            for ag_id, ag_name in hsa_ad_groups_by_cid.get(cid, []):
+                # SB negative keywords (strict required: profile_id, campaign_id=[cid], ad_group_id=[ag_id], accurate="0")
+                sb_kw_meta["called"] = True
+                res_sbk = _call_negative_list_adaptive(
+                    sb_kw_tool,
+                    {
+                        "profile_id": pid_str,
+                        "campaign_id": [cid],
+                        "ad_group_id": [ag_id],
+                        "accurate": "0",
+                        "state": "enabled",
+                    },
+                    sb_kw_schema,
+                )
+                sb_kw_meta["calls_made"] += res_sbk["calls_made"]
+                pair_kw_rows: list[dict] = []
+                if res_sbk["api_error"]:
+                    sb_kw_meta["api_errors"].append(f"cid={cid}/ag={ag_id}:{res_sbk['api_error']}")
+                else:
+                    rf_sbk = res_sbk["records_filtered"]
+                    if rf_sbk is not None:
+                        sb_kw_meta["recordsFiltered"] += rf_sbk
+                        sb_kw_meta["recordsFiltered_max"] = max(sb_kw_meta["recordsFiltered_max"], rf_sbk)
+                    sb_kw_meta["fetched_raw_rows"] += len(res_sbk["rows"])
+                    pair_kw_rows.extend(res_sbk["rows"])
+                    # If truncated and unpaginated, split by negativePhrase & negativeExact to recover up to 30 rows
+                    if res_sbk["truncated"] and not sb_kw_schema.get("has_pagination") and "match_type" in (sb_kw_schema.get("properties") or set()):
+                        for mt_split in ("negativePhrase", "negativeExact"):
+                            res_sp = _call_negative_list_adaptive(
+                                sb_kw_tool,
+                                {
+                                    "profile_id": pid_str,
+                                    "campaign_id": [cid],
+                                    "ad_group_id": [ag_id],
+                                    "accurate": "0",
+                                    "state": "enabled",
+                                    "match_type": mt_split,
+                                },
+                                sb_kw_schema,
+                            )
+                            sb_kw_meta["calls_made"] += res_sp["calls_made"]
+                            if not res_sp["api_error"]:
+                                sb_kw_meta["fetched_raw_rows"] += len(res_sp["rows"])
+                                pair_kw_rows.extend(res_sp["rows"])
+
+                    pair_dedup_count = 0
+                    for r in pair_kw_rows:
+                        if not isinstance(r, dict):
+                            continue
+                        st_s = str(r.get("state") or "enabled").strip().lower()
+                        if st_s in ("archived", "deleted", "paused", "removed", "0"):
+                            continue
+                        kw_txt = v2p.strip_invisible_unicode(str(r.get("keyword_text") or "")).strip()
+                        if not kw_txt:
+                            continue
+                        kid = str(r.get("keyword_id") or "").strip()
+                        scope_lvl, raw_lvl_lbl, ag_clean = _normalize_negative_level_and_ag(
+                            r.get("negative_level") or "组层级", r.get("ad_group_id") or ag_id
+                        )
+                        mt_norm = _normalize_st_neg_match_type(str(r.get("match_type") or ""), raw_lvl_lbl, is_asin=False)
+                        dedup_k = kid or f"{cid}:{ag_clean}:{mt_norm}:{kw_txt.lower()}"
+                        if dedup_k in seen_sb_kw_ids:
+                            continue
+                        seen_sb_kw_ids.add(dedup_k)
+                        pair_dedup_count += 1
+                        hsa_neg_kws.append({
+                            "keyword_id": kid,
+                            "negative_id": kid,
+                            "negative_ids": [kid] if kid else [],
+                            "keyword_text": kw_txt,
+                            "negative_text": kw_txt,
+                            "match_type": mt_norm,
+                            "negative_match_type": mt_norm,
+                            "negative_level": raw_lvl_lbl,
+                            "ng_level": scope_lvl,
+                            "scope_level": scope_lvl,
+                            "state": st_s or "enabled",
+                            "campaign_id": int(cid) if cid.isdigit() else cid,
+                            "campaign_name": str(r.get("campaign_name") or meta_h["campaign_name"]),
+                            "ad_group_id": "0" if scope_lvl == "campaign" else (ag_clean or ag_id),
+                            "ad_group_name": str(r.get("ad_group_name") or ag_name),
+                            "portfolio_id": str(r.get("portfolio_id") or meta_h["portfolio_id"]),
+                            "portfolio_name": str(r.get("portfolio_name") or meta_h["portfolio_name"]),
+                            "created_at": str(r.get("created_at") or ""),
+                            "creation_date": r.get("creation_date"),
+                            "ad_format": meta_h["ad_format"],
+                            "ad_product": "SB",
+                            "is_shared_multi_asin_campaign": meta_h["is_shared_multi_asin_campaign"],
+                            "source": sb_kw_tool,
+                            "spends": _safe_num(r.get("spends")),
+                            "sales": _safe_num(r.get("sales")),
+                            "orders": int(_safe_num(r.get("orders"))),
+                            "clicks": int(_safe_num(r.get("clicks"))),
+                        })
+                    sb_kw_meta["matched_rows"] += pair_dedup_count
+                    if rf_sbk is not None and pair_dedup_count < rf_sbk:
+                        sb_kw_meta["truncated"] = True
+                        sb_kw_meta["truncated_queries"] += 1
+
+                # SB negative targets (strict required: profile_id, campaign_id=[cid], ad_group_id=[ag_id])
+                sb_tg_meta["called"] = True
+                res_sbt = _call_negative_list_adaptive(
+                    sb_tg_tool,
+                    {
+                        "profile_id": pid_str,
+                        "campaign_id": [cid],
+                        "ad_group_id": [ag_id],
+                        "state": "enabled",
+                    },
+                    sb_tg_schema,
+                )
+                sb_tg_meta["calls_made"] += res_sbt["calls_made"]
+                if res_sbt["api_error"]:
+                    sb_tg_meta["api_errors"].append(f"cid={cid}/ag={ag_id}:{res_sbt['api_error']}")
+                else:
+                    rf_sbt = res_sbt["records_filtered"]
+                    if rf_sbt is not None:
+                        sb_tg_meta["recordsFiltered"] += rf_sbt
+                        sb_tg_meta["recordsFiltered_max"] = max(sb_tg_meta["recordsFiltered_max"], rf_sbt)
+                    sb_tg_meta["fetched_raw_rows"] += len(res_sbt["rows"])
+                    if res_sbt["truncated"]:
+                        sb_tg_meta["truncated"] = True
+                        sb_tg_meta["truncated_queries"] += 1
+                    for r in res_sbt["rows"]:
+                        if not isinstance(r, dict):
+                            continue
+                        st_s = str(r.get("state") or "enabled").strip().lower()
+                        if st_s in ("archived", "deleted", "paused", "removed", "0"):
+                            continue
+                        t_txt, t_mt = _extract_target_text_and_type(r)
+                        if not t_txt:
+                            continue
+                        tid = str(r.get("target_id") or r.get("key") or "").strip()
+                        scope_lvl, raw_lvl_lbl, ag_clean = _normalize_negative_level_and_ag(
+                            r.get("negative_level") or "组层级", r.get("ad_group_id") or ag_id
+                        )
+                        dedup_k = tid or f"{cid}:{ag_clean}:{t_txt.lower()}"
+                        if dedup_k in seen_sb_tg_ids:
+                            continue
+                        seen_sb_tg_ids.add(dedup_k)
+                        sb_tg_meta["matched_rows"] += 1
+                        hsa_neg_tgs.append({
+                            "target_id": tid,
+                            "negative_id": tid,
+                            "negative_ids": [tid] if tid else [],
+                            "expression": r.get("expression"),
+                            "exp_value": str(r.get("exp_value") or t_txt),
+                            "target_text": t_txt,
+                            "negative_text": t_txt,
+                            "match_type": t_mt,
+                            "negative_match_type": t_mt,
+                            "negative_level": raw_lvl_lbl,
+                            "ng_level": scope_lvl,
+                            "scope_level": scope_lvl,
+                            "state": st_s or "enabled",
+                            "campaign_id": int(cid) if cid.isdigit() else cid,
+                            "campaign_name": str(r.get("campaign_name") or meta_h["campaign_name"]),
+                            "ad_group_id": "0" if scope_lvl == "campaign" else (ag_clean or ag_id),
+                            "ad_group_name": str(r.get("ad_group_name") or ag_name),
+                            "portfolio_id": str(r.get("portfolio_id") or meta_h["portfolio_id"]),
+                            "portfolio_name": str(r.get("portfolio_name") or meta_h["portfolio_name"]),
+                            "created_at": str(r.get("created_at") or ""),
+                            "creation_date": r.get("creation_date"),
+                            "ad_format": meta_h["ad_format"],
+                            "ad_product": "SB",
+                            "is_shared_multi_asin_campaign": meta_h["is_shared_multi_asin_campaign"],
+                            "source": sb_tg_tool,
+                            "spends": _safe_num(r.get("spends")),
+                            "sales": _safe_num(r.get("sales")),
+                            "orders": int(_safe_num(r.get("orders"))),
+                            "clicks": int(_safe_num(r.get("clicks"))),
+                        })
+
+        sb_kw_meta["returned_rows"] = len(hsa_neg_kws)
+        sb_tg_meta["returned_rows"] = len(hsa_neg_tgs)
+        tools_store[sb_kw_tool] = sb_kw_meta
+        tools_store[sb_tg_tool] = sb_tg_meta
+        save(outdir / "hsa_negative_keywords.json", hsa_neg_kws)
+        save(outdir / "hsa_negative_targets.json", hsa_neg_tgs)
+        extra_counts["hsa_negative_keywords"] = len(hsa_neg_kws)
+        extra_counts["hsa_negative_targets"] = len(hsa_neg_tgs)
+
+    # ------------------------------------------------------------------
+    # 2b. Official SD Static Negative Targets (`ad_sd_negative_target_profile_list`)
+    #     CRITICAL: campaign_id is a SINGLE string (NOT an array!)
+    # ------------------------------------------------------------------
+    if relevant_sd_by_cid:
+        sd_tg_tool = "ad_sd_negative_target_profile_list"
+        sd_tg_schema = _probe_tool_schema(sd_tg_tool)
+        sd_tg_meta = _init_tool_meta(sd_tg_tool, sd_tg_schema)
+        sd_neg_tgs: list[dict] = []
+        seen_sd_tg_ids: set[str] = set()
+
+        for sd_cid, meta_sd in relevant_sd_by_cid.items():
+            sd_tg_meta["called"] = True
+            res_sdt = _call_negative_list_adaptive(
+                sd_tg_tool,
+                {
+                    "profile_id": pid_str,
+                    "campaign_id": str(sd_cid),
+                    "state": "enabled",
+                },
+                sd_tg_schema,
+            )
+            sd_tg_meta["calls_made"] += res_sdt["calls_made"]
+            if res_sdt["api_error"]:
+                sd_tg_meta["api_errors"].append(f"cid={sd_cid}:{res_sdt['api_error']}")
+                continue
+            rf_sdt = res_sdt["records_filtered"]
+            if rf_sdt is not None:
+                sd_tg_meta["recordsFiltered"] += rf_sdt
+                sd_tg_meta["recordsFiltered_max"] = max(sd_tg_meta["recordsFiltered_max"], rf_sdt)
+            sd_tg_meta["fetched_raw_rows"] += len(res_sdt["rows"])
+            if res_sdt["truncated"]:
+                sd_tg_meta["truncated"] = True
+                sd_tg_meta["truncated_queries"] += 1
+            for r in res_sdt["rows"]:
+                if not isinstance(r, dict):
+                    continue
+                st_s = str(r.get("state") or "enabled").strip().lower()
+                if st_s in ("archived", "deleted", "paused", "removed", "0"):
+                    continue
+                t_txt, t_mt = _extract_target_text_and_type(r)
+                if not t_txt:
+                    continue
+                tid = str(r.get("target_id") or r.get("key") or "").strip()
+                scope_lvl, raw_lvl_lbl, ag_clean = _normalize_negative_level_and_ag(
+                    r.get("negative_level"), r.get("ad_group_id")
+                )
+                dedup_k = tid or f"{sd_cid}:{scope_lvl}:{ag_clean}:{t_txt.lower()}"
+                if dedup_k in seen_sd_tg_ids:
+                    continue
+                seen_sd_tg_ids.add(dedup_k)
+                sd_tg_meta["matched_rows"] += 1
+                sd_neg_tgs.append({
+                    "target_id": tid,
+                    "negative_id": tid,
+                    "negative_ids": [tid] if tid else [],
+                    "expression": r.get("expression"),
+                    "exp_value": str(r.get("exp_value") or t_txt),
+                    "target_text": t_txt,
+                    "negative_text": t_txt,
+                    "match_type": t_mt,
+                    "negative_match_type": t_mt,
+                    "negative_level": raw_lvl_lbl,
+                    "ng_level": scope_lvl,
+                    "scope_level": scope_lvl,
+                    "state": st_s or "enabled",
+                    "campaign_id": int(sd_cid) if sd_cid.isdigit() else sd_cid,
+                    "campaign_name": str(r.get("campaign_name") or meta_sd["campaign_name"]),
+                    "ad_group_id": "0" if scope_lvl == "campaign" else ag_clean,
+                    "ad_group_name": str(r.get("ad_group_name") or ""),
+                    "portfolio_id": str(r.get("portfolio_id") or meta_sd["portfolio_id"]),
+                    "portfolio_name": str(r.get("portfolio_name") or meta_sd["portfolio_name"]),
+                    "created_at": str(r.get("created_at") or ""),
+                    "creation_date": r.get("creation_date"),
+                    "ad_format": "SD",
+                    "ad_product": "SD",
+                    "is_shared_multi_asin_campaign": meta_sd["is_shared_multi_asin_campaign"],
+                    "source": sd_tg_tool,
+                    "spends": _safe_num(r.get("spends")),
+                    "sales": _safe_num(r.get("sales")),
+                    "orders": int(_safe_num(r.get("orders"))),
+                    "clicks": int(_safe_num(r.get("clicks"))),
+                })
+
+        sd_tg_meta["returned_rows"] = len(sd_neg_tgs)
+        tools_store[sd_tg_tool] = sd_tg_meta
+        save(outdir / "sd_negative_targets.json", sd_neg_tgs)
+        extra_counts["sd_negative_targets"] = len(sd_neg_tgs)
+
+    if tools_store:
+        finalized = _finalize_static_negatives_meta(tools_store)
+        if isinstance(static_neg_meta_out, dict):
+            static_neg_meta_out.clear()
+            static_neg_meta_out.update(finalized)
+        save(outdir / "static_negatives_meta.json", finalized)
 
     if not relevant_hsa_by_cid:
         return extra_counts
 
-    # 1. ad_hsa_negative_keywords -> hsa_negative_keywords.json
+    # 3. Official `get_sb_campaign_placement_report` (single YYYY-MM-DD - YYYY-MM-DD range call, replaces
+    #    DEPRECATED 7-day `ad_hsa_campaign_placement_reports`) -> hsa_placement_report_7d.json
+    #    Live schema (additionalProperties=False): requires profile_id (single str, NO profile_ids),
+    #    report_date, page, length, sort_field, sort_type.
     try:
-        raw_hsa_neg_kw = _paginate_cursor("ad_hsa_negative_keywords", {**acct_param, "offset": 0, "length": 200}, max_pages=25)
-        hsa_neg_kw: list[dict] = []
-        for r in raw_hsa_neg_kw:
+        sb_pl_rows = lx.paginate(
+            "get_sb_campaign_placement_report",
+            {
+                "profile_id": pid_str,
+                "report_date": w7,
+                "page": 1,
+                "length": 100,
+                "sort_field": "spends",
+                "sort_type": "desc",
+            },
+            max_pages=10,
+        )
+        filtered_rows = [
+            r for r in sb_pl_rows
+            if isinstance(r, dict) and str(r.get("campaign_id") or "").strip() in relevant_hsa_by_cid
+        ]
+        camp_tot_cost: dict[str, float] = {}
+        for r in filtered_rows:
             cid_s = str(r.get("campaign_id") or "").strip()
-            if cid_s not in relevant_hsa_by_cid:
-                continue
-            meta_h = relevant_hsa_by_cid[cid_s]
-            ag_raw = r.get("ad_group_id")
-            item = dict(r)
-            item["campaign_name"] = meta_h["campaign_name"]
-            item["portfolio_id"] = meta_h["portfolio_id"]
-            item["portfolio_name"] = meta_h["portfolio_name"]
-            item["ad_format"] = meta_h["ad_format"]
-            item["is_shared_multi_asin_campaign"] = meta_h["is_shared_multi_asin_campaign"]
-            item["scope_level"] = "ad_group" if ag_raw not in (None, 0, "0", "") else "campaign"
-            item["ad_product"] = "HSA"
-            item["negative_text"] = str(r.get("keyword_text") or "")
-            item["negative_match_type"] = str(r.get("match_type") or "")
-            hsa_neg_kw.append(item)
-        save(outdir / "hsa_negative_keywords.json", hsa_neg_kw)
-        extra_counts["hsa_negative_keywords"] = len(hsa_neg_kw)
-    except Exception as exc:
-        print(f"Warning: ad_hsa_negative_keywords degraded gracefully: {exc}", file=sys.stderr)
+            cost_v = _safe_num(r.get("spends") if r.get("spends") is not None else r.get("cost"))
+            camp_tot_cost[cid_s] = camp_tot_cost.get(cid_s, 0.0) + cost_v
 
-    # 2. ad_hsa_negative_targets -> hsa_negative_targets.json
-    try:
-        raw_hsa_neg_tg = _paginate_cursor("ad_hsa_negative_targets", {**acct_param, "offset": 0, "length": 200}, max_pages=25)
-        hsa_neg_tg: list[dict] = []
-        for r in raw_hsa_neg_tg:
+        agg_rows: list[dict] = []
+        for r in filtered_rows:
             cid_s = str(r.get("campaign_id") or "").strip()
-            if cid_s not in relevant_hsa_by_cid:
-                continue
             meta_h = relevant_hsa_by_cid[cid_s]
-            ag_raw = r.get("ad_group_id")
-            expr_txt = str(r.get("resolved_expression") or r.get("expression") or "")
-            item = dict(r)
-            item["campaign_name"] = meta_h["campaign_name"]
-            item["portfolio_id"] = meta_h["portfolio_id"]
-            item["portfolio_name"] = meta_h["portfolio_name"]
-            item["ad_format"] = meta_h["ad_format"]
-            item["is_shared_multi_asin_campaign"] = meta_h["is_shared_multi_asin_campaign"]
-            item["scope_level"] = "ad_group" if ag_raw not in (None, 0, "0", "") else "campaign"
-            item["ad_product"] = "HSA"
-            item["negative_text"] = expr_txt
-            item["target_text"] = expr_txt
-            hsa_neg_tg.append(item)
-        save(outdir / "hsa_negative_targets.json", hsa_neg_tg)
-        extra_counts["hsa_negative_targets"] = len(hsa_neg_tg)
+            pl_type = str(r.get("placement") or r.get("placement_type") or "Unknown").strip()
+            cost_r = round(_safe_num(r.get("spends") if r.get("spends") is not None else r.get("cost")), 2)
+            sales_r = round(_safe_num(r.get("sales")), 2)
+            orders_r = int(_safe_num(r.get("orders")))
+            units_r = int(_safe_num(r.get("units") or r.get("order_units")))
+            clicks_r = int(_safe_num(r.get("clicks")))
+            imps_r = int(_safe_num(r.get("impressions")))
+            c_tot = camp_tot_cost.get(cid_s, 0.0)
+            bn_ord_raw = r.get("bn_orders") if r.get("bn_orders") is not None else r.get("new_to_brand_orders")
+            bn_ord_pct_raw = r.get("bn_orders_percentage") if r.get("bn_orders_percentage") is not None else r.get("percent_of_orders_new_to_brand")
+            bn_sales_raw = r.get("bn_sales") if r.get("bn_sales") is not None else r.get("new_to_brand_sales")
+            bn_sales_pct_raw = r.get("bn_sales_percentage")
+            bn_cvr_raw = r.get("bn_cvr")
+            bs_val = int(_safe_num(r.get("branded_search") if r.get("branded_search") is not None else r.get("branded_searches")))
+            dpv_val = int(_safe_num(r.get("dpv") if r.get("dpv") is not None else r.get("detail_page_views")))
+            v5_val = int(_safe_num(r.get("video_5second_views") if r.get("video_5second_views") is not None else r.get("video5secondviews")))
+            vtr_val = _safe_num(r.get("vtr"))
+            vctr_val = _safe_num(r.get("vctr"))
+
+            agg_rows.append({
+                "campaign_id": int(cid_s) if cid_s.isdigit() else cid_s,
+                "campaign_name": str(r.get("campaign_name") or meta_h["campaign_name"]),
+                "portfolio_id": meta_h["portfolio_id"],
+                "portfolio_name": meta_h["portfolio_name"],
+                "ad_format": meta_h["ad_format"],
+                "is_shared_multi_asin_campaign": meta_h["is_shared_multi_asin_campaign"],
+                "ad_product": "SB",
+                "window": w7,
+                "placement_type": pl_type,
+                "placement": pl_type,
+                "cost": cost_r,
+                "spends": cost_r,
+                "spend_share_pct": round(cost_r / c_tot * 100.0, 2) if c_tot > 0 else 0.0,
+                "sales": sales_r,
+                "orders": orders_r,
+                "units": units_r,
+                "clicks": clicks_r,
+                "impressions": imps_r,
+                "cpc": round(cost_r / clicks_r, 2) if clicks_r > 0 else round(_safe_num(r.get("cpc")), 2),
+                "ctr": round(clicks_r / imps_r * 100.0, 2) if imps_r > 0 else round(_safe_num(r.get("ctr")), 2),
+                "cvr": round(orders_r / clicks_r * 100.0, 2) if clicks_r > 0 else round(_safe_num(r.get("cvr")), 2),
+                "acos": _clean_acos_val(r.get("acos"), cost_r, sales_r),
+                "roas": round(sales_r / cost_r, 2) if cost_r > 0 else round(_safe_num(r.get("roas")), 2),
+                "bn_orders": int(_safe_num(bn_ord_raw)) if bn_ord_raw is not None else None,
+                "bn_orders_percentage": round(_safe_num(bn_ord_pct_raw), 2) if bn_ord_pct_raw is not None else None,
+                "bn_sales": round(_safe_num(bn_sales_raw), 2) if bn_sales_raw is not None else None,
+                "bn_sales_percentage": round(_safe_num(bn_sales_pct_raw), 2) if bn_sales_pct_raw is not None else None,
+                "bn_cvr": round(_safe_num(bn_cvr_raw), 2) if bn_cvr_raw is not None else None,
+                "new_to_brand_orders": int(_safe_num(bn_ord_raw)) if bn_ord_raw is not None else 0,
+                "new_to_brand_sales": round(_safe_num(bn_sales_raw), 2) if bn_sales_raw is not None else 0.0,
+                "branded_search": bs_val,
+                "branded_searches": bs_val,
+                "dpv": dpv_val,
+                "video_5second_views": v5_val,
+                "video5secondviews": v5_val,
+                "vtr": round(vtr_val, 2),
+                "vctr": round(vctr_val, 2),
+            })
+        agg_rows.sort(key=lambda x: (str(x["campaign_name"]), -x["spends"]))
+        save(outdir / "hsa_placement_report_7d.json", agg_rows)
+        extra_counts["hsa_placement_report_7d"] = len(agg_rows)
     except Exception as exc:
-        print(f"Warning: ad_hsa_negative_targets degraded gracefully: {exc}", file=sys.stderr)
-
-    # 3. ad_hsa_campaign_placement_reports (single-day report_date, cost field) -> hsa_placement_report_7d.json
-    try:
-        bounds_7 = split_window(w7)
-        if bounds_7:
-            d_start = datetime.strptime(bounds_7[0], "%Y-%m-%d").date()
-            d_end = datetime.strptime(bounds_7[1], "%Y-%m-%d").date()
-            day_strs = [
-                (d_start + timedelta(days=i)).isoformat()
-                for i in range(max(1, (d_end - d_start).days + 1))
-            ]
-
-            def _pull_hsa_day(d_iso: str) -> list[dict]:
-                return _paginate_cursor(
-                    "ad_hsa_campaign_placement_reports",
-                    {**acct_param, "report_date": d_iso, "offset": 0, "length": 200},
-                    max_pages=10,
-                )
-
-            daily_filtered: list[dict] = []
-            with ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(day_strs), 7))) as pool:
-                day_futs = [(d_iso, pool.submit(_pull_hsa_day, d_iso)) for d_iso in day_strs]
-                for d_iso, fut in day_futs:
-                    try:
-                        d_rows = fut.result()
-                    except Exception as exc:
-                        print(f"Warning: ad_hsa_campaign_placement_reports({d_iso}) skipped: {exc}", file=sys.stderr)
-                        continue
-                    for r in d_rows:
-                        cid_s = str(r.get("campaign_id") or "").strip()
-                        if cid_s in relevant_hsa_by_cid:
-                            daily_filtered.append(r)
-
-            grouped_pl: dict[tuple[str, str], dict[str, Any]] = {}
-            camp_tot_cost: dict[str, float] = {}
-            for r in daily_filtered:
-                cid_s = str(r.get("campaign_id") or "").strip()
-                pl_type = str(r.get("placement_type") or r.get("placement") or "Unknown").strip()
-                cost_v = _safe_num(r.get("cost"))
-                sales_v = _safe_num(r.get("sales"))
-                orders_v = int(_safe_num(r.get("orders")))
-                units_v = int(_safe_num(r.get("units")))
-                same_units_v = int(_safe_num(r.get("same_units")))
-                clicks_v = int(_safe_num(r.get("clicks")))
-                imps_v = int(_safe_num(r.get("impressions")))
-                ntb_ord_v = int(_safe_num(r.get("new_to_brand_orders")))
-                ntb_sales_v = _safe_num(r.get("new_to_brand_sales"))
-                ntb_units_v = int(_safe_num(r.get("new_to_brand_units")))
-                bs_v = int(_safe_num(r.get("branded_searches")))
-                v5_v = int(_safe_num(r.get("video5secondviews")))
-                vq1_v = int(_safe_num(r.get("videofirstquartileviews")))
-                vq2_v = int(_safe_num(r.get("videomidpointviews")))
-                vq3_v = int(_safe_num(r.get("videothirdquartileviews")))
-
-                camp_tot_cost[cid_s] = camp_tot_cost.get(cid_s, 0.0) + cost_v
-                g = grouped_pl.setdefault((cid_s, pl_type), {
-                    "cost": 0.0,
-                    "sales": 0.0,
-                    "orders": 0,
-                    "units": 0,
-                    "same_units": 0,
-                    "clicks": 0,
-                    "impressions": 0,
-                    "new_to_brand_orders": 0,
-                    "new_to_brand_sales": 0.0,
-                    "new_to_brand_units": 0,
-                    "branded_searches": 0,
-                    "video5secondviews": 0,
-                    "videofirstquartileviews": 0,
-                    "videomidpointviews": 0,
-                    "videothirdquartileviews": 0,
-                    "daily_breakdown": [],
-                })
-                g["cost"] += cost_v
-                g["sales"] += sales_v
-                g["orders"] += orders_v
-                g["units"] += units_v
-                g["same_units"] += same_units_v
-                g["clicks"] += clicks_v
-                g["impressions"] += imps_v
-                g["new_to_brand_orders"] += ntb_ord_v
-                g["new_to_brand_sales"] += ntb_sales_v
-                g["new_to_brand_units"] += ntb_units_v
-                g["branded_searches"] += bs_v
-                g["video5secondviews"] += v5_v
-                g["videofirstquartileviews"] += vq1_v
-                g["videomidpointviews"] += vq2_v
-                g["videothirdquartileviews"] += vq3_v
-                g["daily_breakdown"].append({
-                    "report_date": str(r.get("report_date") or ""),
-                    "cost": round(cost_v, 2),
-                    "sales": round(sales_v, 2),
-                    "orders": orders_v,
-                    "clicks": clicks_v,
-                    "impressions": imps_v,
-                    "new_to_brand_orders": ntb_ord_v,
-                    "video5secondviews": v5_v,
-                })
-
-            agg_rows: list[dict] = []
-            for (cid_s, pl_type), g in grouped_pl.items():
-                meta_h = relevant_hsa_by_cid[cid_s]
-                c_tot = camp_tot_cost.get(cid_s, 0.0)
-                cost_r = round(g["cost"], 2)
-                sales_r = round(g["sales"], 2)
-                clicks_r = g["clicks"]
-                imps_r = g["impressions"]
-                orders_r = g["orders"]
-                g["daily_breakdown"].sort(key=lambda x: x["report_date"])
-                agg_rows.append({
-                    "campaign_id": int(cid_s) if cid_s.isdigit() else cid_s,
-                    "campaign_name": meta_h["campaign_name"],
-                    "portfolio_id": meta_h["portfolio_id"],
-                    "portfolio_name": meta_h["portfolio_name"],
-                    "ad_format": meta_h["ad_format"],
-                    "is_shared_multi_asin_campaign": meta_h["is_shared_multi_asin_campaign"],
-                    "ad_product": "HSA",
-                    "window": w7,
-                    "days_returned": len(g["daily_breakdown"]),
-                    "placement_type": pl_type,
-                    "placement": pl_type,
-                    "cost": cost_r,
-                    "spends": cost_r,
-                    "spend_share_pct": round(cost_r / c_tot * 100.0, 2) if c_tot > 0 else 0.0,
-                    "sales": sales_r,
-                    "orders": orders_r,
-                    "units": g["units"],
-                    "same_units": g["same_units"],
-                    "clicks": clicks_r,
-                    "impressions": imps_r,
-                    "cpc": round(cost_r / clicks_r, 2) if clicks_r > 0 else 0.0,
-                    "ctr": round(clicks_r / imps_r * 100.0, 2) if imps_r > 0 else 0.0,
-                    "cvr": round(orders_r / clicks_r * 100.0, 2) if clicks_r > 0 else 0.0,
-                    "acos": _clean_acos_val(None, cost_r, sales_r),
-                    "roas": round(sales_r / cost_r, 2) if cost_r > 0 else 0.0,
-                    "new_to_brand_orders": g["new_to_brand_orders"],
-                    "new_to_brand_sales": round(g["new_to_brand_sales"], 2),
-                    "new_to_brand_units": g["new_to_brand_units"],
-                    "branded_searches": g["branded_searches"],
-                    "video5secondviews": g["video5secondviews"],
-                    "videofirstquartileviews": g["videofirstquartileviews"],
-                    "videomidpointviews": g["videomidpointviews"],
-                    "videothirdquartileviews": g["videothirdquartileviews"],
-                    "daily_breakdown": g["daily_breakdown"],
-                })
-            agg_rows.sort(key=lambda x: (str(x["campaign_name"]), -x["cost"]))
-            save(outdir / "hsa_placement_report_7d.json", agg_rows)
-            extra_counts["hsa_placement_report_7d"] = len(agg_rows)
-    except Exception as exc:
-        print(f"Warning: ad_hsa_campaign_placement_reports degraded gracefully: {exc}", file=sys.stderr)
+        print(f"Warning: get_sb_campaign_placement_report degraded gracefully: {exc}", file=sys.stderr)
 
     return extra_counts
 
@@ -1646,7 +3085,9 @@ def main() -> int:
     ad_groups_path = outdir / "ad_groups.json"
     local_ad_groups = json.loads(ad_groups_path.read_text(encoding="utf-8")) if ad_groups_path.exists() else []
 
-    # Static SP Negatives (keyword + target per SP campaign_id, strictly no `state` param)
+    static_negatives_meta: dict[str, Any] = {}
+
+    # Static SP Negatives (v2.2.1: adaptive live schema for ad_sp_negative_keyword_profile_list & ad_sp_negative_target_profile_list)
     try:
         print(f"[LingXing-MCP] Fetching SP static negative keywords & targets for ASIN {asin}...")
         sp_neg_counts = fetch_sp_static_negatives(
@@ -1658,14 +3099,15 @@ def main() -> int:
             portfolio_id=portfolio_id,
             outdir=outdir,
             max_workers=args.concurrency,
+            static_neg_meta_out=static_negatives_meta,
         )
         counts.update(sp_neg_counts)
     except Exception as exc:
         print(f"Warning: SP static negative fetch degraded gracefully: {exc}", file=sys.stderr)
 
-    # Cross-Portfolio Shared SB/SBV/SD Brand Campaigns + Conditional HSA Negatives & 7d Placements
+    # Cross-Portfolio Shared SB/SBV/SD Brand Campaigns + Official SB/SD Static Negatives & 7d Placements
     try:
-        print(f"[LingXing-MCP] Probing cross-portfolio shared SB/SBV/SD campaigns & HSA intelligence...")
+        print(f"[LingXing-MCP] Probing cross-portfolio shared SB/SBV/SD campaigns, static negatives & 7d placements...")
         brand_hsa_counts = probe_shared_brand_and_hsa_intelligence(
             sid=sid,
             profile_id=profile_id,
@@ -1676,6 +3118,8 @@ def main() -> int:
             multi_win=multi_win,
             outdir=outdir,
             max_workers=args.concurrency,
+            local_ad_groups=local_ad_groups,
+            static_neg_meta_out=static_negatives_meta,
         )
         counts.update(brand_hsa_counts)
     except Exception as exc:
@@ -1780,6 +3224,7 @@ def main() -> int:
         "sku_filter": sku,
         "asin_campaign_keys": sorted(asin_keys),
         "counts": counts,
+        "static_negatives_meta": static_negatives_meta,
         "note": resolved.get("note"),
     }
     save(outdir / "meta.json", meta)

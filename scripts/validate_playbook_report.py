@@ -475,6 +475,51 @@ def _load_enabled_keywords_for_negative_guard(
     return by_camp, non_exact
 
 
+def validate_goal_card_00(report_path: Path, non_fenced_text: str) -> list[dict[str, Any]]:
+    """BUGFIX-18 (CE-14): Check ### 0.0 stage target card contains non-empty sales floor and profit target.
+    Emits advisory warnings by default (100% backward-compatible with existing reports) or hard violations
+    when `--strict-goal-card` is enabled.
+    """
+    issues: list[dict[str, Any]] = []
+    m_start = re.search(r"^###\s+0\.0\b[^\n]*$", non_fenced_text, re.M)
+    if not m_start:
+        return issues
+    rest = non_fenced_text[m_start.end():]
+    m_next = re.search(r"^##(?:#)?\s+\d+(?:\.\d+)?\b", rest, re.M)
+    sec_text = rest[: m_next.start()] if m_next else rest[:4000]
+    sec_line = non_fenced_text[: m_start.start()].count("\n") + 1
+
+    has_sales_floor = bool(
+        re.search(r"(?:地板|熔断|sales_floor|circuit_breaker|销额下限|日均销额下限)", sec_text, re.I)
+        and re.search(r"(?:\$|USD|¥)\s*-?\d", sec_text, re.I)
+    )
+    has_profit_target = bool(
+        re.search(r"(?:贡献毛利目标|利润目标|毛利目标|日均毛利|gp_target|contribution_profit_target)", sec_text, re.I)
+        and re.search(r"(?:\$|USD|¥|￥)\s*-?\d|[+-]\s*`?\$?\d", sec_text, re.I)
+    )
+    if not has_sales_floor:
+        issues.append(
+            make_violation(
+                report_path,
+                sec_line,
+                "GOAL_CARD_MISSING_SALES_FLOOR",
+                "### 0.0 阶段目标卡缺少非空日均销额熔断地板（应从 macro_scorecard.json / summary.txt 回填 circuit_breaker_daily_sales_floor）",
+                "### 0.0",
+            )
+        )
+    if not has_profit_target:
+        issues.append(
+            make_violation(
+                report_path,
+                sec_line,
+                "GOAL_CARD_MISSING_PROFIT_TARGET",
+                "### 0.0 阶段目标卡缺少非空日均贡献毛利目标（应从 macro_scorecard.json / summary.txt 回填 expected_daily_contribution_profit_target）",
+                "### 0.0",
+            )
+        )
+    return issues
+
+
 def validate_bulk_tsv(
     bulk_path: Path,
     rules_path: Path | None = None,
@@ -833,8 +878,8 @@ def validate_three_way_consistency(
                 continue
             all_camps.append((row_idx, c_name, c_state))
 
-    # Mask longer campaign names first so shorter campaign names (e.g. "*-coffee grinder" vs
-    # "*-coffee grinder electric" or "*-手动-广泛" vs "*-手动-广泛-出单词") cannot falsely match
+    # Mask longer campaign names first so shorter campaign names (e.g. "*-widget holder" vs
+    # "*-widget holder pro" or "*-手动-广泛" vs "*-手动-广泛-出单词") cannot falsely match
     # substrings inside longer campaign names!
     working_text = non_fenced_report_text
     camps_sorted_by_len = sorted(all_camps, key=lambda x: len(x[1]), reverse=True)
@@ -895,6 +940,11 @@ def main(argv: list[str] | None = None) -> int:
         help="Validate legacy pre-v2 report without mandatory ### 0.0 subsection",
     )
     parser.add_argument(
+        "--strict-goal-card",
+        action="store_true",
+        help="Promote missing ### 0.0 sales floor / profit target from WARN to hard FAIL violation",
+    )
+    parser.add_argument(
         "--json",
         action="store_true",
         dest="as_json",
@@ -918,6 +968,7 @@ def main(argv: list[str] | None = None) -> int:
             keywords_path = candidate_kws
 
     all_violations: list[dict[str, Any]] = []
+    all_warnings: list[dict[str, Any]] = []
     non_fenced_text = ""
 
     if not report_path.exists():
@@ -927,6 +978,12 @@ def main(argv: list[str] | None = None) -> int:
     else:
         rep_violations, non_fenced_text = validate_report_markdown(report_path, legacy_v1=args.legacy_v1)
         all_violations.extend(rep_violations)
+        if not args.legacy_v1:
+            gc_issues = validate_goal_card_00(report_path, non_fenced_text)
+            if args.strict_goal_card:
+                all_violations.extend(gc_issues)
+            else:
+                all_warnings.extend(gc_issues)
 
     if bulk_path is not None:
         if not bulk_path.exists():
@@ -971,6 +1028,8 @@ def main(argv: list[str] | None = None) -> int:
         "bulk_tsv": str(bulk_path) if bulk_path else None,
         "violation_count": len(all_violations),
         "violations": all_violations,
+        "warning_count": len(all_warnings),
+        "warnings": all_warnings,
     }
 
     if args.as_json:
@@ -982,7 +1041,10 @@ def main(argv: list[str] | None = None) -> int:
                 checked.append(f"bulk_tsv={bulk_path.name}")
             if analysis_dir:
                 checked.append(f"analysis_dir={analysis_dir}")
-            print(f"[PASS] Playbook report validation succeeded with 0 violations ({', '.join(checked)}).")
+            warn_s = f", {len(all_warnings)} warning(s)" if all_warnings else ""
+            print(f"[PASS] Playbook report validation succeeded with 0 violations{warn_s} ({', '.join(checked)}).")
+            for w in all_warnings:
+                print(f"  - [WARN:{w['rule']}] {w['file']}:{w['line']} — {w['message']}")
         else:
             print(f"[FAIL] Playbook report validation failed with {len(all_violations)} violation(s):")
             for v in all_violations:

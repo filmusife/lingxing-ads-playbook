@@ -422,22 +422,43 @@ def _safe_float(x: Any) -> float:
         return 0.0
 
 
+_BSR_SUPPORTED_COUNTRIES = {"US", "CA", "MX", "BR", "UK", "DE", "FR", "IT", "ES", "JP"}
+_INVISIBLE_CHARS_RE = None
+
+
+def _strip_invisible(text: str) -> str:
+    return (
+        str(text or "")
+        .replace("\ufffc", "")
+        .replace("\u200b", "")
+        .replace("\u200c", "")
+        .replace("\u200d", "")
+        .replace("\ufeff", "")
+        .strip()
+    )
+
+
 def fetch_asin_keyword_ranks(
     asin: str,
     country: str = "US",
     max_keywords: int = 1000,
+    user_task: str | None = None,
 ) -> dict[str, dict]:
-    """Fetch ASIN keyword ranks and traffic distribution from xydc-mcp.
+    """Fetch ASIN keyword ranks and traffic distribution from xydc-mcp (MCP-4 + B1-02).
 
-    Returns a normalized dictionary keyed by lowercase search term.
+    Supports page_size up to 10000, strips U+FFFC invisible tokens on ingest,
+    and parses zero-cost sbv/ac/oor/sor ranks + trafficRatio/searchTermZh/searchTermDiffState.
+    Returns a normalized dictionary keyed by clean lowercase search term.
     """
-    page_size = max(1, min(int(max_keywords or 1000), 2000))
+    page_size = max(1, min(int(max_keywords or 1000), 10000))
     args = {
         "asin": asin,
         "country": country.upper(),
         "page": 1,
         "page_size": page_size,
-        "user_task": f"拉取 ASIN {asin} 在 {country} 的自然排名与广告排名分布",
+        "sort_field": "traffic",
+        "sort_order": "desc",
+        "user_task": user_task or f"拉取 ASIN {asin} 在 {country} 的自然排名与广告排名分布",
         "intent_summary": "查询关键词自然位与广告位双轨排名及获流比",
     }
 
@@ -456,35 +477,64 @@ def fetch_asin_keyword_ranks(
     for item in raw_list:
         if not isinstance(item, dict):
             continue
-        term = (item.get("searchTerm") or "").strip().lower()
+        term = _strip_invisible(item.get("searchTerm") or "").lower()
         if not term:
             continue
 
         ranks = item.get("ranks", []) or []
-        or_info = next((r for r in ranks if isinstance(r, dict) and r.get("position") == "or"), None)
-        sp_info = next((r for r in ranks if isinstance(r, dict) and r.get("position") == "sp"), None)
-        sb_info = next((r for r in ranks if isinstance(r, dict) and r.get("position") == "sb"), None)
+
+        def _pos(p_code: str) -> dict | None:
+            return next((r for r in ranks if isinstance(r, dict) and r.get("position") == p_code), None)
+
+        def _rank_val(info: dict | None):
+            if not info:
+                return None
+            return info.get("totalRank") if info.get("totalRank") is not None else info.get("rank")
+
+        or_info = _pos("or")
+        sp_info = _pos("sp")
+        sb_info = _pos("sb")
+        sbv_info = _pos("sbv")
+        ac_info = _pos("ac")
+        oor_info = _pos("oor")
+        sor_info = _pos("sor")
 
         traf_block = item.get("trafficSummary", {}) or {}
         traf = traf_block.get("traffic", {}) or {}
+        traf_ratio = traf_block.get("trafficRatio", {}) or {}
         acq_rate = traf_block.get("trafficAcquisitionRate", {}) or {}
+        tot_traf = _safe_float(traf.get("total"))
 
-        rank_map[term] = {
+        rec = {
             "search_term": term,
-            "organic_rank": or_info.get("totalRank") if or_info else None,
+            "search_term_zh": str(item.get("searchTermZh") or "").strip(),
+            "diff_state": str(item.get("searchTermDiffState") or "").strip(),
+            "organic_rank": _rank_val(or_info),
             "organic_page": or_info.get("page") if or_info else None,
-            "sp_rank": sp_info.get("totalRank") if sp_info else None,
+            "sp_rank": _rank_val(sp_info),
             "sp_page": sp_info.get("page") if sp_info else None,
-            "sb_rank": (sb_info.get("totalRank") if sb_info.get("totalRank") is not None else sb_info.get("rank")) if sb_info else None,
+            "sb_rank": _rank_val(sb_info),
             "sb_page": sb_info.get("page") if sb_info else None,
+            "sbv_rank": _rank_val(sbv_info),
+            "sbv_page": sbv_info.get("page") if sbv_info else None,
+            "ac_rank": _rank_val(ac_info),
+            "ac_page": ac_info.get("page") if ac_info else None,
+            "oor_rank": _rank_val(oor_info),
+            "sor_rank": _rank_val(sor_info),
             "organic_traffic": _safe_float(traf.get("organic")),
             "ad_traffic": _safe_float(traf.get("advertising")),
-            "total_traffic": _safe_float(traf.get("total")),
+            "total_traffic": tot_traf,
+            "organic_traffic_ratio": _safe_float(traf_ratio.get("organic")),
+            "ad_traffic_ratio": _safe_float(traf_ratio.get("advertising")),
             "organic_rate": _safe_float(acq_rate.get("organic")),
             "ad_rate": _safe_float(acq_rate.get("advertising")),
             "organic_growth": _safe_float(traf.get("organicGrowthRate")),
             "ad_growth": _safe_float(traf.get("advertisingGrowthRate")),
         }
+        # Deduplicate cleaned term keys (e.g. '\ufffccoffee bean grinder' vs 'coffee bean grinder'): keep higher traffic row
+        prev = rank_map.get(term)
+        if prev is None or tot_traf > prev.get("total_traffic", 0.0):
+            rank_map[term] = rec
 
     return rank_map
 
@@ -538,6 +588,7 @@ def fetch_asin_deal_trends(
     prime_days = []
     promo_days = []
     price_series = []
+    rating_series = []
 
     for t in sorted_trends:
         d_str = str(t.get("date", ""))[:10]
@@ -547,9 +598,26 @@ def fetch_asin_deal_trends(
         prime_val = str(p_dist.get("prime") or "").strip()
         promo_val = p_dist.get("promotion") or []
         display_price = str(p_dist.get("display") or "").strip()
+        strikethrough_price = str(p_dist.get("strikethrough") or "").strip()
+        subscribe_price = str(p_dist.get("subscribe") or "").strip()
         disp_num = _safe_float(display_price)
         if disp_num > 0:
-            price_series.append({"date": d_str, "price": disp_num})
+            price_series.append({
+                "date": d_str,
+                "price": disp_num,
+                "strikethrough": _safe_float(strikethrough_price) if strikethrough_price else None,
+                "subscribe": _safe_float(subscribe_price) if subscribe_price else None,
+            })
+
+        # B1-01 (Zero-cost observational telemetry: stars & ratings; does NOT alter strategy/bid thresholds)
+        raw_stars = t.get("stars")
+        raw_ratings = t.get("ratings")
+        if raw_stars is not None or raw_ratings is not None:
+            rating_series.append({
+                "date": d_str,
+                "stars": round(_safe_float(raw_stars), 2) if raw_stars is not None else None,
+                "ratings": int(_safe_float(raw_ratings)) if raw_ratings is not None else None,
+            })
 
         if deal_val:
             deal_days.append({"date": d_str, "deal_price": deal_val, "display_price": display_price})
@@ -589,14 +657,34 @@ def fetch_asin_deal_trends(
         avg_r7 = sum(recent_7) / len(recent_7) if recent_7 else prices[-1]
         avg_p7 = sum(prior_7) / len(prior_7) if prior_7 else avg_r7
         price_delta_pct = round(((avg_r7 - avg_p7) / avg_p7) * 100.0, 2) if avg_p7 > 0 else 0.0
+        latest_strikethrough = next((p["strikethrough"] for p in reversed(price_series) if p.get("strikethrough")), None)
+        latest_subscribe = next((p["subscribe"] for p in reversed(price_series) if p.get("subscribe")), None)
         price_summary = {
             "latest_price": prices[-1],
+            "latest_strikethrough_price": latest_strikethrough,
+            "latest_subscribe_price": latest_subscribe,
             "min_price_30d": min(prices),
             "max_price_30d": max(prices),
             "avg_price_recent_7d": round(avg_r7, 2),
             "avg_price_prior_7d": round(avg_p7, 2),
             "price_delta_7d_pct": price_delta_pct,
         }
+
+    rating_summary: dict[str, Any] = {}
+    if rating_series:
+        stars_pts = [r["stars"] for r in rating_series if r.get("stars") is not None and r["stars"] > 0]
+        cnt_pts = [r["ratings"] for r in rating_series if r.get("ratings") is not None]
+        if stars_pts or cnt_pts:
+            rating_summary = {
+                "latest_date": rating_series[-1]["date"],
+                "latest_stars": stars_pts[-1] if stars_pts else None,
+                "earliest_stars": stars_pts[0] if stars_pts else None,
+                "stars_delta": round(stars_pts[-1] - stars_pts[0], 2) if len(stars_pts) >= 2 else 0.0,
+                "latest_ratings": cnt_pts[-1] if cnt_pts else None,
+                "earliest_ratings": cnt_pts[0] if cnt_pts else None,
+                "ratings_delta": (cnt_pts[-1] - cnt_pts[0]) if len(cnt_pts) >= 2 else 0,
+                "days_observed": len(rating_series),
+            }
 
     return {
         "asin": asin,
@@ -613,6 +701,7 @@ def fetch_asin_deal_trends(
         "prime_days": prime_days,
         "promotion_days": promo_days,
         "price_summary": price_summary,
+        "rating_summary": rating_summary,
     }
 
 
@@ -827,9 +916,12 @@ def fetch_asin_traffic_intelligence(
                     "sb_count": pos_map.get("sb", 0),
                     "sbv_count": pos_map.get("sbv", 0),
                     "ac_count": pos_map.get("ac", 0),
+                    "oor_count": pos_map.get("oor", 0),
+                    "sor_count": pos_map.get("sor", 0),
                     "head_count": tier_map.get("head", 0),
                     "mid_tail_count": tier_map.get("midTail", 0),
                     "long_tail_count": tier_map.get("longTail", 0),
+                    "organic_acq_rate_tier": t.get("organicTrafficAcquisitionRateTier") or [],
                 })
             if daily_kc:
                 r7 = daily_kc[-7:]
@@ -852,15 +944,19 @@ def fetch_asin_traffic_intelligence(
                     "daily_series": daily_kc,
                 }
 
-    # 4. get_asin_bsr_trends (14d daily BSR category rank trajectory)
-    bsr_res = call_xydc_tool("get_asin_bsr_trends", {
-        "asin": asin_up,
-        "country": ctry,
-        "start_date": start_date,
-        "end_date": end_date,
-        "user_task": user_task,
-        "intent_summary": "查询近14天大类与小类 BSR 排名每日走势",
-    })
+    # 4. get_asin_bsr_trends (14d daily BSR category rank trajectory; only supported on US/CA/UK/DE/FR/IT/ES/JP)
+    bsr_res = (
+        call_xydc_tool("get_asin_bsr_trends", {
+            "asin": asin_up,
+            "country": ctry,
+            "start_date": start_date,
+            "end_date": end_date,
+            "user_task": user_task,
+            "intent_summary": "查询近14天大类与小类 BSR 排名每日走势",
+        })
+        if ctry in _BSR_SUPPORTED_COUNTRIES
+        else {}
+    )
     if isinstance(bsr_res, dict) and "error" not in bsr_res:
         b_data = bsr_res.get("data", {}) if isinstance(bsr_res.get("data"), dict) else {}
         cat_tree = b_data.get("categoryTree") or []

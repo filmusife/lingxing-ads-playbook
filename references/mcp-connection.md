@@ -64,15 +64,18 @@ X-Mcp-Key = "<用户自己的领星 Key，不要写进 skill 或聊天>"
 ## 二、调用机制与客户端回退
 
 ### 1. 领星 OpenMCP (`scripts/lx_client.py`)
-领星 OpenMCP 对外提供三个标准入口：
+领星 OpenMCP 对外提供四个标准入口（`v2.2.0` 同步 `approval_status`）：
 
 | 入口 | 用途 |
 |---|---|
-| `help` | 列出所有可用 `toolId` |
+| `help` | 列出或检索可用 `toolId`（支持 `query`、`offset`、`limit`） |
 | `search` | `{ "toolId": "ad_campaign_report" }` 获取指定接口 `inputSchema` |
-| `action` | `{ "toolId": "...", "params": { ... } }` 真正执行数据拉取 |
+| `action` | `{ "toolId": "...", "params": { ... } }` 真正执行数据拉取（`extract_api_error` 已白名单 `code="1"` 成功码） |
+| `approval_status` | `{ "approvalRef": "..." }` 查询异步写操作审批状态（仅写回审批流使用，默认只读流不触发写操作） |
 
-当会话无原生 MCP 工具或由后台定时任务直接执行 Python 脚本时，`scripts/lx_client.py` 自动通过 HTTP JSON-RPC (`tools/call`) 直连，支持 SSE / JSON 双响应解析与 `lx_client.unwrap()` 多层嵌套解包。
+当会话无原生 MCP 工具或由后台定时任务直接执行 Python 脚本时，`scripts/lx_client.py` 自动通过 HTTP JSON-RPC (`tools/call`) 直连，支持 SSE / JSON 双响应解析与 `lx_client.unwrap()` 多层嵌套解包（`_declared_total()` 兼容 `recordsFiltered`/`recordsTotal`）。
+
+> 💡 **静态否定 5 接口实时 Schema 自适应探测（`v2.2.1`）**：对 5 个 `additionalProperties: false` 静态否定只读查询接口（`ad_sp_negative_keyword_profile_list`、`ad_sp_negative_target_profile_list`、`ad_sb_negative_keyword_profile_list`、`ad_sb_negative_target_profile_list`、`ad_sd_negative_target_profile_list`），`fetch_ads_bundle.py` 每次取数会话至多调用一次 `search` 缓存实时 `properties`，严格过滤入参杜绝 HTTP 422；当领星后续开放 `page`/`length` 或 `campaign_id`/`portfolio_id` 时自动解锁翻页/按活动拉取，并在 `meta.json["static_negatives_meta"]` 如实记录 `recordsFiltered` 与 `truncated` 截断状态。
 
 ### 2. 西柚洞察 MCP (`scripts/xydc_client.py`)
 西柚洞察每个功能为独立 MCP Tool，`fetch_ads_bundle.py` 在取数阶段自动通过 `scripts/xydc_client.py` 顺序调用 6 个高价值只读接口并缓存至工作目录：
@@ -80,8 +83,10 @@ X-Mcp-Key = "<用户自己的领星 Key，不要写进 skill 或聊天>"
 2. `get_asin_info_trends` → `work/lx-ads/deal_info.json`（融合领星秒杀/专享折与西柚近 30 天每日挂牌价、秒杀价、Coupon、Prime 专享折轨迹）
 3. `get_asin_traffic` → `work/lx-ads/xydc_traffic.json`（本品 + Top 8 投放竞品 ASIN 近 7 天自然/广告流量得分、自然占比与收录词数）
 4. `get_parent_asin_ad_overview` → `work/lx-ads/xydc_traffic.json`（父体变体结构与 `organic / sp / sb / sbv` 四渠道流量占比）
-5. `get_asin_keyword_count_trends` → `work/lx-ads/xydc_traffic.json`（近 14 天每日自然词与广告词收录趋势）
-6. `get_asin_bsr_trends` → `work/lx-ads/xydc_traffic.json`（近 14 天大小类目 BSR 每日走势）
+5. `get_asin_keyword_count_trends` → `work/lx-ads/xydc_traffic.json`（近 14 天每日自然词与广告词收录趋势，含 `oor/sor` 与 `organicTrafficAcquisitionRateTier`）
+6. `get_asin_bsr_trends` → `work/lx-ads/xydc_traffic.json`（近 14 天大小类目 BSR 每日走势；仅支持 `US/CA/MX/BR/UK/DE/FR/IT/ES/JP` 10 国）
+
+> 🚨 **西柚额度风控红线**：日常单组合自动化取数**严禁调用 500 Credits/次的 `generate_category_insight_resource`**；类目季节性调研须改用 5 Credits/次的 `search_market_insight_categories`（月级缓存），大盘词趋势 `get_keyword_aba_trends` 须周级复用缓存。
 
 ---
 
