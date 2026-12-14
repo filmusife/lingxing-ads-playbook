@@ -124,7 +124,7 @@ def normalize_close_variant(phrase: str) -> str:
     """Normalize an Amazon keyword / search term into its canonical close-variant key.
 
     Normalizes case, invisible Unicode (including U+FFFC between words), possessives ('s),
-    trailing apostrophes (widget holder'), hyphens (widget-holder), punctuation, extra whitespace,
+    trailing apostrophes (coffee grinder'), hyphens (coffee-grinder), punctuation, extra whitespace,
     and per-token singular/plural forms.
     """
     raw = INVISIBLE_UNICODE_RE.sub(" ", str(phrase or "")).strip().lower()
@@ -133,7 +133,7 @@ def normalize_close_variant(phrase: str) -> str:
     # Normalize curly apostrophes and strip possessive 's before punctuation removal
     raw = raw.replace("\u2019", "'").replace("\u2018", "'").replace("`", "'")
     raw = re.sub(r"'s\b", "", raw)
-    # Replace punctuation/hyphens/apostrophes with spaces so 'widget-holder' == 'widget holder'
+    # Replace punctuation/hyphens/apostrophes with spaces so 'coffee-grinder' == 'coffee grinder'
     cleaned = re.sub(r"[^a-z0-9\u4e00-\u9fff]+", " ", raw).strip()
     if not cleaned:
         return ""

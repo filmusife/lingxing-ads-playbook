@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import subprocess
 import sys
 from datetime import datetime
@@ -129,7 +128,7 @@ def register_in_portfolio_index(base_dir: Path, portfolio_name: str, asin: str, 
                 insert_idx = i + 1
         if insert_idx > 0:
             new_row = (
-                f"| + | [`{portfolio_name}`]({portfolio_name}/) | `{asin}` | {shop or 'DEFAULT_SHOP'} "
+                f"| + | [`{portfolio_name}`]({portfolio_name}/) | `{asin}` | {shop or 'DILU'} "
                 f"| 自动建档-新增组合 | 0 份 | 0 份 | 0 份 | 已就绪 |"
             )
             lines.insert(insert_idx, new_row)
@@ -199,11 +198,11 @@ def resolve_portfolio_name(asin: str, country: str, shop_alias: str | None = Non
 
         if pf_spend:
             best_pf = max(pf_spend.items(), key=lambda kv: kv[1])[0]
-            return best_pf, str(shop.get("alias") or "DEFAULT_SHOP"), asin
+            return best_pf, str(shop.get("alias") or "DILU"), asin
     except Exception as exc:
         print(f"Warning: auto-probe failed ({exc})", file=sys.stderr)
 
-    return f"{asin}-{country}-portfolio", shop_alias or "DEFAULT_SHOP", asin
+    return f"{asin}-{country}-portfolio", shop_alias or "DILU", asin
 
 
 def _recover_meta_from_existing_workspace(portfolio_dir: Path) -> dict:
@@ -221,7 +220,7 @@ def main() -> int:
     parser.add_argument("--portfolio", default=None, help="Advertising portfolio name (folder name)")
     parser.add_argument("--asin", default=None, help="Target ASIN (e.g. B0XXXXXXXX)")
     parser.add_argument("--country", default="US", help="Target marketplace/country (default: US)")
-    parser.add_argument("--shop", default=None, help="Shop alias (e.g. my_shop)")
+    parser.add_argument("--shop", default=None, help="Shop alias (e.g. dilu)")
     parser.add_argument("--rules", default=None, help="Optional path to product_rules.json passed to analyze_ads_bundle.py")
     parser.add_argument("--mode", default=None, help="Optional lifecycle stage mode: AUTO|LAUNCH|GROWTH|PROFIT|DEFEND|STOP_LOSS|CLEARANCE (supports +PEAK)")
     parser.add_argument("--peak", action="store_true", help="Explicitly enable PEAK (promo/BFCM/Prime Day) overlay")
@@ -266,7 +265,7 @@ def main() -> int:
 
     dirs = ensure_portfolio_structure(portfolio_dir, clean_portfolio_name, asin or "", shop or "")
     if asin:
-        register_in_portfolio_index(base_dir, clean_portfolio_name, asin, shop or "DEFAULT_SHOP")
+        register_in_portfolio_index(base_dir, clean_portfolio_name, asin, shop or "DILU")
 
     fetch_script = SKILL_SCRIPTS / "fetch_ads_bundle.py"
     fetch_cmd = [

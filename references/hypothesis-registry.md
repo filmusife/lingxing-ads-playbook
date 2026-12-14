@@ -1,6 +1,6 @@
 # Hypothesis Registry & Rule Observation Ledger (`lingxing-ads-playbook`)
 
-- **Schema Version**: `v2.2.2` (`2026-12-08`)
+- **Schema Version**: `v2.2.6` (`2026-12-14`)
 - **Governance Policy**: No strategy rule or threshold (`THRESHOLD` / `RULE_NEW` / `RULE_CHANGE` / `DEPRECATED`) may be mutated in production until a rule accumulates **≥ 8 Grade A/B pre-registered mature executed samples** spanning **≥ 2 cycles or ≥ 2 ASINs** with **≥ 70% same-direction agreement** and net DiD effect exceeding control-group noise.
 - **Current Gate Status**: All 8 registered strategy hypotheses (`H-01`..`H-08`) and all 27 decision rules remain in **`观察中` / `证据不足`** (Shadow / Observing) state until sufficient Grade A/B pre-registered mature samples accumulate.
 

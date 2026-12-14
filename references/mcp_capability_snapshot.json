@@ -1,0 +1,3749 @@
+{
+  "schema_version": "1.0.0",
+  "snapshot_date": "2026-12-13",
+  "pst_cutoff_date": "2026-12-11",
+  "skill_version_audited": "v2.2.2",
+  "baseline_provenance": {
+    "prior_snapshot_existed": false,
+    "constructed_from": [
+      "C:\\Users\\Administrator\\.gemini\\config\\skills\\lingxing-ads-playbook\\references\\tool-params.md",
+      "<WORKSPACE_DIR>/_calibration/20261205-211600/work/mcp_capability_audit.json",
+      "<WORKSPACE_DIR>/_calibration/20261208-114000/work/live_schemas_20261208.json"
+    ]
+  },
+  "diff_summary": {
+    "breaking_count": 0,
+    "valuable_count": 10,
+    "neutral_group_count": 4,
+    "doc_telemetry_hygiene_count": 5,
+    "polluted_recent_reports_count": 0
+  },
+  "lingxing_mcp": {
+    "meta_tools": [
+      "action",
+      "approval_status",
+      "help",
+      "search"
+    ],
+    "meta_tools_sha256": "8771b07ab5ab71e27683428e276459029c3cc35d3d0b79007bc96a4791b002e1",
+    "published_tool_count": 1273,
+    "published_read_count": 972,
+    "published_write_count": 301,
+    "published_delta_vs_20261205": 166,
+    "published_catalog_ids_sha256": "68efef58dea6847c71711765707432e857030dda4fc6a6a032c06c34b2dc10ba",
+    "active_tools_count": 27,
+    "active_tools": {
+      "ad_auth_shops": {
+        "tool_id": "ad_auth_shops",
+        "display_name": "查询广告授权店铺列表",
+        "tool_type": "read",
+        "additional_properties": null,
+        "required": [],
+        "property_count": 0,
+        "properties": {},
+        "input_schema_sha256": "efddc7bd8bbcef73a14eb1ace1ffdaec81e518ef1e13c1e9271d0b8acb694a49"
+      },
+      "ad_portfolio_report_shop": {
+        "tool_id": "ad_portfolio_report_shop",
+        "display_name": "查询店铺维度广告组合报告",
+        "tool_type": "read",
+        "additional_properties": null,
+        "required": [
+          "length",
+          "page",
+          "profile_ids",
+          "report_date",
+          "sort_field",
+          "sort_type"
+        ],
+        "property_count": 26,
+        "properties": {
+          "acos": {
+            "type": "array"
+          },
+          "ad_units": {
+            "type": "array"
+          },
+          "clicks": {
+            "type": "array"
+          },
+          "countries": {
+            "type": "array"
+          },
+          "cpa": {
+            "type": "array"
+          },
+          "cpc": {
+            "type": "array"
+          },
+          "ctr": {
+            "type": "array"
+          },
+          "cvr": {
+            "type": "array"
+          },
+          "direct_acos": {
+            "type": "array"
+          },
+          "impressions": {
+            "type": "array"
+          },
+          "indirect_roas": {
+            "type": "array"
+          },
+          "length": {
+            "type": "integer",
+            "maximum": 200,
+            "default": 20
+          },
+          "orders": {
+            "type": "array"
+          },
+          "page": {
+            "type": "integer",
+            "default": 1
+          },
+          "portfolio_id": {
+            "type": "string"
+          },
+          "profile_ids": {
+            "type": "array"
+          },
+          "report_date": {
+            "type": "string"
+          },
+          "roas": {
+            "type": "array"
+          },
+          "sales": {
+            "type": "array"
+          },
+          "search_text": {
+            "type": "string"
+          },
+          "search_type": {
+            "type": "string"
+          },
+          "serving_status": {
+            "type": "array"
+          },
+          "sort_field": {
+            "type": "string"
+          },
+          "sort_type": {
+            "type": "string",
+            "enum": [
+              "desc",
+              "asc"
+            ],
+            "default": "desc"
+          },
+          "spends": {
+            "type": "array"
+          },
+          "unit_price": {
+            "type": "array"
+          }
+        },
+        "input_schema_sha256": "64820a5be2ef4a5d5bc2399f6889ca2f84e42ab0dd5cee45522d932515502b76"
+      },
+      "ad_campaign_report": {
+        "tool_id": "ad_campaign_report",
+        "display_name": "查询广告活动报告",
+        "tool_type": "read",
+        "additional_properties": null,
+        "required": [
+          "length",
+          "page",
+          "profile_ids",
+          "report_date",
+          "sort_field",
+          "sort_type"
+        ],
+        "property_count": 40,
+        "properties": {
+          "acos": {
+            "type": "array"
+          },
+          "ad_units": {
+            "type": "array"
+          },
+          "ads_state": {
+            "type": "array"
+          },
+          "ads_strategy": {
+            "type": "array"
+          },
+          "ads_type": {
+            "type": "array"
+          },
+          "asin": {
+            "type": "string"
+          },
+          "bidding_type": {
+            "type": "string"
+          },
+          "budget_type": {
+            "type": "string"
+          },
+          "clicks": {
+            "type": "array"
+          },
+          "cost_type": {
+            "type": "string"
+          },
+          "cpa": {
+            "type": "array"
+          },
+          "cpc": {
+            "type": "array"
+          },
+          "ctr": {
+            "type": "array"
+          },
+          "cvr": {
+            "type": "array"
+          },
+          "direct_acos": {
+            "type": "array"
+          },
+          "impressions": {
+            "type": "array"
+          },
+          "indirect_roas": {
+            "type": "array"
+          },
+          "length": {
+            "type": "integer",
+            "maximum": 1000,
+            "default": 20
+          },
+          "name": {
+            "type": "string"
+          },
+          "only_over_budget": {
+            "type": "integer",
+            "default": 0
+          },
+          "orders": {
+            "type": "array"
+          },
+          "page": {
+            "type": "integer",
+            "default": 1
+          },
+          "portfolio_id": {
+            "type": "string"
+          },
+          "profile_ids": {
+            "type": "array"
+          },
+          "report_date": {
+            "type": "string"
+          },
+          "roas": {
+            "type": "array"
+          },
+          "rule_uid": {
+            "type": "array"
+          },
+          "sales": {
+            "type": "array"
+          },
+          "search_text": {
+            "type": "string"
+          },
+          "search_type": {
+            "type": "string"
+          },
+          "site_restrictions": {
+            "type": "string"
+          },
+          "sku": {
+            "type": "array"
+          },
+          "sort_field": {
+            "type": "string",
+            "enum": [
+              "impressions",
+              "clicks",
+              "ctr",
+              "spends",
+              "cpc",
+              "orders",
+              "cpa",
+              "cvr",
+              "sales",
+              "unit_price",
+              "ad_units",
+              "acos",
+              "roas",
+              "direct_acos",
+              "indirect_roas"
+            ]
+          },
+          "sort_type": {
+            "type": "string",
+            "enum": [
+              "desc",
+              "asc"
+            ],
+            "default": "desc"
+          },
+          "spends": {
+            "type": "array"
+          },
+          "state": {
+            "type": "string"
+          },
+          "tag_uuid": {
+            "type": "array"
+          },
+          "target_type": {
+            "type": "array"
+          },
+          "targeting_type": {
+            "type": "array"
+          },
+          "unit_price": {
+            "type": "array"
+          }
+        },
+        "input_schema_sha256": "d6aae6e2f402dedddfb3e3b0daf8bb61de4e8ebf12d2f71b23b277ed9f0650a4"
+      },
+      "get_sp_campaign_placement_report": {
+        "tool_id": "get_sp_campaign_placement_report",
+        "display_name": "SP广告活动层级的广告位报告-全部位置",
+        "tool_type": "read",
+        "additional_properties": false,
+        "required": [
+          "length",
+          "page",
+          "profile_id",
+          "report_date"
+        ],
+        "property_count": 15,
+        "properties": {
+          "asin": {
+            "type": "array",
+            "items_type": "string"
+          },
+          "bidding_type": {
+            "type": "string"
+          },
+          "campaign_tag_uuid": {
+            "type": "array",
+            "items_type": "string"
+          },
+          "cid": {
+            "type": "array",
+            "items_type": "string"
+          },
+          "length": {
+            "type": "integer",
+            "maximum": 200
+          },
+          "name": {
+            "type": "string"
+          },
+          "page": {
+            "type": "integer"
+          },
+          "parent_asin": {
+            "type": "array",
+            "items_type": "string"
+          },
+          "placement": {
+            "type": "string"
+          },
+          "portfolio_id": {
+            "type": "array",
+            "items_type": "string"
+          },
+          "profile_id": {
+            "type": "string"
+          },
+          "report_date": {
+            "type": "string"
+          },
+          "search_type": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "target_type": {
+            "type": "array",
+            "items_type": "string"
+          }
+        },
+        "input_schema_sha256": "0b3bee7624054d3db3c51b417ca89ec54ef7bbddf06482c599ee8e276d19f79d",
+        "verified_live_keys_note": "Returns placement/predicate/predicate_name (no placement_name, no spend_rate); acos/cvr/ctr are percentage strings (e.g. '22.83'=22.83%)"
+      },
+      "get_sb_campaign_placement_report": {
+        "tool_id": "get_sb_campaign_placement_report",
+        "display_name": "SB广告活动层级的广告位报告",
+        "tool_type": "read",
+        "additional_properties": false,
+        "required": [
+          "length",
+          "page",
+          "profile_id",
+          "report_date",
+          "sort_field",
+          "sort_type"
+        ],
+        "property_count": 14,
+        "properties": {
+          "asin": {
+            "type": "array",
+            "items_type": "string"
+          },
+          "campaign_id": {
+            "type": "array",
+            "items_type": "string"
+          },
+          "campaign_tag_uuid": {
+            "type": "array",
+            "items_type": "string"
+          },
+          "cid": {
+            "type": "array",
+            "items_type": "string"
+          },
+          "length": {
+            "type": "integer"
+          },
+          "page": {
+            "type": "integer"
+          },
+          "parent_asin": {
+            "type": "array",
+            "items_type": "string"
+          },
+          "placement_type": {
+            "type": "array",
+            "items_type": "integer"
+          },
+          "portfolio_id": {
+            "type": "array",
+            "items_type": "string"
+          },
+          "profile_id": {
+            "type": "string"
+          },
+          "report_date": {
+            "type": "string"
+          },
+          "sort_field": {
+            "type": "string"
+          },
+          "sort_type": {
+            "type": "string"
+          },
+          "type": {
+            "type": "array",
+            "items_type": "array"
+          }
+        },
+        "input_schema_sha256": "93e3ff422fed69fa9bb3adbbadc96a33fcb089ef8183510036d48a7b63dfb8fc",
+        "verified_live_keys_note": "Returns spends, bn_orders, bn_orders_percentage, bn_sales, dpv, video_5second_views, vtr, vctr; code=1 success"
+      },
+      "ad_campaign_group_report": {
+        "tool_id": "ad_campaign_group_report",
+        "display_name": "查询广告活动下的广告组报告",
+        "tool_type": "read",
+        "additional_properties": null,
+        "required": [
+          "profile_ids",
+          "report_date",
+          "with_ring"
+        ],
+        "property_count": 22,
+        "properties": {
+          "accurate": {
+            "type": "integer"
+          },
+          "ad_group_id": {
+            "type": "array"
+          },
+          "ads_strategy": {
+            "type": "string"
+          },
+          "asin": {
+            "type": "array"
+          },
+          "campaign_id": {
+            "type": "array"
+          },
+          "cid": {
+            "type": "array"
+          },
+          "cost_type": {
+            "type": "string"
+          },
+          "length": {
+            "type": "integer",
+            "maximum": 200,
+            "default": 20
+          },
+          "page": {
+            "type": "integer",
+            "default": 1
+          },
+          "parent_asin": {
+            "type": "array"
+          },
+          "portfolio_id": {
+            "type": "array"
+          },
+          "profile_ids": {
+            "type": "array"
+          },
+          "report_date": {
+            "type": "string"
+          },
+          "search_text": {
+            "type": "string"
+          },
+          "serving_status": {
+            "type": "array"
+          },
+          "sku": {
+            "type": "array"
+          },
+          "sort_field": {
+            "type": "string"
+          },
+          "sort_type": {
+            "type": "string",
+            "enum": [
+              "desc",
+              "asc"
+            ],
+            "default": "desc"
+          },
+          "sponsored_type": {
+            "type": "array"
+          },
+          "state": {
+            "type": "string"
+          },
+          "target_sub_type": {
+            "type": "array"
+          },
+          "with_ring": {
+            "type": "integer",
+            "default": 0
+          }
+        },
+        "input_schema_sha256": "9df83b04fc41ce1e4d070a6218d4e2f8ec7f3dfcdfea929facae95adf7138bf8"
+      },
+      "ad_campaign_keyword_report": {
+        "tool_id": "ad_campaign_keyword_report",
+        "display_name": "查询广告活动下的关键词报告",
+        "tool_type": "read",
+        "additional_properties": null,
+        "required": [
+          "length",
+          "page",
+          "profile_ids",
+          "report_date",
+          "sort_field",
+          "sort_type"
+        ],
+        "property_count": 30,
+        "properties": {
+          "accurate": {
+            "type": "integer"
+          },
+          "acos": {
+            "type": "array"
+          },
+          "ad_group_id": {
+            "type": "array"
+          },
+          "ad_units": {
+            "type": "array"
+          },
+          "campaign_id": {
+            "type": "array"
+          },
+          "clicks": {
+            "type": "array"
+          },
+          "cpa": {
+            "type": "array"
+          },
+          "cpc": {
+            "type": "array"
+          },
+          "ctr": {
+            "type": "array"
+          },
+          "cvr": {
+            "type": "array"
+          },
+          "direct_acos": {
+            "type": "array"
+          },
+          "group_type": {
+            "type": "string"
+          },
+          "impressions": {
+            "type": "array"
+          },
+          "indirect_roas": {
+            "type": "array"
+          },
+          "keyword_text": {
+            "type": "string"
+          },
+          "length": {
+            "type": "integer",
+            "maximum": 200,
+            "default": 20
+          },
+          "match_type": {
+            "type": "array"
+          },
+          "orders": {
+            "type": "array"
+          },
+          "page": {
+            "type": "integer",
+            "default": 1
+          },
+          "portfolio_id": {
+            "type": "array"
+          },
+          "profile_ids": {
+            "type": "array"
+          },
+          "report_date": {
+            "type": "string"
+          },
+          "roas": {
+            "type": "array"
+          },
+          "sales": {
+            "type": "array"
+          },
+          "sort_field": {
+            "type": "string"
+          },
+          "sort_type": {
+            "type": "string",
+            "enum": [
+              "desc",
+              "asc"
+            ],
+            "default": "desc"
+          },
+          "spends": {
+            "type": "array"
+          },
+          "sponsored_type": {
+            "type": "array"
+          },
+          "unit_price": {
+            "type": "array"
+          },
+          "with_ring": {
+            "type": "integer",
+            "default": 0
+          }
+        },
+        "input_schema_sha256": "1efd43ba9fef4d4c010eb52962f8c48875c22f74e1422a99e89e0bf4bf8a0d29",
+        "verified_live_unparsed_fields": [
+          "is_ad_group_apply_time",
+          "ad_group_applied_templates",
+          "adjustmentsBidMap"
+        ],
+        "verified_disk_22_unique_non_summary": {
+          "rows": 10966,
+          "is_ad_group_apply_time_true": 194
+        }
+      },
+      "advertising_ad_analyze_keyword": {
+        "tool_id": "advertising_ad_analyze_keyword",
+        "display_name": "查询广告关键词分析",
+        "tool_type": "read",
+        "additional_properties": false,
+        "required": [
+          "end_date",
+          "start_date"
+        ],
+        "property_count": 12,
+        "properties": {
+          "ad_group_id": {
+            "type": "array",
+            "items_type": "string"
+          },
+          "asin": {
+            "type": "array",
+            "items_type": "string"
+          },
+          "campaign_id": {
+            "type": "array",
+            "items_type": "string"
+          },
+          "end_date": {
+            "type": "string"
+          },
+          "limit": {
+            "type": "integer"
+          },
+          "msku": {
+            "type": "array",
+            "items_type": "string"
+          },
+          "order": {
+            "type": "array",
+            "items_type": "object"
+          },
+          "page": {
+            "type": "integer"
+          },
+          "profile_id": {
+            "type": "integer"
+          },
+          "sid": {
+            "type": "string"
+          },
+          "sponsored_type": {
+            "type": "string",
+            "enum": [
+              "sp",
+              "sb"
+            ]
+          },
+          "start_date": {
+            "type": "string"
+          }
+        },
+        "input_schema_sha256": "6eae28f103d8c61737abc884312d5d9c259d87b069b2c3596f459817e1d15175"
+      },
+      "ad_campaign_search_term_report": {
+        "tool_id": "ad_campaign_search_term_report",
+        "display_name": "查询广告活动下的搜索词报告",
+        "tool_type": "read",
+        "additional_properties": null,
+        "required": [
+          "profile_ids",
+          "report_date"
+        ],
+        "property_count": 51,
+        "properties": {
+          "accurate": {
+            "type": "integer"
+          },
+          "acos": {
+            "type": "array"
+          },
+          "ad_group_id": {
+            "type": "string"
+          },
+          "ad_units": {
+            "type": "array"
+          },
+          "ads_object": {
+            "type": "string"
+          },
+          "ads_state": {
+            "type": "string"
+          },
+          "asin": {
+            "type": "string"
+          },
+          "bid": {
+            "type": "array"
+          },
+          "budget": {
+            "type": "array"
+          },
+          "campaign_id": {
+            "type": "string"
+          },
+          "category": {
+            "type": "string"
+          },
+          "cid": {
+            "type": "array"
+          },
+          "clicks": {
+            "type": "array"
+          },
+          "country": {
+            "type": "array"
+          },
+          "cpa": {
+            "type": "array"
+          },
+          "cpc": {
+            "type": "array"
+          },
+          "ctr": {
+            "type": "array"
+          },
+          "cvr": {
+            "type": "array"
+          },
+          "daily_budget": {
+            "type": "array"
+          },
+          "default_bid": {
+            "type": "array"
+          },
+          "group_type": {
+            "type": "string"
+          },
+          "impressions": {
+            "type": "array"
+          },
+          "is_asin_category": {
+            "type": "string"
+          },
+          "length": {
+            "type": "integer",
+            "maximum": 200,
+            "default": 25
+          },
+          "orders": {
+            "type": "array"
+          },
+          "page": {
+            "type": "integer",
+            "default": 1
+          },
+          "parent_asin": {
+            "type": "array"
+          },
+          "portfolio_id": {
+            "type": "array"
+          },
+          "profile_id": {
+            "type": "integer"
+          },
+          "profile_ids": {
+            "type": "array"
+          },
+          "query": {
+            "type": "string"
+          },
+          "record_id": {
+            "type": "string"
+          },
+          "report_date": {
+            "type": "string"
+          },
+          "roas": {
+            "type": "array"
+          },
+          "sales": {
+            "type": "array"
+          },
+          "search_text": {
+            "type": "string"
+          },
+          "search_type": {
+            "type": "string"
+          },
+          "sku": {
+            "type": "string"
+          },
+          "sort_field": {
+            "type": "string"
+          },
+          "sort_type": {
+            "type": "string",
+            "enum": [
+              "desc",
+              "asc"
+            ],
+            "default": "desc"
+          },
+          "spends": {
+            "type": "array"
+          },
+          "sponsored_type": {
+            "type": "array"
+          },
+          "state": {
+            "type": "string"
+          },
+          "target_match_type": {
+            "type": "string"
+          },
+          "target_state": {
+            "type": "string"
+          },
+          "targeted_type": {
+            "type": "string"
+          },
+          "targeting_type": {
+            "type": "string"
+          },
+          "theme": {
+            "type": "string"
+          },
+          "unit_price": {
+            "type": "array"
+          },
+          "with_ring": {
+            "type": "boolean",
+            "default": false
+          },
+          "with_translation": {
+            "type": "integer",
+            "default": 0
+          }
+        },
+        "input_schema_sha256": "7b391dc606404c32ee873c391d47f2feb55f907b5f0c441fe1391ed7d26fac68",
+        "verified_schema_only_fields": [
+          "search_impression_share",
+          "search_impression_rank"
+        ],
+        "verified_live_unparsed_fields": [
+          "targeting_mark"
+        ],
+        "verified_disk_22_unique_non_summary": {
+          "rows": 32584,
+          "targeting_mark_non_empty": 1280,
+          "st_negatives_non_empty": 775,
+          "kw_negatives_non_empty": 198,
+          "search_impression_share_non_empty": 0,
+          "search_impression_rank_non_empty": 0
+        }
+      },
+      "ad_campaign_targeting_report": {
+        "tool_id": "ad_campaign_targeting_report",
+        "display_name": "查询广告活动下的投放报告",
+        "tool_type": "read",
+        "additional_properties": null,
+        "required": [
+          "length",
+          "page",
+          "profile_ids",
+          "report_date",
+          "sort_field",
+          "sort_type",
+          "with_ring"
+        ],
+        "property_count": 33,
+        "properties": {
+          "accurate": {
+            "type": "integer"
+          },
+          "acos": {
+            "type": "array"
+          },
+          "ad_group_id": {
+            "type": "array"
+          },
+          "ad_units": {
+            "type": "array"
+          },
+          "ads_strategy": {
+            "type": "string"
+          },
+          "campaign_id": {
+            "type": "array"
+          },
+          "clicks": {
+            "type": "array"
+          },
+          "cpa": {
+            "type": "array"
+          },
+          "cpc": {
+            "type": "array"
+          },
+          "ctr": {
+            "type": "array"
+          },
+          "cvr": {
+            "type": "array"
+          },
+          "direct_acos": {
+            "type": "array"
+          },
+          "impressions": {
+            "type": "array"
+          },
+          "indirect_roas": {
+            "type": "array"
+          },
+          "length": {
+            "type": "string",
+            "default": "25"
+          },
+          "limit": {
+            "type": "integer"
+          },
+          "orders": {
+            "type": "array"
+          },
+          "page": {
+            "type": "integer",
+            "default": 1
+          },
+          "portfolio_id": {
+            "type": "array"
+          },
+          "profile_ids": {
+            "type": "array"
+          },
+          "report_date": {
+            "type": "string"
+          },
+          "roas": {
+            "type": "array"
+          },
+          "sales": {
+            "type": "array"
+          },
+          "search_text": {
+            "type": "string"
+          },
+          "serving_status": {
+            "type": "array"
+          },
+          "sort_field": {
+            "type": "string"
+          },
+          "sort_type": {
+            "type": "string",
+            "enum": [
+              "desc",
+              "asc"
+            ],
+            "default": "desc"
+          },
+          "spends": {
+            "type": "array"
+          },
+          "sponsored_type": {
+            "type": "array"
+          },
+          "state": {
+            "type": "string"
+          },
+          "target_sub_type": {
+            "type": "array"
+          },
+          "unit_price": {
+            "type": "array"
+          },
+          "with_ring": {
+            "type": "number",
+            "default": 0
+          }
+        },
+        "input_schema_sha256": "6650a52f13cee8bc0850034616977b70710c8d9355754a11d293e5d68338f495",
+        "verified_schema_only_fields": [
+          "is_apply_grab"
+        ],
+        "verified_live_unparsed_fields": [
+          "theme_recommends",
+          "is_ad_group_apply_time",
+          "adjustmentsBidMap"
+        ],
+        "verified_disk_22_unique_non_summary": {
+          "rows": 7291,
+          "theme_recommends_non_empty": 310,
+          "is_apply_grab_non_empty": 0
+        }
+      },
+      "ad_campaign_product_report": {
+        "tool_id": "ad_campaign_product_report",
+        "display_name": "查询广告活动下的广告商品报告",
+        "tool_type": "read",
+        "additional_properties": null,
+        "required": [
+          "profile_id",
+          "report_date"
+        ],
+        "property_count": 36,
+        "properties": {
+          "acos": {
+            "type": "array"
+          },
+          "ad_group_id": {
+            "type": "string"
+          },
+          "ad_units": {
+            "type": "array"
+          },
+          "ads_strategy": {
+            "type": "string"
+          },
+          "bid": {
+            "type": "array"
+          },
+          "budget": {
+            "type": "array"
+          },
+          "campaign_id": {
+            "type": "string"
+          },
+          "clicks": {
+            "type": "array"
+          },
+          "cpa": {
+            "type": "array"
+          },
+          "cpc": {
+            "type": "array"
+          },
+          "creative_type": {
+            "type": "string"
+          },
+          "ctr": {
+            "type": "array"
+          },
+          "cvr": {
+            "type": "array"
+          },
+          "daily_budget": {
+            "type": "array"
+          },
+          "default_bid": {
+            "type": "array"
+          },
+          "impressions": {
+            "type": "array"
+          },
+          "length": {
+            "type": "integer",
+            "maximum": 1000,
+            "default": 25
+          },
+          "orders": {
+            "type": "array"
+          },
+          "page": {
+            "type": "integer",
+            "default": 1
+          },
+          "portfolio_id": {
+            "type": "array"
+          },
+          "profile_id": {
+            "type": "integer"
+          },
+          "profile_ids": {
+            "type": "array"
+          },
+          "record_id": {
+            "type": "string"
+          },
+          "report_date": {
+            "type": "string"
+          },
+          "roas": {
+            "type": "array"
+          },
+          "sales": {
+            "type": "array"
+          },
+          "search_text": {
+            "type": "string"
+          },
+          "serving_status": {
+            "type": "array"
+          },
+          "sort_field": {
+            "type": "string"
+          },
+          "sort_type": {
+            "type": "string",
+            "enum": [
+              "desc",
+              "asc"
+            ],
+            "default": "desc"
+          },
+          "spends": {
+            "type": "array"
+          },
+          "sponsored_type": {
+            "type": "array"
+          },
+          "state": {
+            "type": "string"
+          },
+          "tag_uuid": {
+            "type": "array"
+          },
+          "unit_price": {
+            "type": "array"
+          },
+          "with_ring": {
+            "type": "boolean",
+            "default": false
+          }
+        },
+        "input_schema_sha256": "a23b6ffd5a4050e194eb39dcf1f33f792278d63abc8489882c70f57f8e35cb56"
+      },
+      "erp_listing": {
+        "tool_id": "erp_listing",
+        "display_name": "查询 Listing 列表",
+        "tool_type": "read",
+        "additional_properties": null,
+        "required": [
+          "length",
+          "offset",
+          "pvi_ids"
+        ],
+        "property_count": 22,
+        "properties": {
+          "bid": {
+            "type": "string"
+          },
+          "cid": {
+            "type": "string"
+          },
+          "exact_search": {
+            "type": "string",
+            "default": "0"
+          },
+          "fulfillment_channel_type": {
+            "type": "string"
+          },
+          "is_pair": {
+            "type": "string"
+          },
+          "is_resale": {
+            "type": "number"
+          },
+          "length": {
+            "type": "integer",
+            "maximum": 200,
+            "default": 20
+          },
+          "mids": {
+            "type": "string"
+          },
+          "offset": {
+            "type": "integer",
+            "default": 0
+          },
+          "on_sale_time_end": {
+            "type": "string"
+          },
+          "on_sale_time_start": {
+            "type": "string"
+          },
+          "open_date_end": {
+            "type": "string"
+          },
+          "open_date_start": {
+            "type": "string"
+          },
+          "principal_uids": {
+            "type": "string"
+          },
+          "pvi_ids": {
+            "type": "string"
+          },
+          "search_field": {
+            "type": "string"
+          },
+          "search_value": {
+            "type": "array",
+            "items_type": "string"
+          },
+          "sids": {
+            "type": "string"
+          },
+          "sort_field": {
+            "type": "string"
+          },
+          "sort_type": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "uid": {
+            "type": "string"
+          }
+        },
+        "input_schema_sha256": "85de445b4bb1ae9a75446d045e6ecfafb8f55189eedac9ea19ac7b50b76c74db"
+      },
+      "get_fba_stock_list": {
+        "tool_id": "get_fba_stock_list",
+        "display_name": "查询 FBA 仓库库存",
+        "tool_type": "read",
+        "additional_properties": false,
+        "required": [],
+        "property_count": 17,
+        "properties": {
+          "asin_principal": {
+            "type": "string"
+          },
+          "attribute": {
+            "type": "string"
+          },
+          "bid": {
+            "type": "string"
+          },
+          "cid": {
+            "type": "string"
+          },
+          "fulfillment_channel_type": {
+            "type": "string"
+          },
+          "is_contain_del_ls": {
+            "type": "string"
+          },
+          "is_cost_page": {
+            "type": "integer",
+            "default": 0
+          },
+          "is_hide_zero_stock": {
+            "type": "string"
+          },
+          "is_parant_asin_merge": {
+            "type": "string"
+          },
+          "length": {
+            "type": "integer",
+            "enum": [
+              20,
+              50,
+              100,
+              200,
+              500,
+              1000
+            ],
+            "maximum": 1000,
+            "default": 20
+          },
+          "offset": {
+            "type": "integer"
+          },
+          "query_fba_storage_quantity_list": {
+            "type": "boolean",
+            "default": false
+          },
+          "search_field": {
+            "type": "string",
+            "default": "sku"
+          },
+          "search_value": {
+            "type": "string"
+          },
+          "senior_search_list": {
+            "type": "string"
+          },
+          "sid": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "input_schema_sha256": "ca6e96bfd6da5e35e8722acaa03a3c909450eee7bb59072ec0ec01cde7784077",
+        "verified_live_keys_note": "Does NOT return out_stock_date_list; low_inventory_level_fee_applied is string enum ('本周未收'), estimated_storage_cost_next_month is USD string"
+      },
+      "advertising_order_analysis_list": {
+        "tool_id": "advertising_order_analysis_list",
+        "display_name": "查询产品出单时段分析",
+        "tool_type": "read",
+        "additional_properties": false,
+        "required": [
+          "end_date",
+          "group_type",
+          "sid",
+          "sku",
+          "start_date"
+        ],
+        "property_count": 6,
+        "properties": {
+          "end_date": {
+            "type": "string"
+          },
+          "group_type": {
+            "type": "string",
+            "enum": [
+              "hourly",
+              "weekly"
+            ]
+          },
+          "sid": {
+            "type": "string"
+          },
+          "sku": {
+            "type": "array",
+            "items_type": "string"
+          },
+          "sponsored_type": {
+            "type": "array",
+            "items_type": "string"
+          },
+          "start_date": {
+            "type": "string"
+          }
+        },
+        "input_schema_sha256": "d1fb0aebe572311725659aeaac1d00f4bbfca455841bad975a69beefc63522ea"
+      },
+      "query_product_performance_asin_lists": {
+        "tool_id": "query_product_performance_asin_lists",
+        "display_name": "查询 ASIN 维度产品表现",
+        "tool_type": "read",
+        "additional_properties": null,
+        "required": [
+          "length",
+          "offset"
+        ],
+        "property_count": 47,
+        "properties": {
+          "ad_cost_type": {
+            "type": "string",
+            "default": ""
+          },
+          "attr_value_ids": {
+            "type": "array",
+            "default": []
+          },
+          "auto_tags": {
+            "type": "array",
+            "default": []
+          },
+          "bids": {
+            "type": "array",
+            "default": []
+          },
+          "cids": {
+            "type": "array",
+            "default": []
+          },
+          "currency_code": {
+            "type": "string",
+            "default": "CNY"
+          },
+          "date_range_type": {
+            "type": "integer",
+            "default": 0
+          },
+          "date_sort_type": {
+            "type": "string"
+          },
+          "date_type": {
+            "type": "string",
+            "enum": [
+              "purchase",
+              "settlement"
+            ],
+            "default": "purchase"
+          },
+          "date_view_order_type": {
+            "type": "integer"
+          },
+          "date_view_type": {
+            "type": "string"
+          },
+          "delivery_methods": {
+            "type": "array",
+            "default": []
+          },
+          "developers": {
+            "type": "array",
+            "default": []
+          },
+          "end_date": {
+            "type": "string"
+          },
+          "extend_search": {
+            "type": "array",
+            "default": []
+          },
+          "first_order_end_time": {
+            "type": "string"
+          },
+          "first_order_start_time": {
+            "type": "string"
+          },
+          "gtag_ids": {
+            "type": "array",
+            "default": []
+          },
+          "is_grandchild": {
+            "type": "integer"
+          },
+          "is_recently_enum": {
+            "type": "boolean",
+            "default": false
+          },
+          "is_resale": {
+            "type": "string",
+            "default": ""
+          },
+          "length": {
+            "type": "integer",
+            "maximum": 500,
+            "default": 20
+          },
+          "listing_end_cdate": {
+            "type": "string"
+          },
+          "listing_start_cdate": {
+            "type": "string"
+          },
+          "mids": {
+            "type": "string",
+            "default": ""
+          },
+          "offset": {
+            "type": "integer",
+            "default": 0
+          },
+          "only_query_today": {
+            "type": "boolean",
+            "default": false
+          },
+          "order_types": {
+            "type": "array",
+            "default": []
+          },
+          "owner_uids": {
+            "type": "array",
+            "default": []
+          },
+          "parent_key": {
+            "type": "string"
+          },
+          "principal_uids": {
+            "type": "array",
+            "default": []
+          },
+          "product_states": {
+            "type": "array",
+            "default": []
+          },
+          "promotions": {
+            "type": "array",
+            "default": []
+          },
+          "purchase_status": {
+            "type": "integer",
+            "default": 0
+          },
+          "query_order_profit": {
+            "type": "boolean",
+            "default": false
+          },
+          "regions": {
+            "type": "array",
+            "default": []
+          },
+          "search_field": {
+            "type": "string",
+            "enum": [
+              "spu",
+              "spu_name",
+              "model",
+              "parent_asin",
+              "asin",
+              "msku",
+              "item_name",
+              "local_sku",
+              "local_name"
+            ],
+            "default": "asin"
+          },
+          "search_value": {
+            "type": "array",
+            "default": []
+          },
+          "sids": {
+            "type": "string",
+            "default": ""
+          },
+          "sort_field": {
+            "type": "string",
+            "default": "volume"
+          },
+          "sort_type": {
+            "type": "string",
+            "enum": [
+              "desc",
+              "asc"
+            ],
+            "default": "desc"
+          },
+          "start_date": {
+            "type": "string"
+          },
+          "sub_summary_type": {
+            "type": "string"
+          },
+          "summary_field": {
+            "type": "string",
+            "enum": [
+              "asin",
+              "parent_asin",
+              "msku",
+              "sku",
+              "spu"
+            ],
+            "default": "asin"
+          },
+          "summary_field_level1": {
+            "type": "string",
+            "default": "asin"
+          },
+          "summary_field_level2": {
+            "type": "string",
+            "default": ""
+          },
+          "turn_on_summary": {
+            "type": "integer",
+            "default": 0
+          }
+        },
+        "input_schema_sha256": "9ade7d92e782225653e0855f870b2a9909b0694422d668b0f1f09c840ad492ca",
+        "verified_live_keys_note": "out_stock_date & out_stock_date_list live here (NOT in get_fba_stock_list) and represent PREDICTED FUTURE stockout dates; ratios (ad_cvr, nature_cvr, acoas) are decimals"
+      },
+      "query_order_profit_list": {
+        "tool_id": "query_order_profit_list",
+        "display_name": "查询订单利润报表",
+        "tool_type": "read",
+        "additional_properties": null,
+        "required": [
+          "currency_type",
+          "end_date",
+          "external_service_mark",
+          "length",
+          "offset",
+          "sort_type",
+          "source_service",
+          "start_date",
+          "summary_field",
+          "turn_on_summary"
+        ],
+        "property_count": 16,
+        "properties": {
+          "currency_type": {
+            "type": "string"
+          },
+          "date_summary_type": {
+            "type": "integer"
+          },
+          "end_date": {
+            "type": "string"
+          },
+          "external_service_mark": {
+            "type": "integer",
+            "default": 1
+          },
+          "length": {
+            "type": "string",
+            "default": "20"
+          },
+          "offset": {
+            "type": "string",
+            "default": "0"
+          },
+          "query_order_gross_first": {
+            "type": "boolean",
+            "default": false
+          },
+          "search_field": {
+            "type": "string",
+            "enum": [
+              "seller_sku",
+              "asin",
+              "parent_asin",
+              "local_sku",
+              "local_name",
+              "spu"
+            ],
+            "default": "asin"
+          },
+          "search_type": {
+            "type": "integer"
+          },
+          "search_value": {
+            "type": "array"
+          },
+          "service_type": {
+            "type": "integer"
+          },
+          "sort_type": {
+            "type": "string",
+            "default": "desc"
+          },
+          "source_service": {
+            "type": "string",
+            "default": "mcp"
+          },
+          "start_date": {
+            "type": "string"
+          },
+          "summary_field": {
+            "type": "string"
+          },
+          "turn_on_summary": {
+            "type": "string"
+          }
+        },
+        "input_schema_sha256": "fe746baa4db47e9244998c0a9c7a6673d9dffd4eb445f2ba38656f70a70113b1"
+      },
+      "sales_detail_sec_kill": {
+        "tool_id": "sales_detail_sec_kill",
+        "display_name": "查询商品秒杀详情",
+        "tool_type": "read",
+        "additional_properties": false,
+        "required": [
+          "endTime",
+          "pageNum",
+          "pageSize",
+          "sellerSku",
+          "sortField",
+          "sortType",
+          "startTime",
+          "storeId"
+        ],
+        "property_count": 10,
+        "properties": {
+          "endTime": {
+            "type": "string"
+          },
+          "pageNum": {
+            "type": "number"
+          },
+          "pageSize": {
+            "type": "number",
+            "maximum": 200
+          },
+          "promotionType": {
+            "type": "array"
+          },
+          "sellerSku": {
+            "type": "string"
+          },
+          "sortField": {
+            "type": "string",
+            "enum": [
+              "cost",
+              "drawQuantity",
+              "exchangeQuantity",
+              "exchangeRate",
+              "startTime",
+              "salesVolume",
+              "salesAmount"
+            ]
+          },
+          "sortType": {
+            "type": "string",
+            "enum": [
+              "asc",
+              "desc"
+            ]
+          },
+          "startTime": {
+            "type": "string"
+          },
+          "status": {
+            "type": "array"
+          },
+          "storeId": {
+            "type": "string"
+          }
+        },
+        "input_schema_sha256": "d60a6ec274a21023c93652e9920e272906121bdd6f16e7dd9e843c5036d30207"
+      },
+      "sales_detail_prime_discount": {
+        "tool_id": "sales_detail_prime_discount",
+        "display_name": "查询商品折扣详情-列表-优惠券",
+        "tool_type": "read",
+        "additional_properties": false,
+        "required": [
+          "endTime",
+          "pageNum",
+          "pageSize",
+          "sellerSku",
+          "sortField",
+          "sortType",
+          "startTime",
+          "storeId"
+        ],
+        "property_count": 10,
+        "properties": {
+          "endTime": {
+            "type": "string"
+          },
+          "pageNum": {
+            "type": "number"
+          },
+          "pageSize": {
+            "type": "number",
+            "maximum": 200
+          },
+          "promotionType": {
+            "type": "array"
+          },
+          "sellerSku": {
+            "type": "string"
+          },
+          "sortField": {
+            "type": "string",
+            "enum": [
+              "cost",
+              "drawQuantity",
+              "exchangeQuantity",
+              "exchangeRate",
+              "startTime",
+              "salesVolume",
+              "salesAmount"
+            ]
+          },
+          "sortType": {
+            "type": "string",
+            "enum": [
+              "asc",
+              "desc"
+            ]
+          },
+          "startTime": {
+            "type": "string"
+          },
+          "status": {
+            "type": "array",
+            "items_type": "integer",
+            "items_enum": [
+              0,
+              1,
+              2,
+              3
+            ]
+          },
+          "storeId": {
+            "type": "string"
+          }
+        },
+        "input_schema_sha256": "a1446313ad616be382676a912bc5edbb5c2e80eb3f44eb06e8d760231d7bd201"
+      },
+      "sales_promotional_listing_detail": {
+        "tool_id": "sales_promotional_listing_detail",
+        "display_name": "查询商品管理促销详情",
+        "tool_type": "read",
+        "additional_properties": false,
+        "required": [
+          "endTime",
+          "pageNum",
+          "pageSize",
+          "sellerSku",
+          "sortField",
+          "sortType",
+          "startTime",
+          "storeId"
+        ],
+        "property_count": 10,
+        "properties": {
+          "endTime": {
+            "type": "string"
+          },
+          "pageNum": {
+            "type": "number"
+          },
+          "pageSize": {
+            "type": "number",
+            "maximum": 200
+          },
+          "promotionType": {
+            "type": "array"
+          },
+          "sellerSku": {
+            "type": "string"
+          },
+          "sortField": {
+            "type": "string",
+            "enum": [
+              "cost",
+              "drawQuantity",
+              "exchangeQuantity",
+              "exchangeRate",
+              "startTime",
+              "salesVolume",
+              "salesAmount"
+            ]
+          },
+          "sortType": {
+            "type": "string",
+            "enum": [
+              "asc",
+              "desc"
+            ]
+          },
+          "startTime": {
+            "type": "string"
+          },
+          "status": {
+            "type": "array"
+          },
+          "storeId": {
+            "type": "string"
+          }
+        },
+        "input_schema_sha256": "c1957802139e619e279bd5d1fb5e5570005f9e83c0aee57bbc670abd228904fc"
+      },
+      "analytics_log_list_v2": {
+        "tool_id": "analytics_log_list_v2",
+        "display_name": "查询运营日志",
+        "tool_type": "read",
+        "additional_properties": false,
+        "required": [
+          "end_date",
+          "page_size",
+          "start_date",
+          "summary_type"
+        ],
+        "property_count": 13,
+        "properties": {
+          "end_date": {
+            "type": "string"
+          },
+          "gtag_ids": {
+            "type": "array",
+            "default": []
+          },
+          "is_dimension_display": {
+            "type": "boolean",
+            "default": false
+          },
+          "mids": {
+            "type": "array",
+            "default": [],
+            "items_type": "string"
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0,
+            "default": 0
+          },
+          "page_size": {
+            "type": "integer",
+            "maximum": 1000,
+            "minimum": 0,
+            "default": 20
+          },
+          "search_field": {
+            "type": "string",
+            "enum": [
+              "asin",
+              "parent_asin",
+              "msku"
+            ],
+            "default": "msku"
+          },
+          "search_value": {
+            "type": "array",
+            "default": [],
+            "items_type": "string"
+          },
+          "sids": {
+            "type": "array",
+            "default": [],
+            "items_type": "string"
+          },
+          "start_date": {
+            "type": "string"
+          },
+          "summary_type": {
+            "type": "string",
+            "enum": [
+              "asin",
+              "parent_asin",
+              "msku"
+            ]
+          },
+          "turn_on_summary": {
+            "type": "boolean",
+            "default": false
+          },
+          "type_names": {
+            "type": "array",
+            "default": []
+          }
+        },
+        "input_schema_sha256": "137913aaf8a28fe9693f61db9717ba9f40a40e21972dfa1e745b9e811f76f665"
+      },
+      "sales_operate_log_list": {
+        "tool_id": "sales_operate_log_list",
+        "display_name": "查询 Listing 操作日志",
+        "tool_type": "read",
+        "additional_properties": false,
+        "required": [
+          "msku",
+          "store_id"
+        ],
+        "property_count": 8,
+        "properties": {
+          "length": {
+            "type": "integer",
+            "maximum": 200
+          },
+          "msku": {
+            "type": "string"
+          },
+          "offset": {
+            "type": "integer"
+          },
+          "operate_time_end": {
+            "type": "string"
+          },
+          "operate_time_start": {
+            "type": "string"
+          },
+          "operate_type": {
+            "type": "array",
+            "items_type": "integer"
+          },
+          "operate_uid": {
+            "type": "array",
+            "items_type": "integer"
+          },
+          "store_id": {
+            "type": "string"
+          }
+        },
+        "input_schema_sha256": "c8f15233f7c9ac2d027452ba4e344bfe654871c3d57482bcf974bca8ef669ce3"
+      },
+      "ad_operation_log_standard": {
+        "tool_id": "ad_operation_log_standard",
+        "display_name": "广告操作日志-查询列表",
+        "tool_type": "read",
+        "additional_properties": false,
+        "required": [
+          "log_type",
+          "order",
+          "page",
+          "profile_id",
+          "report_date"
+        ],
+        "property_count": 20,
+        "properties": {
+          "ad_group_id": {
+            "type": "array",
+            "items_type": "string"
+          },
+          "ad_id": {
+            "type": "array",
+            "items_type": "string"
+          },
+          "ads_type": {
+            "type": "array",
+            "items_type": "string",
+            "items_enum": [
+              "sp",
+              "sb",
+              "sd"
+            ]
+          },
+          "campaign_id": {
+            "type": "array",
+            "items_type": "string"
+          },
+          "keyword_id": {
+            "type": "array",
+            "items_type": "string"
+          },
+          "log_type": {
+            "type": "string",
+            "enum": [
+              "api_log",
+              "history"
+            ]
+          },
+          "module_name": {
+            "type": "array",
+            "items_type": "string",
+            "items_enum": [
+              "WebPage",
+              "RuleEngine",
+              "TimingTactics",
+              "timingTask",
+              "timingTaskNew",
+              "GrabPosition",
+              "StepBudget",
+              "CustomSet"
+            ]
+          },
+          "operate_object": {
+            "type": "array",
+            "items_type": "string",
+            "items_enum": [
+              "campaign",
+              "profile",
+              "portfolio",
+              "ad_group",
+              "product_ad",
+              "keyword",
+              "product_target",
+              "auto_target",
+              "audience",
+              "negative_keyword",
+              "negative_target"
+            ]
+          },
+          "operate_type": {
+            "type": "array",
+            "items_type": "string",
+            "items_enum": [
+              "created",
+              "archived",
+              "state",
+              "date",
+              "budget",
+              "bidding_strategy",
+              "bidding",
+              "bidding_placement",
+              "bid",
+              "other"
+            ]
+          },
+          "order": {
+            "type": "array",
+            "items_type": "object"
+          },
+          "page": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "portfolio_id": {
+            "type": "array",
+            "items_type": "string"
+          },
+          "predicate": {
+            "type": "string",
+            "enum": [
+              "placementTop",
+              "placementDetailPage"
+            ]
+          },
+          "profile_id": {
+            "type": "string"
+          },
+          "report_date": {
+            "type": "string"
+          },
+          "search_text": {
+            "type": "string"
+          },
+          "search_type": {
+            "type": "string",
+            "enum": [
+              "target",
+              "negative_target",
+              "product_ad"
+            ]
+          },
+          "show_child": {
+            "type": "string",
+            "enum": [
+              "0",
+              "1"
+            ]
+          },
+          "target_id": {
+            "type": "array",
+            "items_type": "string"
+          },
+          "user_id": {
+            "type": "array",
+            "items_type": "string"
+          }
+        },
+        "input_schema_sha256": "6cbef16baf66c41dc256ca7b708f2d8f8ffbb6864f8502ba973cd1648ff8e2b3",
+        "verified_schema_only_fields": [
+          "operate_type"
+        ],
+        "verified_live_keys_note": "local_time is marketplace PST (UTC-8); created_at is UTC+8 (CST, +16h vs PST). v2.2.3 (BUGFIX-21) uses operate_object=['negative_keyword','negative_target'] with page=1..10 pagination, client-side negative filter, and campaign_id batching when portfolio_id is None."
+      },
+      "ad_sp_negative_keyword_profile_list": {
+        "tool_id": "ad_sp_negative_keyword_profile_list",
+        "display_name": "SP 否定关键词-查询列表",
+        "tool_type": "read",
+        "additional_properties": false,
+        "required": [
+          "profile_id"
+        ],
+        "property_count": 6,
+        "properties": {
+          "accurate": {
+            "type": "string",
+            "enum": [
+              "0",
+              "1",
+              "2"
+            ]
+          },
+          "keyword": {
+            "type": "string"
+          },
+          "match_type": {
+            "type": "string",
+            "enum": [
+              "negativePhrase",
+              "negativeExact"
+            ]
+          },
+          "negative_level": {
+            "type": "array",
+            "items_type": "string",
+            "items_enum": [
+              "campaign",
+              "ad_group"
+            ]
+          },
+          "profile_id": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          }
+        },
+        "input_schema_sha256": "18865a64deb6a0ba449e9d794ec11e065b9bcfc4d854b1a4101dae0374acc9cc",
+        "has_pagination": false,
+        "has_campaign_filter": false,
+        "has_portfolio_filter": false,
+        "note_20261213": "displayName normalized (-查询店铺列表 -> -查询列表); inputSchema unchanged vs 2026-12-08"
+      },
+      "ad_sp_negative_target_profile_list": {
+        "tool_id": "ad_sp_negative_target_profile_list",
+        "display_name": "SP 否定投放-查询列表",
+        "tool_type": "read",
+        "additional_properties": false,
+        "required": [
+          "profile_id"
+        ],
+        "property_count": 12,
+        "properties": {
+          "accurate": {
+            "type": "string",
+            "enum": [
+              "0",
+              "1",
+              "2"
+            ]
+          },
+          "ad_group_id": {
+            "type": "array",
+            "items_type": "string"
+          },
+          "campaign_id": {
+            "type": "array",
+            "items_type": "string"
+          },
+          "negativeDateType": {
+            "type": "string"
+          },
+          "negative_level": {
+            "type": "array",
+            "items_type": "string",
+            "items_enum": [
+              "campaign",
+              "ad_group"
+            ]
+          },
+          "negative_type": {
+            "type": "array",
+            "items_type": "string",
+            "items_enum": [
+              "asinSameAs",
+              "asinBrandSameAs"
+            ]
+          },
+          "portfolio_id": {
+            "type": "array",
+            "items_type": "string"
+          },
+          "profile_id": {
+            "type": "string"
+          },
+          "report_date": {
+            "type": "string"
+          },
+          "report_type": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          }
+        },
+        "input_schema_sha256": "c2c3fd81b97195be35e63cbf70d520637015fe217b857a459e4bbcf6dbe5e9e7",
+        "has_pagination": false,
+        "has_campaign_filter": true,
+        "has_portfolio_filter": true,
+        "note_20261213": "displayName normalized (-查询店铺列表 -> -查询列表); inputSchema unchanged vs 2026-12-08"
+      },
+      "ad_sb_negative_keyword_profile_list": {
+        "tool_id": "ad_sb_negative_keyword_profile_list",
+        "display_name": "SB 否定关键词-查询列表",
+        "tool_type": "read",
+        "additional_properties": false,
+        "required": [
+          "accurate",
+          "ad_group_id",
+          "campaign_id",
+          "profile_id"
+        ],
+        "property_count": 7,
+        "properties": {
+          "accurate": {
+            "type": "string",
+            "enum": [
+              "0",
+              "1",
+              "2"
+            ]
+          },
+          "ad_group_id": {
+            "type": "array",
+            "items_type": "string"
+          },
+          "campaign_id": {
+            "type": "array",
+            "items_type": "string"
+          },
+          "keyword": {
+            "type": "string"
+          },
+          "match_type": {
+            "type": "string"
+          },
+          "profile_id": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          }
+        },
+        "input_schema_sha256": "6ef05d78e1c5aa15e65cdf874fa77969ecd5dcfc615d3cbd99c7436055df7c04",
+        "has_pagination": false,
+        "has_campaign_filter": true,
+        "has_portfolio_filter": false,
+        "note_20261213": "displayName normalized (-查询店铺列表 -> -查询列表); inputSchema unchanged vs 2026-12-08"
+      },
+      "ad_sb_negative_target_profile_list": {
+        "tool_id": "ad_sb_negative_target_profile_list",
+        "display_name": "SB 否定商品-查询列表",
+        "tool_type": "read",
+        "additional_properties": false,
+        "required": [
+          "ad_group_id",
+          "campaign_id",
+          "profile_id"
+        ],
+        "property_count": 6,
+        "properties": {
+          "ad_group_id": {
+            "type": "array",
+            "items_type": "string"
+          },
+          "campaign_id": {
+            "type": "array",
+            "items_type": "string"
+          },
+          "negative_type": {
+            "type": "string"
+          },
+          "profile_id": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          }
+        },
+        "input_schema_sha256": "4ac9e9efbd10062f7ef2bc6753c27c41ffe7b76b444859c342237c9faa5f7d1e",
+        "has_pagination": false,
+        "has_campaign_filter": true,
+        "has_portfolio_filter": false,
+        "note_20261213": "displayName normalized (-查询店铺列表 -> -查询列表); inputSchema unchanged vs 2026-12-08"
+      },
+      "ad_sd_negative_target_profile_list": {
+        "tool_id": "ad_sd_negative_target_profile_list",
+        "display_name": "SD 否定投放-查询列表",
+        "tool_type": "read",
+        "additional_properties": false,
+        "required": [
+          "campaign_id",
+          "profile_id"
+        ],
+        "property_count": 5,
+        "properties": {
+          "campaign_id": {
+            "type": "string"
+          },
+          "negative_type": {
+            "type": "string"
+          },
+          "profile_id": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "target": {
+            "type": "string"
+          }
+        },
+        "input_schema_sha256": "61e2c063901aeaa2b18cfd1a8a8ca6a15f0c2a2c29fcc3984cdab6168972bf28",
+        "has_pagination": false,
+        "has_campaign_filter": true,
+        "has_portfolio_filter": false,
+        "note_20261213": "displayName normalized (-查询店铺列表 -> -查询列表); inputSchema unchanged vs 2026-12-08"
+      }
+    },
+    "deprecated_tools_count": 7,
+    "deprecated_tools": {
+      "ad_sp_negative_target_list": {
+        "tool_id": "ad_sp_negative_target_list",
+        "status": "REMOVED_UPSTREAM",
+        "verified_code": 102,
+        "verified_msg": "未找到已发布工具: ad_sp_negative_target_list",
+        "replacement": "ad_sp_negative_keyword_profile_list + ad_sp_negative_target_profile_list + search_terms.st_negatives[]"
+      },
+      "ad_hsa_campaigns": {
+        "tool_id": "ad_hsa_campaigns",
+        "status": "REMOVED_UPSTREAM",
+        "verified_code": 102,
+        "verified_msg": "未找到已发布工具: ad_hsa_campaigns",
+        "replacement": "ad_campaign_report.creative_asins"
+      },
+      "ad_sd_product_ads": {
+        "tool_id": "ad_sd_product_ads",
+        "status": "REMOVED_UPSTREAM",
+        "verified_code": 102,
+        "verified_msg": "未找到已发布工具: ad_sd_product_ads",
+        "replacement": "ad_campaign_product_report(sponsored_type=['sd'])"
+      },
+      "ad_hsa_negative_keywords": {
+        "tool_id": "ad_hsa_negative_keywords",
+        "status": "REMOVED_UPSTREAM",
+        "verified_code": 102,
+        "verified_msg": "未找到已发布工具: ad_hsa_negative_keywords",
+        "replacement": "ad_sb_negative_keyword_profile_list"
+      },
+      "ad_hsa_negative_targets": {
+        "tool_id": "ad_hsa_negative_targets",
+        "status": "REMOVED_UPSTREAM",
+        "verified_code": 102,
+        "verified_msg": "未找到已发布工具: ad_hsa_negative_targets",
+        "replacement": "ad_sb_negative_target_profile_list"
+      },
+      "ad_hsa_campaign_placement_reports": {
+        "tool_id": "ad_hsa_campaign_placement_reports",
+        "status": "REMOVED_UPSTREAM",
+        "verified_code": 102,
+        "verified_msg": "未找到已发布工具: ad_hsa_campaign_placement_reports",
+        "replacement": "get_sb_campaign_placement_report"
+      },
+      "ad_aba_report": {
+        "tool_id": "ad_aba_report",
+        "status": "REMOVED_UPSTREAM",
+        "verified_code": 102,
+        "verified_msg": "未找到已发布工具: ad_aba_report",
+        "replacement": "advertising_ad_analyze_keyword + xydc:get_keyword_aba_trends"
+      }
+    },
+    "candidate_valuable_tools": {
+      "get_sp_campaign_hour_data": {
+        "tool_id": "get_sp_campaign_hour_data",
+        "display_name": "SP广告活动小时数据",
+        "tool_type": "read",
+        "additional_properties": false,
+        "required": [
+          "report_date"
+        ],
+        "property_count": 3,
+        "properties": {
+          "campaign_id": {
+            "type": "integer"
+          },
+          "campaign_ids": {
+            "type": "array",
+            "items_type": "integer"
+          },
+          "report_date": {
+            "type": "string"
+          }
+        },
+        "input_schema_sha256": "19137619dea7f5fbba88462d529b9afa32893e676a441d8d2f227d990ce3fd27",
+        "verified_units": "ctr/cvr/acos are DECIMAL ratios (e.g. 0.3856 = 38.56%); cost/sales/cpc in USD float"
+      },
+      "get_sp_ad_placement_hour_data": {
+        "tool_id": "get_sp_ad_placement_hour_data",
+        "display_name": "SP广告位小时数据",
+        "tool_type": "read",
+        "additional_properties": false,
+        "required": [
+          "report_date"
+        ],
+        "property_count": 3,
+        "properties": {
+          "campaign_id": {
+            "type": "integer"
+          },
+          "campaign_ids": {
+            "type": "array",
+            "items_type": "integer"
+          },
+          "report_date": {
+            "type": "string"
+          }
+        },
+        "input_schema_sha256": "c0099c32bcb001e0bcc5de66a9badfea458f1203542b58f2ce1a2bcdf9966308",
+        "verified_units": "ctr/cvr/acos are DECIMAL ratios (e.g. 0.3856 = 38.56%); cost/sales/cpc in USD float"
+      },
+      "analytics_trend_hour_info": {
+        "tool_id": "analytics_trend_hour_info",
+        "display_name": "查询 ASIN 360 小时趋势",
+        "tool_type": "read",
+        "additional_properties": false,
+        "required": [
+          "date_end",
+          "date_start",
+          "sids",
+          "summary_field",
+          "summary_field_value"
+        ],
+        "property_count": 25,
+        "properties": {
+          "ad_cost_type": {
+            "type": "string",
+            "default": ""
+          },
+          "asin": {
+            "type": "string"
+          },
+          "attr_value_ids": {
+            "type": "array",
+            "default": [],
+            "items_type": "object"
+          },
+          "category_id": {
+            "type": "string",
+            "default": "-1"
+          },
+          "currency_code": {
+            "type": "string",
+            "default": ""
+          },
+          "date_end": {
+            "type": "string"
+          },
+          "date_start": {
+            "type": "string"
+          },
+          "date_summary_type": {
+            "type": "string",
+            "default": "0"
+          },
+          "date_type": {
+            "type": "string",
+            "default": "purchase"
+          },
+          "developer": {
+            "type": "array",
+            "default": [],
+            "items_type": "object"
+          },
+          "listing_tag_id": {
+            "type": "string",
+            "default": "-1"
+          },
+          "msku": {
+            "type": "string"
+          },
+          "order_types": {
+            "type": "array",
+            "default": [],
+            "items_type": "object"
+          },
+          "parent_asin": {
+            "type": "string"
+          },
+          "principal_uids": {
+            "type": "array",
+            "default": [],
+            "items_type": "object"
+          },
+          "product_states": {
+            "type": "array",
+            "default": [],
+            "items_type": "object"
+          },
+          "purchase_status": {
+            "type": "integer",
+            "default": 0
+          },
+          "same_week_compare": {
+            "type": "integer",
+            "default": 0
+          },
+          "sids": {
+            "type": "string"
+          },
+          "sku": {
+            "type": "string"
+          },
+          "spu": {
+            "type": "string"
+          },
+          "summary_field": {
+            "type": "string",
+            "enum": [
+              "parent_asin",
+              "asin",
+              "msku",
+              "sku",
+              "spu"
+            ]
+          },
+          "summary_field_value": {
+            "type": "string"
+          },
+          "turn_on_summary": {
+            "type": "string",
+            "default": "0"
+          },
+          "week_day": {
+            "type": "integer",
+            "default": -1
+          }
+        },
+        "input_schema_sha256": "3b23b5f2bbb98d95bcc9561f3d82b3905d51f4bc29654c911df7a88b87137a09",
+        "verified_units": "amount in USD string, volume/order_items int (23/24h nonzero on 2026-12-11); price/sales_rank/cate_rank/category zero/empty"
+      },
+      "analytics_order_analysis_lists": {
+        "tool_id": "analytics_order_analysis_lists",
+        "display_name": "查询退货分析",
+        "tool_type": "read",
+        "additional_properties": false,
+        "required": [
+          "asinType",
+          "dateType",
+          "endDate",
+          "length",
+          "offset",
+          "startDate"
+        ],
+        "property_count": 13,
+        "properties": {
+          "asinType": {
+            "type": "string"
+          },
+          "dateType": {
+            "type": "integer"
+          },
+          "endDate": {
+            "type": "string"
+          },
+          "length": {
+            "type": "integer",
+            "maximum": 200
+          },
+          "mids": {
+            "type": "array",
+            "items_type": "integer"
+          },
+          "offset": {
+            "type": "integer"
+          },
+          "principalUid": {
+            "type": "array",
+            "items_type": "integer"
+          },
+          "searchField": {
+            "type": "string"
+          },
+          "searchValue": {
+            "type": "array",
+            "items_type": "string"
+          },
+          "sortField": {
+            "type": "string"
+          },
+          "sortType": {
+            "type": "string"
+          },
+          "startDate": {
+            "type": "string"
+          },
+          "storeId": {
+            "type": "array",
+            "items_type": "string"
+          }
+        },
+        "input_schema_sha256": "49014b701e06b8a207f7006f8a2423cfa7a6061653de89dd8e39d6725150ff8d",
+        "verified_units": "curReturnGoodsVolumeRatio & mainReturnReason.reasonRation (sic) are DECIMAL ratios; ncxCount/ncxRate/pcxHealth/returnBadge were SCHEMA_ONLY on US-MODEL-A"
+      },
+      "sales_aplus_content_list": {
+        "tool_id": "sales_aplus_content_list",
+        "display_name": "A+商品描述-查询商品描述列表",
+        "tool_type": "read",
+        "additional_properties": false,
+        "required": [
+          "pageNo",
+          "pageSize"
+        ],
+        "property_count": 13,
+        "properties": {
+          "badge": {
+            "type": "string",
+            "enum": [
+              "STANDARD",
+              "PREMIUM",
+              "BRANDSTORY",
+              "GENERATED",
+              "BULK",
+              "LAUNCHPAD"
+            ]
+          },
+          "endDate": {
+            "type": "string"
+          },
+          "midList": {
+            "type": "array",
+            "items_type": "integer"
+          },
+          "pageNo": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "pageSize": {
+            "type": "integer",
+            "maximum": 200,
+            "minimum": 1
+          },
+          "searchField": {
+            "type": "string",
+            "enum": [
+              "name",
+              "asin"
+            ]
+          },
+          "searchValue": {
+            "type": "string"
+          },
+          "seniorSearchList": {
+            "type": "array",
+            "items_type": "object"
+          },
+          "sortField": {
+            "type": "string",
+            "default": "updateTime"
+          },
+          "sortType": {
+            "type": "string",
+            "enum": [
+              "asc",
+              "desc"
+            ]
+          },
+          "startDate": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "0",
+              "1",
+              "2",
+              "3",
+              "4"
+            ]
+          },
+          "storeIdList": {
+            "type": "array",
+            "items_type": "integer"
+          }
+        },
+        "input_schema_sha256": "0341a0d804528eec134b728d308e828539150ca88216866b885cef3730135657"
+      },
+      "sales_aplus_operation_log": {
+        "tool_id": "sales_aplus_operation_log",
+        "display_name": "A+商品描述-查询操作日志",
+        "tool_type": "read",
+        "additional_properties": false,
+        "required": [
+          "businessId",
+          "pageNo",
+          "pageSize"
+        ],
+        "property_count": 7,
+        "properties": {
+          "actionList": {
+            "type": "array",
+            "items_type": "string",
+            "items_enum": [
+              "action.create",
+              "action.edit",
+              "action.submit",
+              "action.pause"
+            ]
+          },
+          "beginDate": {
+            "type": "string"
+          },
+          "businessId": {
+            "type": "string"
+          },
+          "endDate": {
+            "type": "string"
+          },
+          "pageNo": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "pageSize": {
+            "type": "integer",
+            "maximum": 200,
+            "minimum": 1
+          },
+          "userList": {
+            "type": "array",
+            "items_type": "integer"
+          }
+        },
+        "input_schema_sha256": "4c146fea4336cc6fa44fb3449c42234567769d8895e5f9f9d4a33268ab199644",
+        "probe_status": "PROBE_EMPTY_0_ROWS",
+        "probe_note": "Returned 0/0 rows on US-MODEL-A; connectivity and inputSchema verified, non-empty response fields/units unverified until non-empty sample."
+      },
+      "query_erp_follow_sale_monitor": {
+        "tool_id": "query_erp_follow_sale_monitor",
+        "display_name": "查询 ASIN 跟卖监控列表",
+        "tool_type": "read",
+        "additional_properties": null,
+        "required": [
+          "length",
+          "offset"
+        ],
+        "property_count": 12,
+        "properties": {
+          "conditions": {
+            "type": "string"
+          },
+          "follow_seller_num_symbol": {
+            "type": "string",
+            "enum": [
+              "eq",
+              "gt",
+              "egt",
+              "lt",
+              "elt"
+            ]
+          },
+          "follow_seller_num_val": {
+            "type": "string"
+          },
+          "follow_status": {
+            "type": "integer",
+            "enum": [
+              1,
+              2
+            ]
+          },
+          "length": {
+            "type": "integer",
+            "maximum": 200,
+            "default": 15
+          },
+          "mid": {
+            "type": "integer"
+          },
+          "offset": {
+            "type": "integer",
+            "default": 0
+          },
+          "search_field": {
+            "type": "string",
+            "enum": [
+              "asin",
+              "pasin",
+              "title"
+            ]
+          },
+          "search_value": {
+            "type": "string"
+          },
+          "sort_field": {
+            "type": "string",
+            "enum": [
+              "total_seller",
+              "gmt_create",
+              "update_time",
+              "monitor_uid"
+            ]
+          },
+          "sort_type": {
+            "type": "string"
+          },
+          "uids": {
+            "type": "string"
+          }
+        },
+        "input_schema_sha256": "04ef5dfd1bd0b487eb00840350234e27ff88f69ffc17e4a100ba52cfd77992b6",
+        "probe_status": "PROBE_EMPTY_0_ROWS",
+        "probe_note": "Returned 0/0 rows on US-MODEL-A; connectivity and inputSchema verified, non-empty response fields/units unverified until non-empty sample."
+      },
+      "fba_fee_diff_listing_list": {
+        "tool_id": "fba_fee_diff_listing_list",
+        "display_name": "FBA费差异-查询商品列表",
+        "tool_type": "read",
+        "additional_properties": false,
+        "required": [
+          "fba_fee_source",
+          "length",
+          "offset"
+        ],
+        "property_count": 14,
+        "properties": {
+          "fba_fee_source": {
+            "type": "string",
+            "enum": [
+              "api",
+              "report"
+            ]
+          },
+          "fulfillment_channel_type": {
+            "type": "string"
+          },
+          "is_pair": {
+            "type": "integer",
+            "enum": [
+              1,
+              2
+            ]
+          },
+          "length": {
+            "type": "integer",
+            "maximum": 200,
+            "minimum": 1
+          },
+          "mids": {
+            "type": "string"
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "principal_uids": {
+            "type": "string"
+          },
+          "range_select": {
+            "type": "array",
+            "items_type": "object"
+          },
+          "search_field": {
+            "type": "string",
+            "enum": [
+              "",
+              "msku",
+              "fnsku",
+              "asin",
+              "parent_asin",
+              "local_sku",
+              "local_name"
+            ]
+          },
+          "search_value": {
+            "type": "array",
+            "items_type": "string"
+          },
+          "sids": {
+            "type": "string"
+          },
+          "sort_field": {
+            "type": "string"
+          },
+          "sort_type": {
+            "type": "string",
+            "enum": [
+              "",
+              "asc",
+              "desc"
+            ]
+          },
+          "status": {
+            "type": "string"
+          }
+        },
+        "input_schema_sha256": "405bba2581fcf6ec53f833f3167e2ccb90439306722c4f1269ac05d30700540f",
+        "verified_units": "fba_fee, receivable_fee, diff_fba_fee_api in USD strings"
+      },
+      "finance_amazon_profit_transaction_exception_list": {
+        "tool_id": "finance_amazon_profit_transaction_exception_list",
+        "display_name": "利润报表-查询异常交易列表",
+        "tool_type": "read",
+        "additional_properties": false,
+        "required": [
+          "endDate",
+          "searchDateField",
+          "startDate"
+        ],
+        "property_count": 23,
+        "properties": {
+          "accountType": {
+            "type": "array",
+            "items_type": "string",
+            "items_enum": [
+              "Standard",
+              "Invoiced",
+              "Electronic",
+              "COD",
+              "PayWithAmazon"
+            ]
+          },
+          "currencyCode": {
+            "type": "string",
+            "enum": [
+              "",
+              "原币种",
+              "CNY",
+              "USD",
+              "EUR",
+              "JPY",
+              "AUD",
+              "CAD",
+              "MXN",
+              "GBP",
+              "INR",
+              "AED",
+              "SGD",
+              "SAR",
+              "BRL",
+              "SEK",
+              "PLN",
+              "TRY",
+              "HKD"
+            ],
+            "default": ""
+          },
+          "endDate": {
+            "type": "string"
+          },
+          "eventSource": {
+            "type": "array",
+            "items_type": "string"
+          },
+          "fulfillment": {
+            "type": "array",
+            "items_type": "string",
+            "items_enum": [
+              "FBA",
+              "FBM"
+            ]
+          },
+          "fundTransferStatus": {
+            "type": "array",
+            "items_type": "string",
+            "items_enum": [
+              "Succeeded",
+              "Processing",
+              "Failed",
+              "Unknown"
+            ]
+          },
+          "isDeferred": {
+            "type": "array",
+            "items_type": "integer",
+            "items_enum": [
+              0,
+              1
+            ]
+          },
+          "length": {
+            "type": "integer",
+            "maximum": 100,
+            "minimum": 1
+          },
+          "mids": {
+            "type": "array",
+            "items_type": "integer"
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0,
+            "default": 0
+          },
+          "orderStatus": {
+            "type": "string",
+            "enum": [
+              "Deferred",
+              "Disbursed",
+              "DisbursedAndPreSettled",
+              "All"
+            ],
+            "default": "Disbursed"
+          },
+          "originOrderNo": {
+            "type": "string"
+          },
+          "principalUids": {
+            "type": "array",
+            "items_type": "integer"
+          },
+          "productDeveloperUids": {
+            "type": "array",
+            "items_type": "integer"
+          },
+          "searchDateField": {
+            "type": "string",
+            "enum": [
+              "posted_date_locale",
+              "fund_transfer_datetime_locale",
+              "shipment_datetime_locale",
+              "order_datetime_locale",
+              "accountingTime"
+            ]
+          },
+          "searchField": {
+            "type": "string",
+            "enum": [
+              "order_id",
+              "seller_sku",
+              "asin",
+              "parent_asin",
+              "local_sku",
+              "local_name",
+              "description",
+              "settlement_id",
+              "fid"
+            ],
+            "default": "order_id"
+          },
+          "searchValue": {
+            "type": "array",
+            "items_type": "string"
+          },
+          "settlementStatus": {
+            "type": "array",
+            "items_type": "string",
+            "items_enum": [
+              "Open",
+              "Pending",
+              "Closed"
+            ]
+          },
+          "sids": {
+            "type": "array",
+            "items_type": "integer"
+          },
+          "sortField": {
+            "type": "string",
+            "default": "postedDatetimeLocale"
+          },
+          "sortType": {
+            "type": "string",
+            "enum": [
+              "asc",
+              "desc"
+            ],
+            "default": "desc"
+          },
+          "startDate": {
+            "type": "string"
+          },
+          "transactionStatus": {
+            "type": "array",
+            "items_type": "string",
+            "items_enum": [
+              "Disbursed",
+              "PreSettlement",
+              "RegularSettlement",
+              "PreSettlementReversal",
+              "deferredReversal"
+            ]
+          }
+        },
+        "input_schema_sha256": "8f3a3744cf71b780b20344884506f9ec0be29bbe467fb53fa7cb5a91d938aa29",
+        "verified_units": "Returns per-order cost exception text (e.g. '头程成本 = 0', 316 rows/30d on US-MODEL-A)"
+      }
+    },
+    "excluded_empty_probes": {
+      "customer_review_asin_board": {
+        "tool_id": "customer_review_asin_board",
+        "display_name": "查询Review的ASIN看板",
+        "tool_type": "read",
+        "additional_properties": false,
+        "required": [],
+        "property_count": 11,
+        "properties": {
+          "cids": {
+            "type": "string"
+          },
+          "end_date": {
+            "type": "string"
+          },
+          "length": {
+            "type": "integer",
+            "maximum": 200,
+            "minimum": 1,
+            "default": 20
+          },
+          "mids": {
+            "type": "string"
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0,
+            "default": 0
+          },
+          "search_field": {
+            "type": "string",
+            "enum": [
+              "asin",
+              "parent_asin",
+              "title"
+            ],
+            "default": "asin"
+          },
+          "search_value": {
+            "type": "string"
+          },
+          "sids": {
+            "type": "string"
+          },
+          "sort_field": {
+            "type": "string"
+          },
+          "sort_type": {
+            "type": "string",
+            "enum": [
+              "",
+              "asc",
+              "desc"
+            ]
+          },
+          "start_date": {
+            "type": "string"
+          }
+        },
+        "input_schema_sha256": "b9fd217d97e0e97ca110db850c4c833a5dbd667ca545e85fda239c03ac167993",
+        "probe_status": "PROBE_EMPTY_0_ROWS",
+        "excluded_reason": "Returned 0/0 on US-MODEL-A and not included in VAL-01..10; removed from candidate_valuable_tools per G1 review [M1]."
+      }
+    }
+  },
+  "xydc_mcp": {
+    "servers_verified": [
+      "xydc-mcp",
+      "xydc-mcp-backup"
+    ],
+    "primary_equals_backup": true,
+    "local_equals_live": true,
+    "total_tools": 62,
+    "instructions_md_sha256": "751394013abfaeb2db847c9847ce5740345d2ed26e0b2bde2787a8d8516fcc48",
+    "all_tools_schema_sha256": "03ed6c85d302d2e54da42f0e957df4047fe95c57824e4a59a1b507c74e4ce6d8",
+    "active_tools_count": 7,
+    "active_tools": {
+      "get_account_credit_quota": {
+        "tool_name": "get_account_credit_quota",
+        "required": [],
+        "properties": {
+          "intent_summary": {
+            "type": "string"
+          },
+          "user_task": {
+            "type": "string"
+          }
+        },
+        "input_schema_sha256": "730e0f92d58db878708b8063b9907f80d92817968cb9d5d4c6423850a975b2dd",
+        "description_sha256": "b29b202fa4e6b80ed8b4d253caf6eefb3b41c3b5463fc543b48c980dc802f507",
+        "verified_credit_cost": 0
+      },
+      "get_asin_keywords": {
+        "tool_name": "get_asin_keywords",
+        "required": [
+          "asin",
+          "country"
+        ],
+        "properties": {
+          "asin": {
+            "type": "string"
+          },
+          "country": {
+            "type": "string"
+          },
+          "filters": {
+            "type": "array"
+          },
+          "intent_summary": {
+            "type": "string"
+          },
+          "page": {
+            "type": "integer"
+          },
+          "page_size": {
+            "type": "integer"
+          },
+          "rangeFilters": {
+            "type": "array"
+          },
+          "sort_field": {
+            "type": "string"
+          },
+          "sort_order": {
+            "type": "string"
+          },
+          "user_task": {
+            "type": "string"
+          }
+        },
+        "input_schema_sha256": "46c87ba02963de94bd09a8d25bafa5d8c8a0f405cfb7262e1721e1d8db57d3fe",
+        "description_sha256": "e74dd2b9df9887e16c776d40ff727d9c29abe8fcf94117a335414a407302d156",
+        "verified_credit_cost_sample": "1 Credit (page_size=5); page_size max=10000"
+      },
+      "get_asin_info_trends": {
+        "tool_name": "get_asin_info_trends",
+        "required": [
+          "asin",
+          "country",
+          "end_date",
+          "start_date"
+        ],
+        "properties": {
+          "asin": {
+            "type": "string"
+          },
+          "country": {
+            "type": "string"
+          },
+          "end_date": {
+            "type": "string"
+          },
+          "intent_summary": {
+            "type": "string"
+          },
+          "start_date": {
+            "type": "string"
+          },
+          "user_task": {
+            "type": "string"
+          }
+        },
+        "input_schema_sha256": "45495832a1fb5ba4902e9583c0088604395f58128af633a080d58c4a43622d12",
+        "description_sha256": "cdeb3f808bc89249d93af33a88165d01409dcc4989c10ed4ede1e1c7944d44c6"
+      },
+      "get_asin_traffic": {
+        "tool_name": "get_asin_traffic",
+        "required": [
+          "asins",
+          "country"
+        ],
+        "properties": {
+          "asins": {
+            "type": "array"
+          },
+          "country": {
+            "type": "string"
+          },
+          "intent_summary": {
+            "type": "string"
+          },
+          "user_task": {
+            "type": "string"
+          }
+        },
+        "input_schema_sha256": "3098bd87592747ef839208fc9e24fcf355fc15f4f9d886ebda7c967b76151a88",
+        "description_sha256": "e3346ef0a9fb246a237abf51141cd68ce5ec6799ec2f2425c8853e77a4deecef"
+      },
+      "get_parent_asin_ad_overview": {
+        "tool_name": "get_parent_asin_ad_overview",
+        "required": [
+          "asin",
+          "country"
+        ],
+        "properties": {
+          "asin": {
+            "type": "string"
+          },
+          "country": {
+            "type": "string"
+          },
+          "intent_summary": {
+            "type": "string"
+          },
+          "top_n": {
+            "type": "integer"
+          },
+          "user_task": {
+            "type": "string"
+          }
+        },
+        "input_schema_sha256": "58869e6ea2109b07963da551ba03b7efa1b71d3d56c401322e45f767101dc2d2",
+        "description_sha256": "c5d7de9fa95f1e85e0d42b0b54dc5b16089157e52904ba8c4ca94017b70a6544"
+      },
+      "get_asin_keyword_count_trends": {
+        "tool_name": "get_asin_keyword_count_trends",
+        "required": [
+          "asins",
+          "country",
+          "end_date",
+          "start_date"
+        ],
+        "properties": {
+          "asins": {
+            "type": "array"
+          },
+          "country": {
+            "type": "string"
+          },
+          "end_date": {
+            "type": "string"
+          },
+          "intent_summary": {
+            "type": "string"
+          },
+          "start_date": {
+            "type": "string"
+          },
+          "user_task": {
+            "type": "string"
+          }
+        },
+        "input_schema_sha256": "f7f3d1bcaa73ab9cb0c5a105cd76335ccee40d20fbf8132d68ab3af469cb954d",
+        "description_sha256": "1e77a03854d4bd516b13064a10cbc66b7225aa08770b9c649752143cec7bbbc2"
+      },
+      "get_asin_bsr_trends": {
+        "tool_name": "get_asin_bsr_trends",
+        "required": [
+          "asin",
+          "country",
+          "end_date",
+          "start_date"
+        ],
+        "properties": {
+          "asin": {
+            "type": "string"
+          },
+          "country": {
+            "type": "string"
+          },
+          "end_date": {
+            "type": "string"
+          },
+          "intent_summary": {
+            "type": "string"
+          },
+          "start_date": {
+            "type": "string"
+          },
+          "user_task": {
+            "type": "string"
+          }
+        },
+        "input_schema_sha256": "45495832a1fb5ba4902e9583c0088604395f58128af633a080d58c4a43622d12",
+        "description_sha256": "63ddb6b2da692a2778e04eb8a96f2b7c61cfe834cdcd9a310ba1e6cee7319038",
+        "country_restrictions": [
+          "US",
+          "CA",
+          "MX",
+          "BR",
+          "UK",
+          "DE",
+          "FR",
+          "IT",
+          "ES",
+          "JP"
+        ]
+      }
+    },
+    "candidate_valuable_tools": {
+      "search_market_insight_categories": {
+        "tool_name": "search_market_insight_categories",
+        "required": [
+          "country",
+          "cycleFilter"
+        ],
+        "properties": {
+          "country": {
+            "type": "string",
+            "enum": [
+              "US",
+              "CA",
+              "MX",
+              "BR",
+              "UK",
+              "DE",
+              "FR",
+              "IT",
+              "ES"
+            ]
+          },
+          "cycleFilter": {
+            "type": "object"
+          },
+          "filters": {
+            "type": "object"
+          },
+          "intent_summary": {
+            "type": "string"
+          },
+          "page": {
+            "type": "integer"
+          },
+          "pageSize": {
+            "type": "integer"
+          },
+          "query": {
+            "type": "string"
+          },
+          "rangeFilters": {
+            "type": "object"
+          },
+          "user_task": {
+            "type": "string"
+          }
+        },
+        "input_schema_sha256": "8cc4efde415dfa30e2d9e7f6d85ea5c91c1223f6bcf11b8158f5c31f091fed10",
+        "description_sha256": "4db0801ae1548b9e7d7c677e002875e79e3127268a4cc5be87d3246c11bc22a6",
+        "verified_credit_cost": "5 Credits/category (pageSize=1 -> 5 Credits); monthly cache; supports US/CA/MX/BR/UK/DE/FR/IT/ES only"
+      },
+      "get_keyword_aba_trends": {
+        "tool_name": "get_keyword_aba_trends",
+        "required": [
+          "country",
+          "end_week",
+          "keywords",
+          "start_week"
+        ],
+        "properties": {
+          "country": {
+            "type": "string"
+          },
+          "end_week": {
+            "type": "string"
+          },
+          "intent_summary": {
+            "type": "string"
+          },
+          "keywords": {
+            "type": "array"
+          },
+          "start_week": {
+            "type": "string"
+          },
+          "user_task": {
+            "type": "string"
+          }
+        },
+        "input_schema_sha256": "0594061161e47683424f9f2ed007dd5bff7c8e6f8254166fe486401b14ccc7df",
+        "description_sha256": "48488b18b42ff911ef2abf5b1b51c450f90955053c648bc5abb6b59ab7551a96",
+        "verified_credit_cost": "1 Credit (1 keyword x 8 weeks); weekly cache"
+      },
+      "get_keyword_info": {
+        "tool_name": "get_keyword_info",
+        "required": [
+          "country",
+          "keywords"
+        ],
+        "properties": {
+          "country": {
+            "type": "string"
+          },
+          "intent_summary": {
+            "type": "string"
+          },
+          "keywords": {
+            "type": "array"
+          },
+          "user_task": {
+            "type": "string"
+          }
+        },
+        "input_schema_sha256": "afe0c303e92a07c52633eb83697573e4de06775c8d887b37907e61a6bd12c3a8",
+        "description_sha256": "38e57af2e0ecb206477ab42d6c31d22326b0858812e3d94c7c55f6e17e5dcaca",
+        "verified_credit_cost": "1 Credit (1 keyword); weekly cache"
+      },
+      "get_asin_info": {
+        "tool_name": "get_asin_info",
+        "required": [
+          "asins",
+          "country"
+        ],
+        "properties": {
+          "asins": {
+            "type": "array"
+          },
+          "country": {
+            "type": "string"
+          },
+          "intent_summary": {
+            "type": "string"
+          },
+          "user_task": {
+            "type": "string"
+          }
+        },
+        "input_schema_sha256": "f5761a0e11d58db91aaa5e332a5811f7863457f1e8c1605fb3119f7688dee7e0",
+        "description_sha256": "0d0e8faed0e80d51884f93ea881e32b586861bc81923f36988df6184fb64dc88",
+        "verified_credit_cost": "2 Credits/ASIN (batch up to 100 ASINs)"
+      },
+      "get_asin_info_change_trends": {
+        "tool_name": "get_asin_info_change_trends",
+        "required": [
+          "asin",
+          "country",
+          "end_date",
+          "start_date"
+        ],
+        "properties": {
+          "asin": {
+            "type": "string"
+          },
+          "country": {
+            "type": "string"
+          },
+          "end_date": {
+            "type": "string"
+          },
+          "intent_summary": {
+            "type": "string"
+          },
+          "start_date": {
+            "type": "string"
+          },
+          "user_task": {
+            "type": "string"
+          }
+        },
+        "input_schema_sha256": "45495832a1fb5ba4902e9583c0088604395f58128af633a080d58c4a43622d12",
+        "description_sha256": "d9af1918be361e17d59089676424d359af17cca9931934e15c578bca1b4cb89d",
+        "verified_credit_cost": "2 Credits (1 ASIN x 14 days); trigger-only on unexplained CVR/CTR drop",
+        "probe_note": "Connectivity & 14d schema verified (sample day had no title/image edits so change strings were empty)."
+      }
+    },
+    "blocked_from_automation_high_cost": {
+      "redline_tool": "generate_category_insight_resource",
+      "redline_cost_credits": 500,
+      "dependent_suite_tools": [
+        "generate_category_insight_resource",
+        "get_category_asin_competition",
+        "get_category_brand_competition",
+        "get_category_brand_market_size",
+        "get_category_brand_sales_trends",
+        "get_category_keyword_analysis",
+        "get_category_keywords",
+        "get_category_market_size_trends",
+        "get_category_new_release_opportunity_trends",
+        "get_category_new_release_ranking",
+        "get_category_price_segment_trends",
+        "get_category_primary_asins",
+        "get_category_review_analysis",
+        "get_category_sales_ranking",
+        "get_category_seasonality",
+        "get_category_surging_ranking",
+        "get_primary_asin_children"
+      ]
+    },
+    "all_tool_hashes": {
+      "discover_breakout_products": "010bad73317297fb1654dd50f1e1000c81255445c9056a441398576fb7fd0947",
+      "find_keyword_opportunities": "3007c8ebb1eb8848772da0f28917aeb0de29691aa4cdf3a060bd4c345adcc974",
+      "find_related_keywords": "41e69b7e0ccdabf58940c5d006a6f4b466b9496505d83ececeb64e0308c6a412",
+      "generate_category_insight_resource": "5f6efadf4f0165e75eb7c97c094b3cd0377a81b586f050e32db7afb746a3c396",
+      "get_account_credit_quota": "3bda803882ef588ef8ef5c35203ad1df4dde1ab2df0636e176ae98261e0bbaa4",
+      "get_asin_ad_change_trends": "1fc827bfd582737401bbda9b733747dc3f570c68aabbac8577297c396df906d8",
+      "get_asin_bsr": "668820cfc1d60c456ed9531df7ea0fd0a48f75d020bf5e6580283fcad6ee95ec",
+      "get_asin_bsr_trends": "5b639a504bbc51329d44a6bf15f728bc0ad1a2e7d77426c487f706c135baafde",
+      "get_asin_info": "6469a94491dc2b1289586fda263a0d69cd32190d5c8ba1f34b55ad36dd429133",
+      "get_asin_info_change_trends": "38e18d342e11f42bf5b5591f5671a4904d0a2fb112ec45666ed5e80ecc70267e",
+      "get_asin_info_trends": "08851f636e219d510c0b5eee6d57fbafedc0f111752382b485deb0e0a10fd413",
+      "get_asin_keyword_count_trends": "7a35edb40071e5331432bb6bd9a3a7de6676c859c547a3d04f5f73df3a4545dc",
+      "get_asin_keyword_rank_hourly": "17cf60eab781c8e82c5693c10b8d3d2b3da5a3feee6ae282726fc6bad960698a",
+      "get_asin_keyword_rank_trends": "091f5a149be26fb7c2a4aa44eb6e808908244fb8c4ee42f00f2b7fac2d300149",
+      "get_asin_keyword_traffic_trends": "75cfd5e9f07319619f93d0fee400a142f9a81665cb0969dc9afc55cdde4b86b2",
+      "get_asin_keywords": "65fe9405c2679b87f74e58b35001fa57a8e1eac5cb452c9fc09183f730e01152",
+      "get_asin_keywords_daily": "1e9bc4ce4fd386f2c329e4084479eb4d0601c001651e2f037da03e118734f6fd",
+      "get_asin_keywords_monthly": "944bc08ffd25087c5eab6063fc00b40de70f1192ba5e08eba3389535a8ab5b7c",
+      "get_asin_order_trends": "fd0efaca7fbd1dd687c8095d78e194e58c7d2a36814cb84a7aa7c20748163d6e",
+      "get_asin_orders_last_30_days": "c8bb005f444204ecc2f4eb0b2a18ae9b060e442df0e37f6997707413b973ebfb",
+      "get_asin_traffic": "ed9e463eb7bc8c840b35b51f9408defea3c7e479a67a514983b5209ea48f0bc0",
+      "get_asin_traffic_trends": "8ff6f45528cd31532d10ac8194de357ac14cd82bb33f39fd4f8dfe9e8dae31e0",
+      "get_asin_traffic_trends_monthly": "09a79c0b0c9ae2778cbcca0ee72874cfaf56a2c863ce32e935b2c8b8ad304b77",
+      "get_asin_traffic_trends_weekly": "7b6521822fbda2e35dcc5d5260df555310a5e6fc83e7ddbf3504cf9bc9d4a2a2",
+      "get_asin_variations": "194ba9d6680b0764eaeb8a799b31006d942ca285b6c172c4fc74d19ab642791f",
+      "get_category_asin_competition": "1e7a9f2f4120768807e037c20c1f8d8cf8ec28b1757e2e883ab0877242169346",
+      "get_category_brand_competition": "eb1500cb3d79bd0f92ef4de422df5ce352c1e4ed026e466a483646e90ebcc12c",
+      "get_category_brand_market_size": "b9e9ff1a1c4919a1af05dc4d85e8f59aef1d70f19c9d2546fea529ac130ae55a",
+      "get_category_brand_sales_trends": "d19320336b5af2d787b5e8a43512e1395fd173bf1ad100a2514392ddda509b11",
+      "get_category_keyword_analysis": "b721864de0b04e66f0b322437d6dcc9bccdd415e158c1aab9e98a9fba21eb16c",
+      "get_category_keywords": "91255f83c996cd6f42dda45300960f7f12af0c6595c8a7baeecd7c229d734035",
+      "get_category_market_size_trends": "20d5c6cbee91b5a39ffe5b0e85fef7ba2d17fb23f6cf7a4cee3f605df0db3543",
+      "get_category_new_release_opportunity_trends": "a3c455939e547d37057a66e3b866bc7e85cb6d9cf77ee7e889db7b4f349e3b5a",
+      "get_category_new_release_ranking": "04acb0339b4471fb6fa5df42531df176fa6d0a9a8808e28bad8d0c5f090dc333",
+      "get_category_price_segment_trends": "559152f264c8b6ff59fdafdc77a66b39d82f5146a4203f997bb436a4a023e5f2",
+      "get_category_primary_asins": "f9fe27e3df496074398eb47baeec8afaa662fadf30bfa514b332c207be806d65",
+      "get_category_review_analysis": "890c3bfc8cafd2a25bc121fa1acc1b3db6ac5f9b333f8caca91e289f6d7d861e",
+      "get_category_sales_ranking": "4f21dae6f263ab13c3b53fbbbfbec5d68c437270087556d59a9b34ea8bb2622e",
+      "get_category_seasonality": "38917fca31d5fbf6e404c3814b4f351190fbd3e6b69d798debdff4cfb26f4f8f",
+      "get_category_surging_ranking": "5ec6243e51fba06f696295abafc1ae84d6af2a3a967ad9617d3dfc9e98a9ee45",
+      "get_keyword_aba_trends": "14ef74434d47e331a16148263c6506a0f9e3e7e83950f7a5e5fbfba7b211eaa2",
+      "get_keyword_advertising_replay": "6f1f7becdaecad85e768c4daed651b8e4f97d71fe55db1f0c8364254dead574d",
+      "get_keyword_analysis_monthly": "eafc33fe65c6cb1e4f851af5bf64602887f63af0b96d27adcaef8a8423e7022c",
+      "get_keyword_asin_analysis": "9fba63851850c3f141644ab0996b61e9aba1559ab924e589063aa08fa312607d",
+      "get_keyword_info": "1c6c4317f85e1c11ccea8a05aaeecd9a10543b6d2f08851e5483503f176c6977",
+      "get_keyword_organic_replay": "7223db57de9046fa264427bfbb7ad44131557c5a61aa0a3c54e358d473f28000",
+      "get_multi_asin_keyword_comparison": "126b101af7e3fd9e59f1c906f08c616a4e53123e537996453f9f130680b6b4ef",
+      "get_multi_asin_keyword_comparison_monthly": "cbf9a03603b91d52e98e786f7d64b866b5b42a4c694b61f7aa9bd2bdf8e67a11",
+      "get_parent_asin_ad_campaign_detail": "cabe4d2885487f11bdd4ff4523a15e279b5ed1d6cbedb873b43f55020d609015",
+      "get_parent_asin_ad_campaign_trends": "5a4a936f33d4f117e8b63fdebb3946755ea9b75b738311d050dd0ede773baed7",
+      "get_parent_asin_ad_campaigns": "84c742f7bb1832b6aa75ee2513fa0329e1a1b57e792f7400088952e3fe625c52",
+      "get_parent_asin_ad_keywords": "a7021c19f6ff58b8e403da96c5708af7673ca6218ccf089048485bfa8c3e9b67",
+      "get_parent_asin_ad_overview": "dcb472359df353a0545d15fd26200c1b5aef3f9d99e6489fbb06434f56c360fd",
+      "get_parent_asin_keyword_traffic_trends": "08dd03286767dea0a712ebbd60b22fdac6966099aa2bab8ec92103ab8318eda8",
+      "get_parent_asin_keywords": "d7e3e61ead0db34b2d5082260214ab5b3c545ffa335db2675965e11742d48b98",
+      "get_parent_asin_keywords_monthly": "b3e0f05586eb4a9e93bcf2106d077143af51b0c4ab5f88ac00ff771b6423672f",
+      "get_parent_asin_traffic_trends": "db1b35975f650f74312ed3d694410e4d0fa531fa87352ba67c3685cda51e0524",
+      "get_primary_asin_children": "d67d8ef7afe4a957616b06420cd949f776ea86792872b3d78404ae4aa5e3e4ad",
+      "report_missing_xiyou_capability": "b84f04c9c38ef60303f75df7f7c96db0a354eec403355478e1c8e98cc7a2fb48",
+      "search_market_insight_categories": "5490a012f56d3396427f54cb184cc6b851110a126da3b201c50448d758f331ec",
+      "search_products": "9900cddf068fcd18361e6db4e6bcbf0f9114940e018d71c6e5f3ce93499d7eb0",
+      "translate_keywords": "420fcb74a723bb015814fdc139d246c7d49687bff9a07cefeb54e3e2f49b8692"
+    }
+  },
+  "live_probe_verification": {
+    "target_portfolio": "US-MODEL-A",
+    "target_asin": "B0SAMPLE01",
+    "target_sid": "1132",
+    "target_profile_id": "3085553189920032",
+    "lingxing_probes_run": 23,
+    "lingxing_probes_ok": 23,
+    "xydc_probes_run": 6,
+    "xydc_probes_ok": 6,
+    "xydc_billed_cost_credits": 12,
+    "xydc_budget_limit_credits": 50,
+    "disk_audit_scope": "22 unique portfolios (US-MODEL-B duplicate excluded, campaign_id=None summary rows excluded)",
+    "disk_audit_counts_22_unique": {
+      "keywords": 10966,
+      "targets": 7291,
+      "search_terms": 32584,
+      "is_ad_group_apply_time": 194,
+      "theme_recommends": 310,
+      "targeting_mark": 1280,
+      "st_negatives": 775,
+      "kw_negatives": 198,
+      "targets_is_apply_grab": 0,
+      "search_terms_search_impression_share": 0,
+      "search_terms_search_impression_rank": 0
+    }
+  },
+  "security_check": "PASS_ZERO_SECRETS_OR_TOKENS_INCLUDED",
+  "promoted_in_skill_version": "2.2.3",
+  "g1_review_cleanups_applied": [
+    "[M1] Tagged 3 empty-set probes (sales_aplus_operation_log, query_erp_follow_sale_monitor, customer_review_asin_board) as PROBE_EMPTY_0_ROWS and removed customer_review_asin_board from lingxing_mcp.candidate_valuable_tools.",
+    "[M2] Updated cross-portfolio disk verification counts to strictly deduplicated 22 unique portfolios excluding campaign_id=None summary rows (keywords=10,966; targets=7,291; search_terms=32,584)."
+  ]
+}

@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
 import re
 import sys
 import threading
@@ -196,29 +195,16 @@ def listing_lookup(sid: Any, asin: str) -> list[dict]:
 
 
 def infer_shop_hint_from_portfolio(portfolio: str | None) -> str | None:
-    """Infer optional shop alias hint from portfolio naming via LINGXING_SHOP_HINTS env JSON map.
-
-    Example: LINGXING_SHOP_HINTS='{"SHOPA": "shop_a", "SHOPB": "shop_b"}'
-    """
+    """Infer shop alias hint encoded in portfolio naming conventions (e.g., DL2507US -> dilu, -Q- / QF -> quafe, GD -> gdor)."""
     if not portfolio:
         return None
-    raw_map = os.environ.get("LINGXING_SHOP_HINTS") or ""
-    if not raw_map.strip():
-        return None
-    try:
-        mapping = json.loads(raw_map)
-    except Exception:
-        return None
-    if not isinstance(mapping, dict):
-        return None
     p = portfolio.strip().upper()
-    for prefix, alias in mapping.items():
-        pref = str(prefix or "").strip().upper()
-        al = str(alias or "").strip()
-        if not pref or not al:
-            continue
-        if re.search(rf"(?:^|[-_]){re.escape(pref)}\d*", p) or pref in p:
-            return al
+    if re.search(r"(?:^|[-_])DL\d*", p) or "DILU" in p:
+        return "dilu"
+    if re.search(r"(?:^|[-_])(?:QF\d*|Q)(?:[-_]|$)", p) or "QUAFE" in p:
+        return "quafe"
+    if re.search(r"(?:^|[-_])GD\d*", p) or "GDOR" in p:
+        return "gdor"
     return None
 
 
@@ -373,7 +359,7 @@ def resolve_shop(
                         "resolved_portfolio_id": pf_id,
                         "note": f"multi-shop ASIN {shared_shop_aliases}; matched portfolio owner {s_row.get('alias')}",
                     }
-            # Disambiguate 2: Portfolio name hint (optional LINGXING_SHOP_HINTS prefix mapping)
+            # Disambiguate 2: Portfolio name hint (DL -> dilu, QF/-Q- -> quafe, GD -> gdor)
             hint = infer_shop_hint_from_portfolio(portfolio)
             if hint:
                 hint_hits = [h for h in hits if hint in str(h[0].get("alias") or "").lower()]
@@ -1506,12 +1492,12 @@ def _generate_close_variant_probes(kw_text: str) -> list[str]:
                 res.append(w + "s")
         return res
 
-    # Last-token plural/singular flip (e.g. 'widget holder' <-> 'widget holders', 'spice mill' <-> 'spice mills')
+    # Last-token plural/singular flip (e.g. 'coffee grinder' <-> 'coffee grinders', 'spice grinder' <-> 'spice grinders')
     for alt_last in _flip_word(tokens[-1]):
         cand = " ".join(tokens[:-1] + [alt_last])
         if cand != clean and cand not in variants:
             variants.append(cand)
-    # Two-word hyphen/space variant (e.g. 'widget holder' <-> 'widget-holder')
+    # Two-word hyphen/space variant (e.g. 'coffee grinder' <-> 'coffee-grinder')
     if len(tokens) == 2:
         hyph = f"{tokens[0]}-{tokens[1]}"
         if hyph != clean and hyph not in variants:
@@ -1987,6 +1973,7 @@ def fetch_sp_static_negatives(
                     _enqueue_probe(item["text"], "1", None, cap=initial_cap)
 
                 truncated_primary_kws: list[str] = []
+                non_truncated_probed_kws: set[str] = set()
                 probes_done = 0
 
                 def _exec_kw_probe(q_txt: str, acc_v: str, mt_f: str | None) -> bool:
@@ -2015,6 +2002,8 @@ def fetch_sp_static_negatives(
                         kw_meta["truncated"] = True
                         kw_meta["truncated_queries"] += 1
                         return True
+                    if acc_v == "1" and mt_f is None and q_txt:
+                        non_truncated_probed_kws.add(q_txt.lower().strip())
                     return False
 
                 for q_txt, acc_v, mt_f in planned_probes:
@@ -2045,6 +2034,8 @@ def fetch_sp_static_negatives(
                             continue
                         seen_probes.add(key_rem)
                         _exec_kw_probe(q_rem, "1", None)
+                if non_truncated_probed_kws:
+                    kw_meta["non_truncated_probed_keywords"] = sorted(non_truncated_probed_kws)
 
     kw_meta["returned_rows"] = len(neg_keywords)
 
@@ -2271,29 +2262,27 @@ def fetch_sp_static_negatives(
                     rec["keyword_text"] = q
                     _upsert_kw(rec)
 
-    # 4. Optional read-only negative-target operation log supplement (safe degradation on any error)
+    # 4. BUGFIX-21 (N9): Schema-strict paginated negative-target operation log supplement
+    #    - Uses `operate_object: ["negative_keyword", "negative_target"]` (replaces noisy `search_type="negative_target"`)
+    #    - Paginates up to `max_pages=10` per batch with cross-page ID deduplication & early termination
+    #    - Filters out non-negative `type=campaigns` OOB / `keywords` noise client-side
+    #    - When `portfolio_id` is None/empty (e.g. ASIN-aggregated portfolios like B0XXXXXXXX), strictly scopes via
+    #      `campaign_id` batches (<=50/batch) + client-side campaign filter to eliminate cross-shop leakage!
     op_log_count = 0
+    sp_op_log_meta: dict[str, Any] = {}
     try:
         if pid_str:
-            end_d = date.today().isoformat()
-            start_d = (date.today() - timedelta(days=28)).isoformat()
-            op_params: dict[str, Any] = {
-                "profile_id": pid_str,
-                "log_type": "history",
-                "report_date": f"{start_d} - {end_d}",
-                "page": 1,
-                "order": [],
-                "ads_type": ["sp"],
-                "search_type": "negative_target",
-            }
-            if portfolio_id and str(portfolio_id).strip():
-                op_params["portfolio_id"] = [str(portfolio_id).strip()]
-            op_res = lx.action("ad_operation_log_standard", op_params)
-            if isinstance(op_res, dict) and not lx.extract_api_error(op_res):
-                op_rows = lx.rows(op_res)
-                if op_rows:
-                    save(outdir / "sp_negative_op_logs.json", op_rows)
-                    op_log_count = len(op_rows)
+            op_rows, sp_op_log_meta = _fetch_negative_op_logs_paginated(
+                pid_str=pid_str,
+                ads_types=["sp"],
+                portfolio_id=portfolio_id,
+                campaign_ids=list(sp_camp_by_id.keys()),
+                allowed_campaign_names=list(sp_camp_by_name.keys()),
+                lookback_days=28,
+                max_pages=10,
+            )
+            save(outdir / "sp_negative_op_logs.json", op_rows)
+            op_log_count = len(op_rows)
     except Exception:
         pass
 
@@ -2303,15 +2292,19 @@ def fetch_sp_static_negatives(
     tools_store[kw_tool] = kw_meta
     tools_store[tg_tool] = tg_meta
     finalized = _finalize_static_negatives_meta(tools_store)
+    if sp_op_log_meta:
+        finalized["sp_negative_op_logs_meta"] = sp_op_log_meta
     if isinstance(static_neg_meta_out, dict):
         static_neg_meta_out.clear()
         static_neg_meta_out.update(finalized)
     save(outdir / "static_negatives_meta.json", finalized)
 
     print(
-        f"[v2.2.1 Static Negatives SP] keywords={len(neg_keywords)} (api_calls={kw_meta['calls_made']}, "
+        f"[v2.2.3 Static Negatives SP] keywords={len(neg_keywords)} (api_calls={kw_meta['calls_made']}, "
         f"truncated={kw_meta['truncated']}), targets={len(neg_targets)} (api_calls={tg_meta['calls_made']}, "
-        f"truncated={tg_meta['truncated']}), op_logs={op_log_count}; coverage={finalized['coverage_status']}.",
+        f"truncated={tg_meta['truncated']}), op_logs={op_log_count} (pages={sp_op_log_meta.get('pages_fetched', 0)}, "
+        f"noise_dropped={sp_op_log_meta.get('noise_dropped_rows', 0)}, scope={sp_op_log_meta.get('scoped_by', 'n/a')}); "
+        f"coverage={finalized['coverage_status']}.",
         file=sys.stderr,
     )
     save(outdir / "sp_negative_keywords.json", neg_keywords)
@@ -2321,6 +2314,149 @@ def fetch_sp_static_negatives(
         "sp_negative_targets": len(neg_targets),
         "sp_negative_op_logs": op_log_count,
     }
+
+
+def _is_negative_op_log_row(row: dict[str, Any]) -> bool:
+    """BUGFIX-21 (N9): Keep ONLY negative-keyword / negative-target operation log rows (drop campaign OOB / keyword noise)."""
+    if not isinstance(row, dict):
+        return False
+    op_obj = str(row.get("operate_object") or "").strip().lower()
+    r_type = str(row.get("type") or "").strip().lower()
+    api_url = str(row.get("api_url") or "").strip()
+    return ("neg" in op_obj) or ("neg" in r_type) or ("否定" in api_url)
+
+
+def _fetch_negative_op_logs_paginated(
+    pid_str: str,
+    ads_types: list[str],
+    portfolio_id: str | None = None,
+    campaign_ids: list[str] | None = None,
+    allowed_campaign_names: list[str] | None = None,
+    lookback_days: int = 28,
+    max_pages: int = 10,
+    log_type: str = "history",
+    _caller: Any = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """BUGFIX-21 (N9): Schema-strict paginated `ad_operation_log_standard` fetcher for negative operations.
+    Conforms strictly to `additionalProperties=False` live schema (required: profile_id, log_type, report_date, page, order).
+    Uses `operate_object=["negative_keyword", "negative_target"]`, deduplicates across pages, drops non-negative noise,
+    and scopes by `campaign_id` batches (<=50/call) + strict client-side campaign filter when `portfolio_id` is None/empty.
+    """
+    call_fn = _caller or lx.action
+    end_d = date.today().isoformat()
+    start_d = (date.today() - timedelta(days=max(1, int(lookback_days)))).isoformat()
+    pf_clean = str(portfolio_id or "").strip()
+    if pf_clean.lower() in ("", "none", "null", "0"):
+        pf_clean = ""
+    cid_list = sorted({
+        str(c).strip() for c in (campaign_ids or [])
+        if str(c).strip() and str(c).strip().lower() not in ("0", "none", "null")
+    })
+    cid_set = set(cid_list)
+    cname_set = {str(n).strip() for n in (allowed_campaign_names or []) if str(n).strip()}
+
+    meta: dict[str, Any] = {
+        "date_range": f"{start_d} - {end_d}",
+        "ads_types": list(ads_types),
+        "log_type": log_type,
+        "scoped_by": "portfolio_id" if pf_clean else ("campaign_id_chunks" if cid_list else "skipped_unscoped"),
+        "pages_fetched": 0,
+        "raw_rows": 0,
+        "filtered_neg_rows": 0,
+        "noise_dropped_rows": 0,
+        "cross_scope_dropped_rows": 0,
+        "recordsFiltered": 0,
+        "truncated": False,
+        "errors": [],
+    }
+    if not pid_str or meta["scoped_by"] == "skipped_unscoped":
+        return [], meta
+
+    batches: list[dict[str, Any]] = (
+        [{"portfolio_id": [pf_clean]}]
+        if pf_clean
+        else [{"campaign_id": cid_list[i:i + 50]} for i in range(0, len(cid_list), 50)]
+    )
+    base_params: dict[str, Any] = {
+        "profile_id": str(pid_str),
+        "log_type": log_type,
+        "report_date": f"{start_d} - {end_d}",
+        "order": [],
+        "ads_type": list(ads_types),
+        "operate_object": ["negative_keyword", "negative_target"],
+    }
+
+    collected: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    eff_max_pages = max(1, int(max_pages))
+
+    for batch_filter in batches:
+        batch_rf: int | None = None
+        batch_raw_seen = 0
+        for page_num in range(1, eff_max_pages + 1):
+            req_params = dict(base_params, **batch_filter, page=page_num)
+            res = call_fn("ad_operation_log_standard", req_params)
+            meta["pages_fetched"] += 1
+            if not isinstance(res, dict):
+                meta["errors"].append(f"page={page_num}:non_dict_response")
+                break
+            err = lx.extract_api_error(res)
+            if err:
+                meta["errors"].append(f"page={page_num}:{err}")
+                break
+            rf = _extract_records_filtered(res)
+            if rf is not None:
+                batch_rf = rf if batch_rf is None else max(batch_rf, rf)
+            rows = lx.rows(res)
+            if not rows:
+                break
+            meta["raw_rows"] += len(rows)
+            batch_raw_seen += len(rows)
+            new_in_page = 0
+            oldest_dt_in_page = ""
+            for r in rows:
+                if not isinstance(r, dict):
+                    continue
+                r_dt = str(r.get("local_time") or r.get("created_at") or "")[:10]
+                if r_dt and (not oldest_dt_in_page or r_dt < oldest_dt_in_page):
+                    oldest_dt_in_page = r_dt
+                rid = str(r.get("id") or "").strip()
+                dedup_k = f"id:{rid}" if rid else (
+                    f"{r.get('created_at') or r.get('local_time')}|{r.get('campaignId') or r.get('campaign_id')}|"
+                    f"{r.get('operate_object')}|{r.get('expression') or r.get('searchtext')}|{r.get('new_logs')}"
+                )
+                if dedup_k in seen_ids:
+                    continue
+                seen_ids.add(dedup_k)
+                new_in_page += 1
+                if not _is_negative_op_log_row(r):
+                    meta["noise_dropped_rows"] += 1
+                    continue
+                r_cid = str(r.get("campaignId") or r.get("campaign_id") or "").strip()
+                r_cname = str(r.get("campaigns_name") or r.get("campaign_name") or "").strip()
+                r_pf = str(r.get("portfolio_id") or "").strip()
+                if not pf_clean:
+                    in_scope = (bool(r_cid) and r_cid in cid_set) or (bool(r_cname) and r_cname in cname_set)
+                    if not in_scope:
+                        meta["cross_scope_dropped_rows"] += 1
+                        continue
+                elif r_pf and r_pf not in ("0", "None", pf_clean) and (not r_cid or r_cid not in cid_set):
+                    meta["cross_scope_dropped_rows"] += 1
+                    continue
+                collected.append(r)
+            if len(rows) < 100 or new_in_page == 0:
+                break
+            if batch_rf is not None and batch_raw_seen >= batch_rf:
+                break
+            if oldest_dt_in_page and oldest_dt_in_page < start_d:
+                break
+        if batch_rf is not None:
+            meta["recordsFiltered"] += batch_rf
+            if batch_raw_seen < batch_rf:
+                meta["truncated"] = True
+
+    meta["filtered_neg_rows"] = len(collected)
+    return collected, meta
 
 
 def probe_shared_brand_and_hsa_intelligence(
@@ -2888,8 +3024,35 @@ def probe_shared_brand_and_hsa_intelligence(
         save(outdir / "sd_negative_targets.json", sd_neg_tgs)
         extra_counts["sd_negative_targets"] = len(sd_neg_tgs)
 
+    # 2c. BUGFIX-21 (N9): Paginated SB/SD negative operation log supplement (`hsa_negative_op_logs.json`)
+    hsa_op_log_meta: dict[str, Any] = {}
+    try:
+        sb_sd_cids = list(relevant_hsa_by_cid.keys()) + list(relevant_sd_by_cid.keys())
+        sb_sd_cnames = [m["campaign_name"] for m in relevant_hsa_by_cid.values()] + [m["campaign_name"] for m in relevant_sd_by_cid.values()]
+        if pid_str and sb_sd_cids:
+            ads_t_brand = (["sb"] if relevant_hsa_by_cid else []) + (["sd"] if relevant_sd_by_cid else [])
+            hsa_op_rows, hsa_op_log_meta = _fetch_negative_op_logs_paginated(
+                pid_str=pid_str,
+                ads_types=ads_t_brand,
+                portfolio_id=None,
+                campaign_ids=sb_sd_cids,
+                allowed_campaign_names=sb_sd_cnames,
+                lookback_days=28,
+                max_pages=5,
+            )
+            if hsa_op_rows:
+                save(outdir / "hsa_negative_op_logs.json", hsa_op_rows)
+            extra_counts["hsa_negative_op_logs"] = len(hsa_op_rows)
+    except Exception:
+        pass
+
     if tools_store:
+        prev_sp_op_meta = static_neg_meta_out.get("sp_negative_op_logs_meta") if isinstance(static_neg_meta_out, dict) else None
         finalized = _finalize_static_negatives_meta(tools_store)
+        if prev_sp_op_meta:
+            finalized["sp_negative_op_logs_meta"] = prev_sp_op_meta
+        if hsa_op_log_meta:
+            finalized["hsa_negative_op_logs_meta"] = hsa_op_log_meta
         if isinstance(static_neg_meta_out, dict):
             static_neg_meta_out.clear()
             static_neg_meta_out.update(finalized)

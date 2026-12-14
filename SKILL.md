@@ -2,8 +2,8 @@
 name: lingxing-ads-playbook
 description: 用领星 MCP (LingXing-MCP) + 西柚洞察 MCP (xydc-mcp) 按 ASIN+站点拉取 30d/14d/7d/3d 广告、真实四展位、财务毛利、库存、自然/广告双轨排名与竞品流量活数据，先定产品阶段与经营目标，再做产品匹配优先的 SP/SB/SBV/SD 深度诊断，输出 13 节广告调整手册（含 0.0 阶段目标卡）与零冲突批量表。用户给 ASIN+国家/站点、提到领星广告、广告组合、SP 优化、搜索词否定、基础竞价、位置溢价、分时、或输入 /lingxing-ads、/广告调整 时使用。不用于写 Listing 文案、选品，或没有活数据的空泛广告理论。
 metadata:
-  short-description: Stage-aware Lingxing + Xiyou Amazon ads audit and adjustment playbook (v2.2.2)
-  version: 2.2.2
+  short-description: Stage-aware Lingxing + Xiyou Amazon ads audit and adjustment playbook (v2.2.6)
+  version: 2.2.6
 ---
 
 # 领星广告调整手册 v2（阶段驱动 · 利润约束 · 自然排名导向）
@@ -231,8 +231,8 @@ TOS/PP/ROS 作用于整个活动内全部词。针对单个核心词的展位策
 ### 7.5 跨活动预算再分配与分时（`budget_reallocation.tsv`）
 
 - **预算再分配**：按 14d → 7d → 30d 边际效率排序，从 `ACOS > 目标 × 1.3` 且非 OOB 活动回收预算（`-25%~-30%`，保底 `$10`），向 OOB 且 `ACOS ≤ 目标` 的高效活动扩容（步长 `≤ +50%`）；遵守单杠杆、缩量防线与多品共享保护。
-- **分时 60 单样本门槛**：全组合近 30d 在跑广告订单 **≥ 60 单**（`daypart_min_orders_30d`）才输出分时调整策略；样本不足时跳过分时并在报告注明，避免噪声调价。
-- **分时良性豁免**：必须同时满足 `ord_7d > 0`、`acos_7d ≤ 目标 × 1.35` 且 `ΔCPC ≤ +25%` 才豁免降价；早竭防御（利用率 `≥ 80%`）稳早间保晚高峰，凌晨降幅 `≤ 35%` 守底价兼顾跨时区平权。
+- **分时 60 单样本门槛与单一真相源铁律（`v2.2.6`）**：全组合近 30d 在跑广告订单 **≥ 60 单**（`daypart_min_orders_30d`）才输出分时调整策略；所有时段区间统一精确写到 `:59`（如 `00:00-01:59`），`dayparting_analysis.tsv`、`bulk_adjustments.tsv` 与报告 `1.3`/`11` 节严格共享同一动态实盘口径（高峰 `+15%~+20%`、预算利用率 `≥ 80%` 时 `00:00-11:59` 降级 `+0%~+5%` 保午后/晚间高峰、流血 `-25%~-30%` / 缩量 `-15%~-20%`，凌晨降幅硬上限 `≤ 35%` 守底价兼顾跨时区平权）。领星接口仅返回已绑模板名称而不返回内部小时细则，**严禁脱离 24h 实盘数据笼统写“维持/沿用原模板”或照搬旧宽泛区间（如 `00:00-05:59`）**，须要求后台核对并将模板收敛至实盘区间、其余已转好过渡段恢复基准 `100%`。
+- **分时良性豁免**：必须同时满足 `ord_7d > 0`、`acos_7d ≤ 目标 × 1.35` 且 `ΔCPC ≤ +25%` 才豁免降价。
 
 ### 7.6 西柚双轨五阶矩阵（单杠杆合规版）
 
@@ -249,7 +249,7 @@ TOS/PP/ROS 作用于整个活动内全部词。针对单个核心词的展位策
 ### 7.7 搜索词、否定与两阶段移词
 
 - 意图分桶 + N-Gram 出血词根词组否定（TCPA/CVR 缩放阈值，P0 零冷静期，保护核心功能词根及非精准仓在投关键词词干/单复数）。
-- **单复数/标点近义精确否定防自锁铁律（P0 硬红线）**：亚马逊 Exact Match 与 Negative Exact Match 对**单复数（如 `widget holder` ↔ `widget holders`、`spice mill` ↔ `spices mill`）、连字符（`widget-holder`）、撇号/标点（`widget holder'`）及近义词形视为同一词组**；在同一活动/广告组内对在投关键词的单复数或标点近义搜索词添加 `Negative_Exact` 会直接**把该在投关键词的曝光锁死归零**！系统在生成端（Branch B/C/C-else、N-Gram）、继承端（§11.7b）与冲突仲裁端（`resolve_entity_action_conflicts`）全链路强制拦截自锁否定；同时 `audit_active_negatives` 反向体检若发现后台已存在同活动自锁否定，立即标记 `SELF_BLOCKING_NEGATIVE` 并输出 `Remove_Negative`（且禁止对自锁断流词误触发 `Probe_Bid_Recovery`）。
+- **单复数/标点近义精确否定防自锁铁律（P0 硬红线）**：亚马逊 Exact Match 与 Negative Exact Match 对**单复数（`coffee grinder` ↔ `coffee grinders`、`spice grinder` ↔ `spices grinder`、`seed grinder` ↔ `seeds grinder`）、连字符（`coffee-grinder`）、撇号/标点（`coffee grinder'`）及近义词形视为同一词组**；在同一活动/广告组内对在投关键词的单复数或标点近义搜索词添加 `Negative_Exact` 会直接**把该在投关键词的曝光锁死归零**！系统在生成端（Branch B/C/C-else、N-Gram）、继承端（§11.7b）与冲突仲裁端（`resolve_entity_action_conflicts`）全链路强制拦截自锁否定；同时 `audit_active_negatives` 反向体检若发现后台已存在同活动自锁否定，立即标记 `SELF_BLOCKING_NEGATIVE` 并输出 `Remove_Negative`（且禁止对自锁断流词误触发 `Probe_Bid_Recovery`）。
 - 两阶段移词软交接：第 1 阶段按倒推竞价入精准仓（已存在但暂停则 `Unpause_Keyword`），源仓保留 3~5 天软过渡；第 2 阶段仅限同广告类型（`SP → SP`，严禁跨类型将 SP 精准词否定写入 `SB/SBV/SD`）且仅限非精准活动（按实际关键词结构判定，而非仅看活动名称），精准仓出单稳态后再在源仓 `Negative_Exact`（`PEAK_DAY` 期间暂缓非 P0 常规隔离）。
 - 同步 SP/SB/SD 静态否定（`v2.2.1` 接入 5 个新接口 `ad_sp_negative_keyword_profile_list` / `ad_sp_negative_target_profile_list` / `ad_sb_negative_keyword_profile_list` / `ad_sb_negative_target_profile_list` / `ad_sd_negative_target_profile_list`，原 `ad_sp_negative_target_list` 与 `ad_hsa_negative_*` 保留 `DEPRECATED` 留档），融合 `search_terms.json` 与操作日志 100% 去重；严格区分**活动级否定**（`negative_level="活动层级"` / `ad_group_id="0"`，作用于该活动全部广告组）与**广告组级否定**（`negative_level="组层级"`，精准匹配同 `ad_group_id`），执行含 `SELF_BLOCKING_NEGATIVE` 的五态否定审计，并在 `meta.json["static_negatives_meta"]` 如实透传 `recordsFiltered` 与截断状态。
 
@@ -288,7 +288,7 @@ TOS/PP/ROS 作用于整个活动内全部词。针对单个核心词的展位策
    脚本自动向下兼容既有 `db/` 全部历史快照、台账、预期与实体记忆文件。
 4. **对账上期 → 阶段定标 → 作战表 → 全量诊断**：核验 `summary.txt`、`macro_scorecard.tsv`、`core_keyword_battlecard.tsv`、`budget_reallocation.tsv`、`brand_display_health.tsv`、`action_plan_details.tsv`、`next_cycle_queue.tsv`、`ledger_calibration.json` 与 `bulk_adjustments.tsv`。
 5. **成稿与三方对齐**：先定第 4 节总表，再把完全一致的数值逐字写入第 5 节与 `bulk_adjustments.tsv`；全部启用活动逐一覆盖。
-6. **强制硬门禁校验**：运行 §9.3 `validate_playbook_report.py` 直至 `[PASS]`，随后按 §9.1 在对话窗交付。
+6. **强制硬门禁校验并自动渲染 HTML 驾驶舱**：运行 §9.3 标准命令 `validate_playbook_report.py ... --strict-goal-card --render-html` 直至 `[PASS]` 并自动产出同名离线单文件 `.html`（默认 100% 全宽、聚焦第 5 章实操卡片、保留完整 13 章），随后按 §9.1 在对话窗同步交付 `.md` 与 `.html` 完整路径。
 
 ---
 
@@ -300,23 +300,24 @@ TOS/PP/ROS 作用于整个活动内全部词。针对单个核心词的展位策
 2. **3~5 个核心病灶**（数据 + 商业因果），直指利润黑洞或核心词自然位瓶颈。
 3. **按顺位行动指南**（每条写明实体 + 改前 → 改后纯美元值 + 理由 + 验证点/回滚条件）：P0 止血消雷 → P1 策略/溢价/预算再分配（注明单杠杆锁与多期 `planned_path`）→ P2 基础竞价与分时基准同步 → P3 收割/复活/盲区拓词 → **今日不碰清单** → **下期队列**（变更预算或单杠杆顺延项）。
 4. **2~3 天熔断巡检点 + 7 天目标卡验收线**（日均销额地板、自然单占比、TACOS、核心词目标 OR）。
-5. **交付物完整路径 + `validate_playbook_report.py` `[PASS]` 确认**。
+5. **交付物完整路径（须同时交付 `.md` 手册、同名 `.html` 交互式驾驶舱与批量表路径）+ `validate_playbook_report.py --strict-goal-card --render-html` `[PASS]` 与 `[HTML] Rendered` 确认**。
 
 ### 9.2 落盘 13 节手册（`## 0` ~ `## 12`，含必选 `### 0.0`，结构零删减）
 
 严格遵循 [references/report-template.md](references/report-template.md)：
 - 报告头 + **首屏复核速览卡**（含阶段模式、PEAK、TCPA、全局变更预算占用率）；
 - `## 0`（`0.0 阶段模式与本期目标卡`、`0.1`、`0.2`、`0.3`、`0.4`）→ `## 1`（`1.1`~`1.9.3`，含 `1.5` 核心词作战表）→ `## 2`（`2.1` 含预期/验证/回滚与 §10 校准率、`2.2`）→ `## 3`（含多期路径与红线）→ `## 4`（唯一真相总表）→ `## 5`（全活动逐一展开 + 预算再分配 + SB/SBV/SD 独立体检，四行卡片末行附 `验证：…；回滚：…`）→ `## 6` → `## 7` → `## 8` → `## 9` → `## 10` → `## 11`（含下期队列）→ `## 12`（全套带时间戳 TSV/JSON 索引）。
+- **配套离线 HTML 调价驾驶舱（v2.2.5 必交付）**：通过 §9.3 `validate_playbook_report.py --strict-goal-card --render-html` 校验 `[PASS]` 时自动调用 `scripts/render_html_report.py` 关联同时间戳 `bulk-adjustments.tsv` / `action-plan-details.tsv` / `macro-scorecard.json` 生成同名 `.html`（默认全屏宽 + 居中宽开关，规范见 [references/report-template.html](references/report-template.html)；严禁替代 13 节 `.md` 原稿及校验门禁）。
 
 ### 9.3 交付硬门禁（不参与动作裁决）
 
-- 第 4 节、第 5 节与 `bulk_adjustments.tsv` 三方 100% 一致；`bulk_adjustments.tsv` 严格 7 列、无制表符污染、竞价与预算为纯美元绝对值、零同实体冲突、零单杠杆违规、零超步长溢价跳变、零违禁正向词、**零自锁在投关键词的单复数/标点近义否定（`BULK_NEGATIVE_BLOCKS_ACTIVE_KEYWORD`）**。
-- 交付前必跑校验器直至返回码 `0`：
+- 第 4 节、第 5 节与 `bulk_adjustments.tsv` 三方 100% 一致；`bulk_adjustments.tsv` 严格 7 列、无制表符污染、竞价与预算为纯美元绝对值、零同实体冲突、零单杠杆违规、零超步长溢价跳变、零违禁正向词、**零自锁在投关键词的单复数/标点近义否定（`BULK_NEGATIVE_BLOCKS_ACTIVE_KEYWORD`）**、**零分时时段打架或未核实笼统“维持原模板”（`BULK_DAYPARTING_*` / `REPORT_DAYPARTING_*` / `REPORT_UNVERIFIED_LEGACY_TEMPLATE_KEEP`）**。
+- 交付前必跑标准校验与自动 HTML 渲染命令直至返回码 `0`（`[PASS]` 即自动产出同名 `.html`；不传 `--render-html` 时严格只读）：
   ```bash
   python ~/.gemini/config/skills/lingxing-ads-playbook/scripts/validate_playbook_report.py \
-      --report <手册路径> --analysis-dir <analysis目录> --bulk-tsv <批量表路径> [--rules <rules.json>]
+      --report <手册路径> --analysis-dir <analysis目录> --bulk-tsv <批量表路径> --strict-goal-card --render-html [--rules <rules.json>]
   ```
-  （审计历史 v1 旧报告时可附加 `--legacy-v1` 兼容不含 `0.0` 的旧版结构；新产出 v2.2+ 手册推荐附加 `--strict-goal-card` 强校验 `### 0.0` 非空销额熔断地板与日均贡献利润目标，默认模式输出兼容告警不破坏既有报告。）
+  （审计历史 v1 旧报告时可去掉 `--strict-goal-card --render-html` 并附加 `--legacy-v1` 保持只读兼容；新产出 v2.2.5+ 手册必带 `--strict-goal-card --render-html`，且对话窗须同步交付 `.md` 与 `.html` 完整路径。）
 - 所有输出写入组合 `outputs/`，文件名带 `YYYYMMDD-HHmmss`，禁止覆盖历史文件。
 
 ### 9.4 安全底线

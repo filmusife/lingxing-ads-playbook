@@ -3,7 +3,7 @@
 validate_playbook_report.py — Hard quality gate for Lingxing Ads Playbook reports & bulk TSVs.
 
 Usage:
-  python validate_playbook_report.py --report <playbook.md> [--analysis-dir <analysis_dir>] [--bulk-tsv <bulk_adjustments.tsv>] [--json]
+  python validate_playbook_report.py --report <playbook.md> [--analysis-dir <analysis_dir>] [--bulk-tsv <bulk_adjustments.tsv>] [--strict-goal-card] [--render-html] [--html-output <out.html>] [--json]
 
 Exit codes:
   0 — PASS (zero violations)
@@ -15,7 +15,9 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import os
 import re
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -850,6 +852,396 @@ def validate_bulk_tsv(
     return violations
 
 
+HOUR_RANGE_RE = re.compile(r"(?<!\d)(\d{1,2}):00\s*[-–~至]\s*(\d{1,2}):(59|00)(?!\d)")
+SINGLE_HOUR_RE = re.compile(r"(?<!\d)(\d{1,2}):00(?!\d)")
+DAYPARTING_THROTTLE_LINE_RE = re.compile(
+    r"(?:Dayparting_Throttle|Bleeding\s+Hours|Bid\s+Throttle|夜间限流|低谷限流|凌晨限流|分时限流|分时降权|降权控费|限流模板|低谷降权|低谷压低|压低凌晨|夜间低谷|限流|降权)",
+    re.IGNORECASE,
+)
+DAYPARTING_PEAK_CONTEXT_RE = re.compile(
+    r"(?:高峰|晚峰|早峰|黄金|加码|提价|溢价|断流|OOB|早竭|续航|放量|爆发|Peak|Boost|Budget_Pacing)",
+    re.IGNORECASE,
+)
+DAYPARTING_CONTRAST_EXEMPT_RE = re.compile(
+    r"(?:严禁|禁止|不得|不要|不可|不能|切勿|勿|而非|而不是|并非|旧模板|旧区间|原区间|已转好|明显转好|恢复基准|过渡时段|过渡段|概念分区|示例|仅作参考|非流血|误伤|视情况|如后续|若后续|备选|观察后)"
+)
+CLAUSE_DELIM_RE = re.compile(r"[。；;|，,\n]")
+LEGACY_TEMPLATE_KEEP_RE = re.compile(
+    r"(?:维持|沿用|保留|保持)(?:原|原有|现有)?分时模板|(?:维持|沿用)(?:原|原有)模板"
+)
+LEGACY_TEMPLATE_NEGATION_RE = re.compile(r"(?:严禁|禁止|不得|不要|不可|不能|切勿|勿|而非|而不是|并非|打破)")
+
+
+def _parse_hour_window_expr(text: str) -> set[int]:
+    """Extract set of hour integers (0..23) from range expressions ('00:00-01:59', '22:00-01:59', '00:00-05:00') or single hours ('00:00')."""
+    hours: set[int] = set()
+    if not text:
+        return hours
+    consumed_spans: list[tuple[int, int]] = []
+    for m in HOUR_RANGE_RE.finditer(text):
+        h1 = int(m.group(1))
+        h2 = int(m.group(2))
+        m2 = m.group(3)
+        if not (0 <= h1 <= 23 and 0 <= h2 <= 24):
+            continue
+        if h2 == 24 and m2 != "00":
+            continue
+        consumed_spans.append((m.start(), m.end()))
+        if m2 == "59":
+            if h1 <= h2:
+                hours.update(range(h1, h2 + 1))
+            else:
+                hours.update(range(h1, 24))
+                hours.update(range(0, h2 + 1))
+        else:
+            if h2 == 24:
+                hours.update(range(h1, 24))
+            elif h1 < h2:
+                hours.update(range(h1, h2))
+            elif h1 == h2:
+                hours.add(h1)
+            else:
+                hours.update(range(h1, 24))
+                hours.update(range(0, h2))
+
+    # Mask consumed spans before scanning standalone HH:00 tokens
+    chars = list(text)
+    for s_idx, e_idx in consumed_spans:
+        for pos in range(s_idx, e_idx):
+            chars[pos] = " "
+    rem = "".join(chars)
+    for m in SINGLE_HOUR_RE.finditer(rem):
+        h = int(m.group(1))
+        if 0 <= h <= 23:
+            hours.add(h)
+    return hours
+
+
+def _format_hour_ranges_val(hours: set[int] | list[int]) -> str:
+    uniq = sorted({int(h) for h in (hours or []) if 0 <= int(h) <= 23})
+    if not uniq:
+        return ""
+    ranges: list[str] = []
+    start = prev = uniq[0]
+    for h in uniq[1:]:
+        if h == prev + 1:
+            prev = h
+        else:
+            ranges.append(f"{start:02d}:00-{prev:02d}:59")
+            start = prev = h
+    ranges.append(f"{start:02d}:00-{prev:02d}:59")
+    return ", ".join(ranges)
+
+
+def _load_dayparting_analysis_truth(analysis_dir: Path | None) -> dict[str, Any] | None:
+    if not analysis_dir:
+        return None
+    dp_path = analysis_dir / "dayparting_analysis.tsv"
+    if not dp_path.exists():
+        return None
+    truth: dict[str, Any] = {
+        "path": dp_path,
+        "all_hours": set(),
+        "bleed_class_hours": set(),
+        "peak_class_hours": set(),
+        "steady_class_hours": set(),
+        "actionable_bleed_hours": set(),
+        "actionable_boost_hours": set(),
+        "actionable_pacing_hours": set(),
+        "gate_skipped": False,
+        "is_legacy_unreconciled": False,
+    }
+    try:
+        with dp_path.open("r", encoding="utf-8", errors="replace", newline="") as f:
+            reader = csv.DictReader(f, delimiter="\t")
+            for row in reader:
+                hw = str(row.get("hour_window") or "").strip()
+                cls = str(row.get("classification") or "").strip().upper()
+                rec = str(row.get("recommendation") or "").strip()
+                rec_low = rec.lower()
+                hrs = _parse_hour_window_expr(hw)
+                if not hrs:
+                    continue
+                truth["all_hours"].update(hrs)
+                if "+15%~+25%" in rec or "-20%~-30%" in rec:
+                    truth["is_legacy_unreconciled"] = True
+                if "skip dayparting" in rec_low:
+                    truth["gate_skipped"] = True
+                if cls == "BLEEDING_OFFPEAK_HOUR":
+                    truth["bleed_class_hours"].update(hrs)
+                    if "throttle" in rec_low and "skip" not in rec_low and "paused" not in rec_low:
+                        truth["actionable_bleed_hours"].update(hrs)
+                elif cls == "PEAK_GOLDEN_HOUR":
+                    truth["peak_class_hours"].update(hrs)
+                    if ("neutral hold" in rec_low or "+0%" in rec_low or "pacing" in rec_low) and "skip" not in rec_low:
+                        truth["actionable_pacing_hours"].update(hrs)
+                    elif ("+15%" in rec_low or "boost" in rec_low) and "skip" not in rec_low and "frozen" not in rec_low:
+                        truth["actionable_boost_hours"].update(hrs)
+                elif cls == "STEADY_TRANSITION_HOUR":
+                    truth["steady_class_hours"].update(hrs)
+    except Exception:
+        return None
+    return truth if truth["all_hours"] else None
+
+
+def validate_dayparting_consistency(
+    report_path: Path | None,
+    non_fenced_report_text: str,
+    bulk_path: Path | None,
+    analysis_dir: Path | None,
+    *,
+    legacy_v1: bool = False,
+) -> list[dict[str, Any]]:
+    """Enforce single-source-of-truth dayparting consistency across dayparting_analysis.tsv, bulk_adjustments.tsv, and report."""
+    violations: list[dict[str, Any]] = []
+    dp_truth = _load_dayparting_analysis_truth(analysis_dir)
+
+    bulk_throttle_rows: list[tuple[int, str, set[int], str, str]] = []
+    bulk_boost_rows: list[tuple[int, str, set[int], str, str]] = []
+    bulk_pacing_rows: list[tuple[int, str, set[int], str, str]] = []
+
+    if bulk_path and bulk_path.exists():
+        raw_lines = bulk_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        for idx, raw_line in enumerate(raw_lines, 1):
+            if idx == 1 or not raw_line.strip():
+                continue
+            cols = raw_line.split("\t")
+            if len(cols) != 7:
+                continue
+            act, _camp, ent, _mt, _cur, rec, _rsn = [c.strip() for c in cols]
+            if act not in ("Dayparting_Throttle", "Dayparting_Boost", "Dayparting_Budget_Pacing"):
+                continue
+            hrs = _parse_hour_window_expr(ent)
+            entry = (idx, ent, hrs, rec, raw_line)
+            if act == "Dayparting_Throttle":
+                bulk_throttle_rows.append(entry)
+            elif act == "Dayparting_Boost":
+                bulk_boost_rows.append(entry)
+            else:
+                bulk_pacing_rows.append(entry)
+
+    bulk_throttle_hrs = set().union(*(r[2] for r in bulk_throttle_rows)) if bulk_throttle_rows else set()
+    bulk_boost_hrs = set().union(*(r[2] for r in bulk_boost_rows)) if bulk_boost_rows else set()
+    bulk_pacing_hrs = set().union(*(r[2] for r in bulk_pacing_rows)) if bulk_pacing_rows else set()
+    all_bulk_dp_rows = bulk_throttle_rows + bulk_boost_rows + bulk_pacing_rows
+
+    # 1. Internal overlap conflicts inside bulk_adjustments.tsv
+    if bulk_path and all_bulk_dp_rows:
+        overlap_tb = bulk_throttle_hrs & (bulk_boost_hrs | bulk_pacing_hrs)
+        if overlap_tb:
+            violations.append(
+                make_violation(
+                    bulk_path,
+                    bulk_throttle_rows[0][0],
+                    "BULK_DAYPARTING_OVERLAP_CONFLICT",
+                    f"批量表分时指令存在同小时互相矛盾：[{_format_hour_ranges_val(overlap_tb)}] 同时出现在降权 (Dayparting_Throttle) 与高峰加码/控节奏行中",
+                    bulk_throttle_rows[0][4],
+                )
+            )
+        overlap_bp = bulk_boost_hrs & bulk_pacing_hrs
+        if overlap_bp:
+            violations.append(
+                make_violation(
+                    bulk_path,
+                    bulk_boost_rows[0][0],
+                    "BULK_DAYPARTING_OVERLAP_CONFLICT",
+                    f"批量表分时指令存在同小时互相矛盾：[{_format_hour_ranges_val(overlap_bp)}] 同时出现在加码 (Dayparting_Boost) 与平价续航 (Dayparting_Budget_Pacing) 中",
+                    bulk_boost_rows[0][4],
+                )
+            )
+
+    # 2. Cross-check bulk_adjustments.tsv against dayparting_analysis.tsv single source of truth
+    if dp_truth and bulk_path and not legacy_v1:
+        if dp_truth["gate_skipped"] and all_bulk_dp_rows:
+            violations.append(
+                make_violation(
+                    bulk_path,
+                    all_bulk_dp_rows[0][0],
+                    "BULK_DAYPARTING_GATE_VIOLATION",
+                    "dayparting_analysis.tsv 已标记未达 60 单分时样本门槛 (Skip dayparting)，但 bulk_adjustments.tsv 仍输出了分时调价行",
+                    all_bulk_dp_rows[0][4],
+                )
+            )
+        else:
+            # Check throttle hours never swallow STEADY/PEAK hours (e.g., 00:00-05:59 when 02:00-05:59 are steady)
+            extra_throttle = bulk_throttle_hrs - dp_truth["bleed_class_hours"]
+            if extra_throttle and bulk_throttle_rows:
+                violations.append(
+                    make_violation(
+                        bulk_path,
+                        bulk_throttle_rows[0][0],
+                        "BULK_DAYPARTING_VS_ANALYSIS_MISMATCH",
+                        f"Dayparting_Throttle 限流区间 [{_format_hour_ranges_val(bulk_throttle_hrs)}] 包含 dayparting_analysis.tsv 中的非流血/已转好时段 [{_format_hour_ranges_val(extra_throttle)}]（实盘流血区间应为 [{_format_hour_ranges_val(dp_truth['actionable_bleed_hours'])}]）",
+                        bulk_throttle_rows[0][4],
+                    )
+                )
+            elif not dp_truth["is_legacy_unreconciled"] and bulk_throttle_hrs != dp_truth["actionable_bleed_hours"]:
+                ln_t = bulk_throttle_rows[0][0] if bulk_throttle_rows else 1
+                snip_t = bulk_throttle_rows[0][4] if bulk_throttle_rows else ""
+                violations.append(
+                    make_violation(
+                        bulk_path,
+                        ln_t,
+                        "BULK_DAYPARTING_VS_ANALYSIS_MISMATCH",
+                        f"Dayparting_Throttle 区间 [{_format_hour_ranges_val(bulk_throttle_hrs) or '无'}] 与 dayparting_analysis.tsv 实盘流血降权区间 [{_format_hour_ranges_val(dp_truth['actionable_bleed_hours']) or '无'}] 不一致",
+                        snip_t,
+                    )
+                )
+
+            extra_boost = bulk_boost_hrs - dp_truth["peak_class_hours"]
+            if extra_boost and bulk_boost_rows:
+                violations.append(
+                    make_violation(
+                        bulk_path,
+                        bulk_boost_rows[0][0],
+                        "BULK_DAYPARTING_VS_ANALYSIS_MISMATCH",
+                        f"Dayparting_Boost 加码区间 [{_format_hour_ranges_val(bulk_boost_hrs)}] 包含非高峰时段 [{_format_hour_ranges_val(extra_boost)}]",
+                        bulk_boost_rows[0][4],
+                    )
+                )
+            elif not dp_truth["is_legacy_unreconciled"] and bulk_boost_hrs != dp_truth["actionable_boost_hours"]:
+                ln_b = bulk_boost_rows[0][0] if bulk_boost_rows else 1
+                snip_b = bulk_boost_rows[0][4] if bulk_boost_rows else ""
+                violations.append(
+                    make_violation(
+                        bulk_path,
+                        ln_b,
+                        "BULK_DAYPARTING_VS_ANALYSIS_MISMATCH",
+                        f"Dayparting_Boost 区间 [{_format_hour_ranges_val(bulk_boost_hrs) or '无'}] 与 dayparting_analysis.tsv 实盘加码区间 [{_format_hour_ranges_val(dp_truth['actionable_boost_hours']) or '无'}] 不一致",
+                        snip_b,
+                    )
+                )
+
+            extra_pacing = bulk_pacing_hrs - dp_truth["peak_class_hours"]
+            if extra_pacing and bulk_pacing_rows:
+                violations.append(
+                    make_violation(
+                        bulk_path,
+                        bulk_pacing_rows[0][0],
+                        "BULK_DAYPARTING_VS_ANALYSIS_MISMATCH",
+                        f"Dayparting_Budget_Pacing 控节奏区间 [{_format_hour_ranges_val(bulk_pacing_hrs)}] 包含非高峰时段 [{_format_hour_ranges_val(extra_pacing)}]",
+                        bulk_pacing_rows[0][4],
+                    )
+                )
+            elif not dp_truth["is_legacy_unreconciled"] and bulk_pacing_hrs != dp_truth["actionable_pacing_hours"]:
+                ln_p = bulk_pacing_rows[0][0] if bulk_pacing_rows else 1
+                snip_p = bulk_pacing_rows[0][4] if bulk_pacing_rows else ""
+                violations.append(
+                    make_violation(
+                        bulk_path,
+                        ln_p,
+                        "BULK_DAYPARTING_VS_ANALYSIS_MISMATCH",
+                        f"Dayparting_Budget_Pacing 区间 [{_format_hour_ranges_val(bulk_pacing_hrs) or '无'}] 与 dayparting_analysis.tsv 实盘早竭防御区间 [{_format_hour_ranges_val(dp_truth['actionable_pacing_hours']) or '无'}] 不一致",
+                        snip_p,
+                    )
+                )
+
+    # 3. Cross-check Markdown report text against canonical bulk/analysis dayparting windows
+    if report_path and report_path.exists() and not legacy_v1:
+        expected_bleed_hrs = (
+            dp_truth["actionable_bleed_hours"]
+            if (dp_truth and not dp_truth["is_legacy_unreconciled"])
+            else bulk_throttle_hrs
+        )
+
+        # 3a. Verify canonical closed HH:00-HH:59 windows from bulk_adjustments.tsv appear in report text
+        for act_label, rows_grp in (
+            ("Dayparting_Throttle", bulk_throttle_rows),
+            ("Dayparting_Boost", bulk_boost_rows),
+            ("Dayparting_Budget_Pacing", bulk_pacing_rows),
+        ):
+            for _ln, ent, _hrs, _rec, raw_ln in rows_grp:
+                for m_win in re.finditer(r"(\d{2}:00)-(\d{2}:59)", ent):
+                    w_start, w_end = m_win.group(1), m_win.group(2)
+                    win_pat = re.compile(rf"{re.escape(w_start)}\s*[-–~至]\s*{re.escape(w_end)}")
+                    if not win_pat.search(non_fenced_report_text):
+                        violations.append(
+                            make_violation(
+                                report_path,
+                                1,
+                                "REPORT_MISSING_DAYPARTING_WINDOW",
+                                f"批量表 {act_label} 的实盘标准时段 '{w_start}-{w_end}' 未出现在报告正文中（请统一使用精确到 :59 的闭区间并与批量表 100% 一致）",
+                                raw_ln,
+                            )
+                        )
+
+        # 3b. Scan non-fenced report lines for unverified "维持原模板" or conflicting multi-hour throttle ranges
+        if expected_bleed_hrs or all_bulk_dp_rows:
+            rep_lines = report_path.read_text(encoding="utf-8", errors="replace").splitlines()
+            in_fence = False
+            fence_char = ""
+            fence_len = 0
+            for idx_r, raw_r in enumerate(rep_lines, 1):
+                m_f = FENCE_OPEN_RE.match(raw_r)
+                if m_f:
+                    mk = m_f.group(1)
+                    rest_f = m_f.group(2).strip()
+                    if not in_fence:
+                        in_fence = True
+                        fence_char = mk[0]
+                        fence_len = len(mk)
+                    elif mk[0] == fence_char and len(mk) >= fence_len and not rest_f:
+                        in_fence = False
+                        fence_char = ""
+                        fence_len = 0
+                    continue
+                if in_fence:
+                    continue
+
+                # Block uncritical "维持原模板 / 沿用原分时模板" when active dayparting throttle exists
+                if expected_bleed_hrs and LEGACY_TEMPLATE_KEEP_RE.search(raw_r) and not LEGACY_TEMPLATE_NEGATION_RE.search(raw_r):
+                    violations.append(
+                        make_violation(
+                            report_path,
+                            idx_r,
+                            "REPORT_UNVERIFIED_LEGACY_TEMPLATE_KEEP",
+                            f"检测到笼统“维持/沿用原模板”表述（领星接口仅返回模板名、不含内部小时细则，严禁脱离 24h 实盘数据直接维持原模板，须要求后台按实盘区间 [{_format_hour_ranges_val(expected_bleed_hrs)}] 核对收敛）",
+                            raw_r,
+                        )
+                    )
+
+                # Block multi-hour throttle directives that swallow non-bleeding/recovered hours (e.g. 00:00-05:59 vs 00:00-01:59)
+                if expected_bleed_hrs and DAYPARTING_THROTTLE_LINE_RE.search(raw_r):
+                    is_explicit_throttle_row = bool(
+                        re.search(r"(?:Dayparting_Throttle|Bleeding\s+Hours|Bid\s+Throttle)", raw_r, re.IGNORECASE)
+                    )
+                    for m_hr in HOUR_RANGE_RE.finditer(raw_r):
+                        rng_txt = m_hr.group(0)
+                        r_hrs = _parse_hour_window_expr(rng_txt)
+                        if len(r_hrs) <= 1:
+                            continue
+                        # Inspect immediate clause around the matched time range to avoid blaming peak/OOB mentions on the same line
+                        c_start = 0
+                        for m_d in CLAUSE_DELIM_RE.finditer(raw_r, 0, m_hr.start()):
+                            c_start = m_d.end()
+                        m_d_end = CLAUSE_DELIM_RE.search(raw_r, m_hr.end())
+                        c_end = m_d_end.start() if m_d_end else len(raw_r)
+                        clause_txt = raw_r[c_start:c_end]
+                        if DAYPARTING_CONTRAST_EXEMPT_RE.search(clause_txt) or DAYPARTING_PEAK_CONTEXT_RE.search(clause_txt):
+                            continue
+                        if not is_explicit_throttle_row and not DAYPARTING_THROTTLE_LINE_RE.search(clause_txt):
+                            continue
+                        non_bleed_overlap = r_hrs - expected_bleed_hrs
+                        if dp_truth:
+                            confirmed_non_bleed = non_bleed_overlap & (
+                                dp_truth["steady_class_hours"] | dp_truth["peak_class_hours"]
+                            )
+                        else:
+                            confirmed_non_bleed = non_bleed_overlap
+                        if confirmed_non_bleed:
+                            violations.append(
+                                make_violation(
+                                    report_path,
+                                    idx_r,
+                                    "REPORT_DAYPARTING_THROTTLE_CONFLICT",
+                                    f"报告分时限流/降权时段 '{rng_txt}' 包含了实盘非流血/已转好时段 [{_format_hour_ranges_val(confirmed_non_bleed)}]，与实盘流血区间 [{_format_hour_ranges_val(expected_bleed_hrs)}] 口径打架",
+                                    raw_r,
+                                )
+                            )
+
+    return violations
+
+
 def validate_three_way_consistency(
     report_path: Path,
     non_fenced_report_text: str,
@@ -878,8 +1270,8 @@ def validate_three_way_consistency(
                 continue
             all_camps.append((row_idx, c_name, c_state))
 
-    # Mask longer campaign names first so shorter campaign names (e.g. "*-widget holder" vs
-    # "*-widget holder pro" or "*-手动-广泛" vs "*-手动-广泛-出单词") cannot falsely match
+    # Mask longer campaign names first so shorter campaign names (e.g. "*-coffee grinder" vs
+    # "*-coffee grinder electric" or "*-手动-广泛" vs "*-手动-广泛-出单词") cannot falsely match
     # substrings inside longer campaign names!
     working_text = non_fenced_report_text
     camps_sorted_by_len = sorted(all_camps, key=lambda x: len(x[1]), reverse=True)
@@ -943,6 +1335,16 @@ def main(argv: list[str] | None = None) -> int:
         "--strict-goal-card",
         action="store_true",
         help="Promote missing ### 0.0 sales floor / profit target from WARN to hard FAIL violation",
+    )
+    parser.add_argument(
+        "--render-html",
+        action="store_true",
+        help="When validation passes (0 violations), render companion offline .html cockpit via render_html_report.py",
+    )
+    parser.add_argument(
+        "--html-output",
+        default=None,
+        help="Optional output .html path when --render-html is enabled (default: same stem as --report with .html)",
     )
     parser.add_argument(
         "--json",
@@ -1019,6 +1421,17 @@ def main(argv: list[str] | None = None) -> int:
                 validate_three_way_consistency(report_path, non_fenced_text, analysis_dir)
             )
 
+    if (bulk_path is not None and bulk_path.exists()) or (analysis_dir is not None and analysis_dir.exists()):
+        all_violations.extend(
+            validate_dayparting_consistency(
+                report_path=report_path if report_path.exists() else None,
+                non_fenced_report_text=non_fenced_text,
+                bulk_path=bulk_path if (bulk_path is not None and bulk_path.exists()) else None,
+                analysis_dir=analysis_dir if (analysis_dir is not None and analysis_dir.exists()) else None,
+                legacy_v1=args.legacy_v1,
+            )
+        )
+
     passed = len(all_violations) == 0
     result = {
         "passed": passed,
@@ -1031,6 +1444,48 @@ def main(argv: list[str] | None = None) -> int:
         "warning_count": len(all_warnings),
         "warnings": all_warnings,
     }
+
+    html_rendered = False
+    html_output_path: Path | None = None
+    html_error: str | None = None
+    if args.render_html:
+        if passed:
+            renderer_script = Path(__file__).resolve().parent / "render_html_report.py"
+            html_output_path = (
+                Path(args.html_output).resolve()
+                if args.html_output
+                else report_path.resolve().with_suffix(".html")
+            )
+            if not renderer_script.exists():
+                html_error = f"render_html_report.py not found next to validator: {renderer_script}"
+            else:
+                cmd = [sys.executable, str(renderer_script), "--report", str(report_path)]
+                if bulk_path is not None and bulk_path.exists():
+                    cmd.extend(["--bulk-tsv", str(bulk_path)])
+                if args.html_output:
+                    cmd.extend(["--output", str(html_output_path)])
+                env = dict(os.environ)
+                env["PYTHONIOENCODING"] = "utf-8"
+                proc = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=env,
+                )
+                if proc.returncode == 0 and html_output_path.exists():
+                    html_rendered = True
+                else:
+                    detail = (proc.stderr or proc.stdout or "").strip()
+                    html_error = f"renderer exited rc={proc.returncode}" + (f": {detail}" if detail else "")
+            result["html_rendered"] = html_rendered
+            result["html_output"] = str(html_output_path) if html_rendered else None
+            if html_error:
+                result["html_error"] = html_error
+        else:
+            result["html_rendered"] = False
+            result["html_skipped_reason"] = "validation_failed"
 
     if args.as_json:
         print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -1045,6 +1500,11 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[PASS] Playbook report validation succeeded with 0 violations{warn_s} ({', '.join(checked)}).")
             for w in all_warnings:
                 print(f"  - [WARN:{w['rule']}] {w['file']}:{w['line']} — {w['message']}")
+            if args.render_html:
+                if html_rendered and html_output_path is not None:
+                    print(f"[HTML] Rendered: {html_output_path}")
+                else:
+                    print(f"[HTML] Render failed: {html_error}", file=sys.stderr)
         else:
             print(f"[FAIL] Playbook report validation failed with {len(all_violations)} violation(s):")
             for v in all_violations:
@@ -1052,8 +1512,14 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"  - [{v['rule']}] {loc} — {v['message']}")
                 if v.get("snippet"):
                     print(f"      > {v['snippet']}")
+            if args.render_html:
+                print("[HTML] Skipped rendering because report validation failed (fix violations first).")
 
-    return 0 if passed else 1
+    if not passed:
+        return 1
+    if args.render_html and not html_rendered:
+        return 2
+    return 0
 
 
 if __name__ == "__main__":

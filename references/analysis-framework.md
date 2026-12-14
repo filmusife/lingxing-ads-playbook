@@ -247,7 +247,7 @@
 
 ### 11.1 否定词的底层机制与不可逆风险
 - **广告匹配的永久切断**：在广告活动/广告组层级添加否定词后，亚马逊广告算法会立即**永久阻断**该广告单元对该搜索词的竞价匹配。
-- **单复数与标点近义自锁红线（Amazon Exact / Negative Exact 等价机制）**：亚马逊 Sponsored Products 对 Exact Match 与 Negative Exact Match 均启用形态归一化——**单复数（如 `widget holder` ↔ `widget holders`、`spice mill` ↔ `spices mill`）、连字符（`widget-holder`）、撇号/标点（`widget holder'`）均被视为同一词组**。在包含启用关键词 `widget holder [exact]` 的同一活动/广告组内添加 `Negative_Exact: widget holders`（或对 `Example Maker` 的广泛仓添加 `Negative_Phrase: makers`），会直接**把在投核心关键词的曝光锁死归零**！
+- **单复数与标点近义自锁红线（Amazon Exact / Negative Exact 等价机制）**：亚马逊 Sponsored Products 对 Exact Match 与 Negative Exact Match 均启用形态归一化——**单复数（如 `coffee grinder` ↔ `coffee grinders`、`spice grinder` ↔ `spices grinder`、`seed grinder` ↔ `seeds grinder`）、连字符（`coffee-grinder`）、撇号/标点（`coffee grinder'`）均被视为同一词组**。在包含启用关键词 `coffee grinder [exact]` 的同一活动/广告组内添加 `Negative_Exact: coffee grinders`（或对 `Baby Food Maker` 的广泛仓添加 `Negative_Phrase: makers`），会直接**把在投核心关键词的曝光锁死归零**！
   - **全链路代码硬保护（v2.1 `BUGFIX-1`）**：`v2_policy.py` 提供统一形态归一化引擎（`singularize_token` / `normalize_close_variant` / `is_exact_close_variant_collision` / `is_phrase_negative_blocking_kw`）；`analyze_ads_bundle.py` 在搜索词生成（Branch B/C/C-else，含活动结构化纯精准仓识别与 `match_type == exact` 拦截）、N-Gram 词组否定保护、§11.7b 记忆继承销账、`resolve_entity_action_conflicts` 终审仲裁全面拦截自锁否定；`audit_active_negatives` 反向体检发现后台已有同活动自锁否定时标记 `SELF_BLOCKING_NEGATIVE` 并输出 `Remove_Negative`；`validate_playbook_report.py` 在交付硬门禁执行 `BULK_NEGATIVE_BLOCKS_ACTIVE_KEYWORD` 一票否决。
 - **流量彻底消失**：该词从此在该广告活动中绝迹。如果广泛/自动仓被词组否定（Negative Phrase），则包含该词根衍生出的数以百计的长尾词也将全部被阻断。
 - **自然搜索连带伤害**：亚马逊的飞轮效应依赖“广告出单 -> 增加关键词出单频次与销售速度 -> 提升自然搜索排位（BSR）”。若将核心品类大词或强相关词盲目否定，会导致广告不再喂养该词的转化权重，连带拉低自然位和小类排名！
@@ -258,7 +258,7 @@
 | 判别维度 | 表现特征 | 根本原因剖析 | 决策动作 |
 |---|---|---|---|
 | **1. 物理与功能矛盾 (IS NOT)** | `burr`、`cordless`、`manual`、`220v`、`espresso machine`、`weed` | 买家期望与产品客观物理属性完全冲突。转化差是必然的，偶尔误买也会招致差评与退货。 | **永久硬否定 (Permanent Hard Negative)**：精准/词组否定，绝不手软。 |
-| **2. 核心主粮与强相关 (IS / BSR)** | `widget holder pro`、`spice mill`、`holder for kitchen` | 产品主粮词，ABA 排名极高。前期表现差多是**竞价过高、落入低效 ROS/PP 位、或处于蓄水期**。 | **严禁全仓否定！** 按第 29 节保本柔性阶梯下调基础竞价（严守硬底价保护）、削减低效 PP 溢价、或按科学倒推竞价移入独立精准仓低价收割。 |
+| **2. 核心主粮与强相关 (IS / BSR)** | `coffee grinder electric`、`spice grinder`、`grinder for kitchen` | 产品主粮词，ABA 排名极高。前期表现差多是**竞价过高、落入低效 ROS/PP 位、或处于蓄水期**。 | **严禁全仓否定！** 按第 29 节保本柔性阶梯下调基础竞价（严守硬底价保护）、削减低效 PP 溢价、或按科学倒推竞价移入独立精准仓低价收割。 |
 | **3. 临近需求与季节性 (Adjacent)** | `kitchen appliances`、`christmas coffee gift`、`espresso grinder` | 淡季非刚需，或当时 Review 较少。在 Q4 假日季或大促期可能爆发转化。 | **软性抑制 (Soft Suppression)**：降低出价或暂停 7-14 天，**严禁词组否定**，保留旺季复活机会。 |
 | **4. 小样本统计学偏差** | 花费 $10-$15，点击 10-15 次，0 订单 | 类目平均转化率 10% 左右。在 10 次点击下 0 订单的纯随机发生概率高达 35%，纯属统计学波动。 | **观察观察再观察**：不轻判死刑，设置更严格的置信度阈值（≥20-25 点击）。 |
 | **5. Listing 竞争力演进** | 早期表现平平的词，随产品成熟爆发 | Listing 积累了 1500+ 评价、评分 4.5 星、且有秒杀大促时，转化能力脱胎换骨。 | **动态召回重测**：随 Listing 竞争力提升逐步释放原本被压制的词。 |
@@ -310,7 +310,7 @@
   - **商品详情页 (Product Pages / PP)**：广告展示在竞品详情页的轮播栏（Carousels: "Products related to this item"），买家处于逛街或比价状态，容易被其他竞品分流或误触，CTR 极低（0.15%~0.40%），CVR 往往低至 2%~5%。
   - **其余搜索位置 (Rest of Search / ROS)**：第 2 页以后或搜索页底部，意图较弱。
 - **好词被困在垃圾位的悲剧**：
-  一个高相关度、有巨大潜力的主粮词（如 `widget holder pro`），在广泛活动中累积了 14 次点击 0 订单。如果只看点击和出单，运营会认为“这是个无效亏损词，赶紧否定！”
+  一个高相关度、有巨大潜力的主粮词（如 `coffee grinder electric`），在广泛活动中累积了 14 次点击 0 订单。如果只看点击和出单，运营会认为“这是个无效亏损词，赶紧否定！”
   但如果看**广告位指纹**：其曝光量高达 2422 次，CTR 仅 0.58%，扣费 CPC 仅 $0.68。
   这表明：**这 14 次点击 100% 耗散在转化极差的商品详情页轮播位，该词根本没有机会在转化率最高的首页顶部获得哪怕一次曝光！**
   一旦粗暴否定，该词在全账户彻底断流，Listing 永远失去了这一核心主粮维度的自然搜索加权机会！
@@ -530,22 +530,33 @@ flowchart LR
 
 ---
 
-## 19. 分时调价预算早竭防御与跨时区平权模型 (Dayparting Budget Pacing & Coastal Alignment)
+## 19. 分时调价预算早竭防御、跨时区平权与单一真相源模型 (Dayparting Single-Source & Coastal Alignment)
 
 ### 19.1 预算早竭陷阱 (Budget Exhaustion Trap)
-在日预算偏小（$\le \$30$）的成长型活动中，若在美西早晨 06:00-09:00 高峰期盲目加价 +20%~+25%，往往导致日预算在上午 11:00 前被提前打光，使下午与傍晚 16:00-19:00 的第二个黄金出单高峰因“预算耗尽 (Out of Budget)”而彻底归零。
+在日预算偏小（$\le \$30$）或日预算利用率偏高（$\ge 80\%$）的活动中，若在早间高峰窗口盲目加价 `+15%~+20%`，往往导致日预算在中午前被提前打光，使午后与晚间高转化黄金窗口因“预算耗尽 (Out of Budget)”而彻底归零。
 
-### 19.2 预算利用率自适应调度逻辑
-- **若日预算利用率 $\ge 80\%$（或存在日内 `OOB` 早竭断流或日预算 $\le \$30$）**：
-  - **严禁在早间（`06:00-11:00`）叠加高溢价**（维持 `+0%~+5%` 稳态续航）；
-  - 优先压低凌晨 `00:00-05:00` 浪费（`-25%~-30%`），将有限预算储备平移至晚间黄金高峰（`16:00-21:00`，可配 `+15%~+20%`）爆发消耗；
-- **若日预算利用率 $< 80\%$ 且无 `OOB` 断流（预算充沛）**：
-  - 允许在实测出单高峰窗口（优先晚间 `16:00-21:00`，其次高转化早间窗口）设置 `+15%~+25%` 溢价，低效流血窗口设置 `-25%~-35%` 降价。
+### 19.2 单一真相源调度逻辑（`reconcile_dayparting_plan`，`dayparting_analysis.tsv` 与 `bulk_adjustments.tsv` 100% 同步）
+所有分时推荐窗口**严禁套用固定写死的“惯例区间”**，必须由脚本按近 30 天逐小时实盘转化（结合当期已定标的 `eval_target_acos` 与 `TCPA`）动态判定 `PEAK_GOLDEN_HOUR` / `BLEEDING_OFFPEAK_HOUR` / `STEADY_TRANSITION_HOUR`，并统一以**明确到 `:59` 的闭区间**（如 `00:00-01:59`，严禁输出易产生“到 1 点结束”歧义的 `[00:00, 01:00]`）同步写入 `dayparting_analysis.tsv`、`bulk_adjustments.tsv` 与 `summary.txt`：
+- **未过 60 单样本门槛（`total_ad_orders_30d < 60`）**：`bulk_adjustments.tsv` 不输出任何 `Dayparting_*` 动作，`dayparting_analysis.tsv` 同步标注 `Skip dayparting`，杜绝表内推荐与批量表打架；
+- **若日预算利用率 $\ge 80\%$（早竭防御激活）**：
+  - `00:00-11:59` 区间内的实测 `PEAK_GOLDEN_HOUR` 降级为 `Dayparting_Budget_Pacing`（**`+0% ~ +5% Neutral Hold`**，严禁早间叠加高溢价）；
+  - `12:00-23:59` 区间内的全部实测 `PEAK_GOLDEN_HOUR`（覆盖午后/晚间/深夜全量高峰，零丢弃任意小时）在未触发扩量冻结时配置 `Dayparting_Boost`（**`+15% ~ +20% Bid Schedule`**）；
+- **若日预算利用率 $< 80\%$（预算充沛）**：
+  - 全天实测 `PEAK_GOLDEN_HOUR` 在未触发扩量冻结时统一配置 `Dayparting_Boost`（**`+15% ~ +20% Bid Schedule`**）；
+- **实测流血窗口 (`BLEEDING_OFFPEAK_HOUR`) 降权**：
+  - 非 `PEAK_DAY` 时统一配置 `Dayparting_Throttle`：常规 **`-25% ~ -30% Bid Throttle`**（触发缩量防线时收缩为 **`-15% ~ -20% Bid Throttle`**）；
+  - **严禁把实盘已转好的过渡时段（`STEADY_TRANSITION_HOUR`，如 `02:00-05:59`）与凌晨真正流血谷底（如 `00:00-01:59`）捆绑限流**，已转好过渡时段必须恢复基准 `100%`。
 
 ### 19.3 跨时区平权机制 (Coastal Time-Zone Offset)
 美国横跨美东（EST）、中部（CST）、山地（MST）与美西（PST）四大时区，东西海岸时差达 3 小时：
-- 美西时间（PST）凌晨 03:00 时，美东（EST）已经是早晨 06:00，已有早起通勤买家开始购物；
-- 因此：凌晨降竞价策略必须设置保护底线（降幅 $\le 35\%$，折后基础竞价硬保底：普通关键词 $\ge \$0.25$、脆弱/高退款关键词 $\ge \$0.30$、ASIN 投放 $\ge \$0.36/\$0.42$），严禁做极端窒息式出价，防止误伤东海岸晨间高转化客群。
+- 美西时间（PST）凌晨 03:00 时，美东（EST）已经是早晨 06:00，已有早起通勤买家开始购物（这往往也是实盘 `02:00-05:59` 转化率先回暖的商业原因）；
+- 因此：凌晨降竞价策略除须严格按实盘流血小时精确切割外，还必须设置保护底线（**总降幅硬上限 $\le 35\%$**，折后基础竞价硬保底：普通关键词 $\ge \$0.25$、脆弱/高退款关键词 $\ge \$0.30$、ASIN 投放 $\ge \$0.36/\$0.42$），严禁做极端窒息式出价，防止误伤东海岸晨间高转化客群。
+
+### 19.4 现有领星分时模板对账铁律（禁止笼统“维持原模板”）
+领星 OpenMCP 接口在活动/关键词/投放项上仅返回已绑定的 `applied_templates` 模板名称（如 `SKU夜间低谷限流`）与 `timing_base_value`，**不返回模板内部逐小时的加减价明细**。因此：
+1. **实盘 24 小时数据为唯一真相源**：不得凭旧模板名称或历史印象在报告/批量表中直接写出“维持原模板”或照搬旧宽泛区间（如 `00:00-05:59`）；
+2. **强制后台核对收敛指令**：当组合已绑定领星分时模板且存在实盘 `Dayparting_*` 动作时，必须在 `1.3` 节、`11` 节与 `bulk_adjustments.tsv` 同步点名已绑模板，明确要求运营进入领星分时后台核对并将模板时段精确收敛至本次实盘 `HH:00-HH:59` 区间、把已转好过渡时段恢复为 `100%` 基准；
+3. **交付门禁硬拦截**：`validate_playbook_report.py` 强制校验 `dayparting_analysis.tsv`、`bulk_adjustments.tsv` 与报告正文的时段一致性，自动拦截“笼统维持原模板”及“将实盘非流血时段误并入限流区间”的口径打架行。
 
 ---
 
@@ -570,7 +581,7 @@ flowchart LR
 ## 21. 双重抑制代码级互斥锁体系 (Automated Anti-Double-Damping Mutex Lock)
 
 ### 21.1 痛点机理解析
-在多期调优实战中，17 个广告活动（如 `SP-MODEL-A-COMPETITOR`、`SP-MODEL-B-DISCOVERY`）曾遭遇严重的“双重抑制断流休克”：
+在多期调优实战中，17 个广告活动（如 `US-MODEL-A-竞品`、`US-MODEL-B-发现`）曾遭遇严重的“双重抑制断流休克”：
 - **致命并发**：系统建议将畸形 TOS 从 170%~270% 大幅削减至 40%~60%，**同时**在同一份调整表中建议将基础竞价从 `$0.33` 砍至 `$0.20`（-40%）；
 - **数学打穿**：有效顶部出价从 $\$0.33 \times (1 + 1.70) = \$0.89$ 暴跌至 $\$0.20 \times (1 + 0.60) = \$0.32$（**有效出价暴跌 -64%**）；
 - **实战恶果**：有效竞价瞬间跌穿亚马逊底层拍卖门槛，日均曝光从 600+ 断崖跌至 8 次（**-98.5%**），导致活动多周陷入展示死锁。
@@ -626,7 +637,7 @@ flowchart LR
 
 ### 24.1 多店铺快照命名空间隔离
 当多个店铺使用相同的 Portfolio ID 或在同一环境维护时，历史快照与台账极易发生相互覆盖污染：
-- **命名规范**：统一采用 `{shop_alias}_portfolio_{portfolio_id}` 作为本地快照与台账的文件名前缀（如 `shop_a_portfolio_1234567_ledger.json`）；
+- **命名规范**：统一采用 `{shop_alias}_portfolio_{portfolio_id}` 作为本地快照与台账的文件名前缀（如 `dilu_portfolio_1234567_ledger.json`）；
 - **平滑兼容**：系统自动探测并优先读取带店铺前缀的文件，若不存在则回退至无前缀历史文件，确保无缝迁移升级。
 
 ### 24.2 大盘流量降级重试与多源财务对齐
@@ -695,7 +706,7 @@ flowchart LR
 ## 28. 意图与状态闭环修复——彻底终结“暂停/否定实体误判休克断流”的死循环 (Intentional State & Negative Transition De-biasing SOP)
 
 ### 28.1 核心痛点与数据实证
-在跨会话历史调优对账中，当广告活动、广告组、关键词或商品投放被运营或系统主动设置为 `state == "paused"`（例如 `B0COMP0001`、`B0COMP0002`、`sample non-core term`），或针对流血搜索词添加了精准否定词时，其曝光在调后自然断崖暴跌 `-70%~-100%`。
+在跨会话历史调优对账中，当广告活动、广告组、关键词或商品投放被运营或系统主动设置为 `state == "paused"`（例如 `B0COMP0001`、`B0COMP0002`、`flax seed grinder`），或针对流血搜索词添加了精准否定词时，其曝光在调后自然断崖暴跌 `-70%~-100%`。
 旧版逻辑未做前置状态意图过滤，直接触发 `CIRCUIT_BREAKER_SHOCK`，输出“立即科学倒推回踩探底至 $0.67 激活展示池”，引发“暂停 -> 误判断流 -> 提价复活 -> 亏损再次暂停”的恶性死循环！
 
 ### 28.2 规范治理机制
@@ -738,7 +749,7 @@ flowchart LR
 ## 31. 碎片化单活动自动收敛合并协议 (Automated Fragmented Campaign Sunsetting & Merging Protocol)
 
 ### 31.1 核心痛点与数据实证
-在多款单品（如 `US-MODEL-A`、`US-MODEL-B`）中，存在大量历史上为单个单词设立的孤岛活动（如 `widget holder pro`、`spice mill electric` 等 7 个活动），各占用 $15-$50/天日预算，总计冻结超 $200/天预算，且 30 天出单仅 0-2 单，导致预算碎片化与严重的内部自我竞蚀。
+在多款单品（如 `US-MODEL-A`、`US-MODEL-B`）中，存在大量历史上为单个单词设立的孤岛活动（如 `coffee grinder electric`、`spice grinder electric` 等 7 个活动），各占用 $15-$50/天日预算，总计冻结超 $200/天预算，且 30 天出单仅 0-2 单，导致预算碎片化与严重的内部自我竞蚀。
 
 ### 31.2 自动代码化落地与防循环豁免（v2 修正）
 系统在输出批量调整表（`bulk_adjustments.tsv`）时，自动扫描并识别低效孤岛活动：凡投放词数 $\le 2$ 个、30 天出单 $\le 1$ 单且高耗低效的启用活动（**且强制豁免：上线 `< 21` 天的新建活动、核心词作战表中的专属活动 `*-hero-exact`/`*-exact-prove`、跨品共享品牌活动、以及 `LAUNCH` / `PEAK` / 缩量防线期间**，彻底消除“刚建单词仓又被合并”的死循环）：
@@ -897,8 +908,8 @@ flowchart LR
   - 优先读取领星真实发货量字段 `afn_volume`（兼容 `afn_quantity`）；当 `cogs_per_unit > avg_price * 1.05` 或有销量但 `cogs_per_unit <= 0` 时，若 `0 < afn_cogs_per_unit <= avg_price * 0.80` 则按 `afn_purchase_costs / afn_volume` 同步修正 `adjusted_gross_profit`；否则显式标记 `DATA_MISSING: COGS`（`cogs_is_estimated = True`），仅以 `28%` 客单价做临时保守核算并冻结全部加码动作；
   - 废除旧版“零广告亏损设 `12%` 目标”与“强压至 `3.0%` 无意义地板”的不合理兜底！未通过命令行显式 `--target-acos` 指定时，由阶段模式（§1.1）先推导目标 ACOS，再在非 `LAUNCH`/`CLEARANCE` 阶段受 `true_all_in_break_even_tacos × 0.85` 硬封顶；若 `pre_ad_net_contribution <= 0` 或 `true_all_in_break_even_tacos < 8.0%`（含封顶后 `< 8.0%`），直接判定 **`ad_unsustainable_zone = True` 并转入 `STOP_LOSS` 止损模式**，冻结一切提价扩量动作，广告仅保留品牌防守与已验证盈利精准词，重点把建议导向价格、COGS 与退货结构整改。
 
-### 39.2 分时调价 `timing_base_value` 唯一自变量锚定、60 单门槛与单实体冷却隔离
-- **60 单样本门槛 (`daypart_min_orders_30d`)**：全组合近 30d 在跑广告订单 `≥ 60` 单才生成分时调价建议；样本不足时显式跳过以防噪声调价。
+### 39.2 分时调价 `timing_base_value` 唯一自变量锚定、单一真相源对账、60 单门槛与单实体冷却隔离
+- **60 单样本门槛 (`daypart_min_orders_30d`) 与单一真相源 (`reconcile_dayparting_plan`)**：全组合近 30d 在跑广告订单 `≥ 60` 单才生成分时调价建议；`dayparting_analysis.tsv`、`bulk_adjustments.tsv` 与 `summary.txt` 严格共享同一套经 `eval_target_acos` / `TCPA` / 预算早竭防御校准后的闭区间（`HH:00-HH:59`）与调价幅度，并强制点名核对已绑领星分时模板、严禁笼统“维持原模板”导致新旧区间打架。
 - **锚定分时基准值**：凡 `is_apply_time == True` 且 `timing_base_value > 0` 的关键词或商品投放，状态快照与调价测算一律以 `timing_base_value` 为唯一基准自变量（瞬时抓取的波峰/波谷 `bid` 仅存为 `instant_bid` 参考），确保所有降价建议严格满足 `suggested_bid < timing_base_value`，根除高峰期抓包导致的“降价变涨基准价”与往返跳变假台账（历史分时波峰波谷漂移记录自动归档为 `DAYPARTING_SNAPSHOT_DRIFT_ARCHIVED`）。
 - **词级冷却解耦（零连坐）**：单个关键词或商品投放的竞价/状态变动仅锁定该 `(campaign, match_type, entity)` 三元组自身，严禁将其所属 `campaign` 塞入 `locked_campaigns` 连坐冻结整个活动的位置溢价校准或其他词条止血；同时分时稳态豁免（`DAYPARTING_ACTIVE_STABLE`）必须同时满足 `ord_7d > 0 and acos_7d <= target_acos * 1.35`（修正旧版 3d 归因滞后）且越过最小花费门槛。
 

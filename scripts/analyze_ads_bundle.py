@@ -334,7 +334,7 @@ def sanitize_product_rules(rules: dict, profile: dict) -> dict:
     """Quarantine any self-contradictory is_not_patterns that match the product's own positive title nouns.
 
     Prevents catastrophic false-positive Pause_Keyword / misfit classification when a rule file
-    accidentally includes a primary product noun (e.g. 'holder' on a Widget Holder listing),
+    accidentally includes a primary product noun (e.g. 'grinder' on a Coffee Grinder listing),
     while preserving legitimate negated-claim exclusions (e.g. 'plastic' when title says 'plastic free').
     """
     if not isinstance(rules, dict):
@@ -409,7 +409,7 @@ def _select_store_row(rows: list[dict], sid: str | int | None) -> dict:
         return {}
     sid_str = str(sid or "").strip()
     if sid_str and sid_str not in ("None", "0", ""):
-        # Pass 1: Prefer an exact single-store row [sid_str] over a multi-store aggregated summary row [1001, 1002]
+        # Pass 1: Prefer an exact single-store row [sid_str] over a multi-store aggregated summary row [1075, 1132]
         for r in rows:
             if not isinstance(r, dict):
                 continue
@@ -1049,10 +1049,154 @@ def load_deal_info(indir: Path, meta: dict | None = None) -> dict:
     return data
 
 
-def load_dayparting_analysis(indir: Path) -> tuple[list[dict], list[str]]:
+def _format_hour_ranges(hours: list[int] | set[int]) -> str:
+    """Format hour integers (0..23) into explicit closed minute ranges like '00:00-01:59, 22:00-23:59'."""
+    uniq = sorted({int(h) for h in (hours or []) if 0 <= int(h) <= 23})
+    if not uniq:
+        return ""
+    ranges: list[str] = []
+    start = prev = uniq[0]
+    for h in uniq[1:]:
+        if h == prev + 1:
+            prev = h
+        else:
+            ranges.append(f"{start:02d}:00-{prev:02d}:59")
+            start = prev = h
+    ranges.append(f"{start:02d}:00-{prev:02d}:59")
+    return ", ".join(ranges)
+
+
+def _is_item_dayparting_active(item: dict | None) -> bool:
+    """Return True if an entity has direct or inherited ad-group LingXing dayparting active."""
+    if not isinstance(item, dict):
+        return False
+    for flag_k in ("is_apply_time", "is_ad_group_apply_time"):
+        v = item.get(flag_k)
+        if bool(v) and v not in (0, "0", "false", "False"):
+            return True
+    return False
+
+
+def _collect_active_dayparting_templates(
+    camps: list[dict] | None = None,
+    kws: list[dict] | None = None,
+    targets: list[dict] | None = None,
+) -> list[str]:
+    """Collect sorted unique LingXing dayparting template names across campaigns, ad-group-inherited & direct keywords/targets."""
+    names: set[str] = set()
+    for item in (camps or []) + (kws or []) + (targets or []):
+        if not _is_item_dayparting_active(item):
+            continue
+        for tpl_key in ("applied_templates", "ad_group_applied_templates"):
+            for t in item.get(tpl_key) or []:
+                if isinstance(t, dict):
+                    nm = str(t.get("name") or "").strip()
+                else:
+                    nm = str(t or "").strip()
+                if nm:
+                    names.add(nm)
+    return sorted(names)
+
+
+def _classify_dayparting_rows(
+    parsed_rows: list[dict],
+    *,
+    eval_target_acos: float | None = None,
+    tcpa: float | None = None,
+) -> list[dict]:
+    """Classify 24-hour buckets using adaptive own-baseline benchmarks calibrated by settled target ACOS & TCPA."""
+    active_hours = [x for x in parsed_rows if x["sp"] > 0 or x["ad_ord"] > 0]
+    if active_hours:
+        avg_cvr = sum(x["cvr_v"] for x in active_hours) / len(active_hours)
+        valid_acos = [x["acos_v"] for x in active_hours if 0 < x["acos_v"] < 900.0]
+        avg_acos = (sum(valid_acos) / len(valid_acos)) if valid_acos else 30.0
+        avg_ord = sum(x["ad_ord"] for x in active_hours) / len(active_hours)
+    else:
+        avg_cvr, avg_acos, avg_ord = 2.5, 30.0, 3.0
+
+    min_bleed_sp = max(8.0, min(15.0, round(float(tcpa) * 1.2, 2))) if (tcpa and tcpa > 0) else 12.0
+    bleed_acos_floor = (
+        max(25.0, float(eval_target_acos) * 1.35)
+        if (eval_target_acos and eval_target_acos > 0)
+        else 35.0
+    )
+
+    hourly_records: list[dict] = []
+    for item in parsed_rows:
+        hr = int(item["hr"])
+        sp = float(item["sp"])
+        ad_ord = int(item["ad_ord"])
+        st_ord = int(item["st_ord"])
+        cvr_v = float(item["cvr_v"])
+        acos_v = float(item["acos_v"])
+        cpc_v = float(item["cpc_v"])
+
+        # 1. Peak hour: High orders or superior CVR with controlled ACOS
+        is_peak = (
+            (ad_ord >= max(5, avg_ord * 1.3) and acos_v <= max(28.0, avg_acos * 0.95))
+            or (cvr_v >= max(2.8, avg_cvr * 1.25) and acos_v <= max(25.0, avg_acos * 0.85) and ad_ord >= 3)
+            or (ad_ord >= 8 and acos_v <= max(35.0, avg_acos * 1.1))
+        )
+
+        # 2. Bleeding hour: Zero orders with meaningful spend, or severe ACOS blowout vs both target & own avg,
+        #    or collapsed CVR with elevated ACOS (prevents missing low-ACOS portfolio bleeding hours like 39% vs 13.7% avg)
+        is_bleeding = (
+            (sp >= max(10.0, min_bleed_sp) and ad_ord == 0)
+            or (
+                sp >= min_bleed_sp
+                and acos_v >= max(bleed_acos_floor, avg_acos * 1.50)
+                and (ad_ord <= 2 or acos_v >= max(50.0, avg_acos * 1.80))
+            )
+            or (
+                sp >= max(15.0, min_bleed_sp)
+                and cvr_v <= max(1.2, avg_cvr * 0.45)
+                and acos_v >= max(bleed_acos_floor, avg_acos * 1.35)
+            )
+        )
+
+        if is_peak and not is_bleeding:
+            classification = "PEAK_GOLDEN_HOUR"
+            dayparting_adj = "+15% ~ +20% Bid Schedule"
+        elif is_bleeding and not is_peak:
+            classification = "BLEEDING_OFFPEAK_HOUR"
+            dayparting_adj = "-25% ~ -30% Bid Throttle"
+        else:
+            classification = "STEADY_TRANSITION_HOUR"
+            dayparting_adj = "Maintain normal baseline (100%)"
+
+        hourly_records.append({
+            "hour": hr, "spend": sp, "ad_orders": ad_ord, "store_orders": st_ord,
+            "cvr": cvr_v, "acos": acos_v, "cpc": cpc_v,
+            "classification": classification, "recommendation": dayparting_adj,
+        })
+    return hourly_records
+
+
+def _format_dayparting_table_lines(hourly_records: list[dict]) -> list[str]:
+    lines: list[str] = []
+    for r in sorted(hourly_records, key=lambda x: int(x.get("hour", 0))):
+        hr = int(r["hour"])
+        sp = float(r["spend"])
+        ad_ord = int(r["ad_orders"])
+        st_ord = int(r["store_orders"])
+        cvr_v = float(r["cvr"])
+        acos_v = float(r["acos"])
+        cpc_v = float(r["cpc"])
+        acos_disp = fmt_acos_text(acos_v, sp, ad_ord)
+        lines.append(
+            f"{hr:02d}:00-{hr:02d}:59\t{sp:.2f}\t{ad_ord}\t{st_ord}\t{cvr_v:.1f}%\t"
+            f"{acos_disp}\t{cpc_v:.2f}\t{r['classification']}\t{r['recommendation']}"
+        )
+    return lines
+
+
+def load_dayparting_analysis(
+    indir: Path,
+    *,
+    eval_target_acos: float | None = None,
+    tcpa: float | None = None,
+) -> tuple[list[dict], list[str]]:
     h_rows = as_rows(load_json(indir / "order_analysis_hourly.json"))
-    table_lines = []
-    hourly_records = []
     parsed_rows = []
     for r in h_rows:
         k = str(r.get("key"))
@@ -1071,58 +1215,247 @@ def load_dayparting_analysis(indir: Path) -> tuple[list[dict], list[str]]:
             "cpc_v": clean_api_rate(r.get("cpc")),
         })
 
-    # Adaptive baseline benchmarks based on the ASIN's actual hourly distribution
-    active_hours = [x for x in parsed_rows if x["sp"] > 0 or x["ad_ord"] > 0]
-    if active_hours:
-        avg_cvr = sum(x["cvr_v"] for x in active_hours) / len(active_hours)
-        valid_acos = [x["acos_v"] for x in active_hours if 0 < x["acos_v"] < 900.0]
-        avg_acos = (sum(valid_acos) / len(valid_acos)) if valid_acos else 30.0
-        avg_ord = sum(x["ad_ord"] for x in active_hours) / len(active_hours)
-    else:
-        avg_cvr, avg_acos, avg_ord = 2.5, 30.0, 3.0
-
-    for item in parsed_rows:
-        hr = item["hr"]
-        sp = item["sp"]
-        ad_ord = item["ad_ord"]
-        st_ord = item["st_ord"]
-        cvr_v = item["cvr_v"]
-        acos_v = item["acos_v"]
-        cpc_v = item["cpc_v"]
-
-        # 1. Peak hour: High orders or superior CVR with controlled ACOS
-        is_peak = (
-            (ad_ord >= max(5, avg_ord * 1.3) and acos_v <= max(28.0, avg_acos * 0.95))
-            or (cvr_v >= max(2.8, avg_cvr * 1.25) and acos_v <= max(25.0, avg_acos * 0.85) and ad_ord >= 3)
-            or (ad_ord >= 8 and acos_v <= max(35.0, avg_acos * 1.1))
-        )
-
-        # 2. Bleeding hour: Zero orders with spend, or blown out ACOS, or dismal CVR with high spend
-        is_bleeding = (
-            (sp >= 10.0 and ad_ord == 0)
-            or (acos_v >= max(50.0, avg_acos * 1.4) and sp >= 15.0)
-            or (cvr_v <= min(1.2, avg_cvr * 0.5) and sp >= 20.0 and acos_v >= 40.0)
-        )
-
-        if is_peak and not is_bleeding:
-            classification = "PEAK_GOLDEN_HOUR"
-            dayparting_adj = "Boost budget/bid +15%~+25%"
-        elif is_bleeding and not is_peak:
-            classification = "BLEEDING_OFFPEAK_HOUR"
-            dayparting_adj = "Throttle bid -20%~-30%"
-        else:
-            classification = "STEADY_TRANSITION_HOUR"
-            dayparting_adj = "Maintain normal baseline"
-
-        hourly_records.append({
-            "hour": hr, "spend": sp, "ad_orders": ad_ord, "store_orders": st_ord,
-            "cvr": cvr_v, "acos": acos_v, "cpc": cpc_v,
-            "classification": classification, "recommendation": dayparting_adj
-        })
-        acos_disp = fmt_acos_text(acos_v, sp, ad_ord)
-        table_lines.append(f"{hr:02d}:00-{hr:02d}:59\t{sp:.2f}\t{ad_ord}\t{st_ord}\t{cvr_v:.1f}%\t{acos_disp}\t{cpc_v:.2f}\t{classification}\t{dayparting_adj}")
-
+    hourly_records = _classify_dayparting_rows(
+        parsed_rows,
+        eval_target_acos=eval_target_acos,
+        tcpa=tcpa,
+    )
+    table_lines = _format_dayparting_table_lines(hourly_records)
     return hourly_records, table_lines
+
+
+def reconcile_dayparting_plan(
+    *,
+    dayparting_records: list[dict] | None,
+    camps: list[dict] | None,
+    kws: list[dict] | None = None,
+    targets: list[dict] | None = None,
+    stage_ctx: dict | None = None,
+    scaled_thresholds: dict | None = None,
+    shrinkage_guard: bool = False,
+    use_elevated_floor: bool = False,
+    rcfg: dict | None = None,
+) -> dict:
+    """Single-source-of-truth dayparting reconciler (v2.2.6).
+
+    Re-classifies 24h rows using settled eval_target_acos & TCPA, applies the 60-order sample gate,
+    budget-utilization pacing (>=80%), expansion freeze, PEAK_DAY cut pause, shrinkage guard, and
+    bound LingXing template reconciliation so dayparting_analysis.tsv, bulk_adjustments.tsv, and
+    summary.txt share the EXACT same closed HH:00-HH:59 windows and magnitudes with zero contradictions.
+    """
+    eff_rcfg = rcfg or (stage_ctx or {}).get("config") or v2p.DEFAULT_RULE_CONFIG
+    min_dp_orders = int(eff_rcfg.get("daypart_min_orders_30d", 60))
+    enabled_camps = [c for c in (camps or []) if c.get("state") == "enabled"]
+    total_ad_orders_30d = sum(int(num(c.get("ord"))) for c in enabled_camps)
+    total_active_budget = sum(num(c.get("budget")) for c in enabled_camps)
+    total_daily_spend = sum(num(c.get("spend_30d") or c.get("spend")) / 30.0 for c in enabled_camps)
+    budget_utilization = (total_daily_spend / total_active_budget) if total_active_budget > 0 else 0.0
+    gate_passed = bool(total_ad_orders_30d >= min_dp_orders)
+
+    active_templates = _collect_active_dayparting_templates(camps=camps, kws=kws, targets=targets)
+    tpl_disp = ", ".join(active_templates[:3]) + (f" 等{len(active_templates)}个" if len(active_templates) > 3 else "")
+    cur_val_dp = (
+        f"Baseline Budget/Bid (100%) | 已绑模板: {tpl_disp}"
+        if active_templates
+        else "Baseline Budget/Bid (100%)"
+    )
+
+    stage_perms = (stage_ctx or {}).get("permissions") or {}
+    zero_ad_cb = bool((stage_ctx or {}).get("zero_ad_loss_circuit_breaker"))
+    freeze_expansion = bool(zero_ad_cb or stage_perms.get("freeze_expansion"))
+    block_non_p0_cuts = bool(stage_perms.get("block_non_p0_neg_and_cuts"))
+    eval_target_acos = float((stage_ctx or {}).get("effective_eval_acos") or (stage_ctx or {}).get("target_acos") or 0.0) or None
+    tcpa_val = float((scaled_thresholds or {}).get("tcpa") or (stage_ctx or {}).get("tcpa") or 0.0) or None
+    kw_fl_std = float(eff_rcfg.get("bid_floor_kw", 0.25))
+    kw_fl_frg = float(eff_rcfg.get("bid_floor_kw_fragile", 0.30))
+    floor_usd = kw_fl_frg if use_elevated_floor else kw_fl_std
+
+    if not dayparting_records:
+        return {
+            "records": [],
+            "table_lines": [],
+            "bulk_actions": [],
+            "gate_info": {
+                "total_ad_orders_30d": total_ad_orders_30d,
+                "min_orders_required": min_dp_orders,
+                "passed": gate_passed,
+                "budget_utilization_pct": round(budget_utilization * 100.0, 1),
+                "active_templates": active_templates,
+                "peak_windows": "",
+                "bleeding_windows": "",
+                "early_hold_windows": "",
+                "prime_boost_windows": "",
+            },
+        }
+
+    # Re-classify from raw hourly metrics with settled target ACOS & TCPA
+    raw_parsed = [
+        {
+            "hr": int(r["hour"]),
+            "sp": float(r["spend"]),
+            "ad_ord": int(r["ad_orders"]),
+            "st_ord": int(r["store_orders"]),
+            "cvr_v": float(r["cvr"]),
+            "acos_v": float(r["acos"]),
+            "cpc_v": float(r["cpc"]),
+        }
+        for r in dayparting_records
+    ]
+    reconciled_records = _classify_dayparting_rows(
+        raw_parsed,
+        eval_target_acos=eval_target_acos,
+        tcpa=tcpa_val,
+    )
+
+    peak_hours = sorted(r["hour"] for r in reconciled_records if r["classification"] == "PEAK_GOLDEN_HOUR")
+    bleed_hours = sorted(r["hour"] for r in reconciled_records if r["classification"] == "BLEEDING_OFFPEAK_HOUR")
+    available_hours = {r["hour"] for r in reconciled_records}
+
+    early_hold_hours: list[int] = []
+    prime_boost_hours: list[int] = []
+    active_bleed_hours: list[int] = []
+    bulk_actions: list[dict] = []
+
+    rec_throttle_str = "-15% ~ -20% Bid Throttle" if shrinkage_guard else "-25% ~ -30% Bid Throttle"
+
+    if gate_passed:
+        if budget_utilization >= 0.80:
+            early_hold_hours = [h for h in peak_hours if h <= 11]
+            prime_boost_hours = [h for h in peak_hours if h >= 12] if not freeze_expansion else []
+            if early_hold_hours:
+                e_hold_win = _format_hour_ranges(early_hold_hours)
+                lbl_early = "Morning Peak" if all(h >= 6 for h in early_hold_hours) else "Early/Morning Peak"
+                tpl_note_e = (
+                    f" 【现有模板对账】：已绑模板 '{tpl_disp}' 须核对早间时段，确保 [{e_hold_win}] 不叠加高溢价。"
+                    if active_templates else ""
+                )
+                bulk_actions.append({
+                    "action_type": "Dayparting_Budget_Pacing",
+                    "campaign": "Portfolio/All_Active_SP",
+                    "target_entity": f"{lbl_early} [{e_hold_win}]",
+                    "match_type": "schedule",
+                    "current_value": cur_val_dp,
+                    "recommended_value": "+0% ~ +5% Neutral Hold",
+                    "reason": (
+                        f"【预算早竭防御】：大盘日预算利用率达 {budget_utilization*100:.1f}% (>=80%)；"
+                        f"实盘早间高峰 [{e_hold_win}] 保持平价续航（+0%~+5%），防止下午前打空预算错失午后/晚间高峰。{tpl_note_e}"
+                    ),
+                })
+            if prime_boost_hours:
+                p_boost_win = _format_hour_ranges(prime_boost_hours)
+                lbl_prime = "Evening Prime Peak" if all(15 <= h <= 21 for h in prime_boost_hours) else "Afternoon/Evening Peak"
+                tpl_note_p = (
+                    f" 【现有模板对账】：已绑模板 '{tpl_disp}' 须核对加码时段，按实盘精确对齐 [{p_boost_win}]。"
+                    if active_templates else ""
+                )
+                bulk_actions.append({
+                    "action_type": "Dayparting_Boost",
+                    "campaign": "Portfolio/All_Active_SP",
+                    "target_entity": f"{lbl_prime} [{p_boost_win}]",
+                    "match_type": "schedule",
+                    "current_value": cur_val_dp,
+                    "recommended_value": "+15% ~ +20% Bid Schedule",
+                    "reason": (
+                        f"午后/晚间实盘高转化黄金窗口 [{p_boost_win}]（出单密集且投产优异），"
+                        f"分时策略重点加注 +15%~+20% 抢占首屏红利。{tpl_note_p}"
+                    ),
+                })
+        elif not freeze_expansion and peak_hours:
+            prime_boost_hours = list(peak_hours)
+            p_all_win = _format_hour_ranges(prime_boost_hours)
+            tpl_note_all = (
+                f" 【现有模板对账】：已绑模板 '{tpl_disp}' 须核对加码时段，按实盘精确对齐 [{p_all_win}]。"
+                if active_templates else ""
+            )
+            bulk_actions.append({
+                "action_type": "Dayparting_Boost",
+                "campaign": "Portfolio/All_Active_SP",
+                "target_entity": f"Peak Hours [{p_all_win}]",
+                "match_type": "schedule",
+                "current_value": cur_val_dp,
+                "recommended_value": "+15% ~ +20% Bid Schedule",
+                "reason": (
+                    f"实盘高转化黄金时段 [{p_all_win}]，分时策略配置 +15%~+20% 溢价放大首屏单量。{tpl_note_all}"
+                ),
+            })
+
+        if bleed_hours and not block_non_p0_cuts:
+            active_bleed_hours = list(bleed_hours)
+            bleed_win = _format_hour_ranges(active_bleed_hours)
+            bleed_set = set(active_bleed_hours)
+            recovered_overnight = [h for h in range(6) if h in available_hours and h not in bleed_set]
+            overnight_guard_note = ""
+            if any(h <= 5 for h in active_bleed_hours) and recovered_overnight:
+                rec_win = _format_hour_ranges(recovered_overnight)
+                overnight_guard_note = f" 其余凌晨过渡时段 [{rec_win}] 实盘已转好/非流血，严禁捆绑限流，须恢复基准100%。"
+            tpl_note_b = (
+                f" 【现有模板对账·以实盘为准】：当前后台已绑模板 '{tpl_disp}'（接口仅返回模板名、不含内部小时细则）；"
+                f"严禁笼统“维持原模板”或照搬旧宽泛区间，须在领星分时后台将限流时段精确收敛至实盘区间 [{bleed_win}]。"
+                if active_templates else ""
+            )
+            bulk_actions.append({
+                "action_type": "Dayparting_Throttle",
+                "campaign": "Portfolio/All_Active_SP",
+                "target_entity": f"Bleeding Hours [{bleed_win}]",
+                "match_type": "schedule",
+                "current_value": cur_val_dp,
+                "recommended_value": rec_throttle_str,
+                "reason": (
+                    f"实盘低转化高耗散时段 [{bleed_win}]（30d样本={total_ad_orders_30d}单>={min_dp_orders}单门槛），"
+                    f"分时策略降权控费（凌晨降幅硬上限<=35%兼顾跨时区平权），基础竞价折后底价不低于 ${floor_usd:.2f}。"
+                    f"{overnight_guard_note}{tpl_note_b}"
+                ),
+            })
+
+    early_hold_set = set(early_hold_hours)
+    prime_boost_set = set(prime_boost_hours)
+    active_bleed_set = set(active_bleed_hours)
+
+    # Synchronize every hour row's recommendation in dayparting_analysis.tsv with bulk_adjustments.tsv (100% single truth!)
+    for r in reconciled_records:
+        hr = r["hour"]
+        cls = r["classification"]
+        if cls == "PEAK_GOLDEN_HOUR":
+            if not gate_passed:
+                r["recommendation"] = f"Skip dayparting (30d orders={total_ad_orders_30d} < {min_dp_orders} sample gate)"
+            elif hr in early_hold_set:
+                r["recommendation"] = "+0% ~ +5% Neutral Hold (budget pacing >=80%)"
+            elif hr in prime_boost_set:
+                r["recommendation"] = "+15% ~ +20% Bid Schedule"
+            elif freeze_expansion:
+                r["recommendation"] = "Maintain normal baseline (100%, expansion frozen)"
+            else:
+                r["recommendation"] = "Maintain normal baseline (100%)"
+        elif cls == "BLEEDING_OFFPEAK_HOUR":
+            if not gate_passed:
+                r["recommendation"] = f"Skip dayparting (30d orders={total_ad_orders_30d} < {min_dp_orders} sample gate)"
+            elif hr in active_bleed_set:
+                r["recommendation"] = rec_throttle_str
+            elif block_non_p0_cuts:
+                r["recommendation"] = "Maintain normal baseline (100%, PEAK_DAY cuts paused)"
+            else:
+                r["recommendation"] = "Maintain normal baseline (100%)"
+        else:
+            r["recommendation"] = "Maintain normal baseline (100%)"
+
+    table_lines = _format_dayparting_table_lines(reconciled_records)
+    gate_info = {
+        "total_ad_orders_30d": total_ad_orders_30d,
+        "min_orders_required": min_dp_orders,
+        "passed": gate_passed,
+        "budget_utilization_pct": round(budget_utilization * 100.0, 1),
+        "active_templates": active_templates,
+        "peak_windows": _format_hour_ranges(peak_hours),
+        "bleeding_windows": _format_hour_ranges(bleed_hours),
+        "early_hold_windows": _format_hour_ranges(early_hold_hours),
+        "prime_boost_windows": _format_hour_ranges(prime_boost_hours),
+    }
+    return {
+        "records": reconciled_records,
+        "table_lines": table_lines,
+        "bulk_actions": bulk_actions,
+        "gate_info": gate_info,
+    }
 
 
 def load_weekly_trends_analysis(indir: Path) -> list[str]:
@@ -1278,7 +1611,9 @@ def listing_profile(listing: dict | None, stock: dict | None) -> dict:
         "fourteen_ad_spend": item.get("fourteen_spend"),
         "thirty_sales": item.get("thirty_amount"),
         "thirty_ad_spend": item.get("thirty_spend"),
-        # MCP-4 (B1-06): Zero-cost FBA stock risk telemetry already present in fba_stock.json / listing.json
+        # MCP-4 / MCP_SYNC (2026-12-13): `out_stock_date_list` actually resides in `product_performance.json`
+        # (`query_product_performance_asin_lists`) and represents PREDICTED FUTURE stockout dates (NOT historical stockout;
+        # NEVER wire as CONF_STOCKOUT). Kept here as empty-safe observational telemetry only.
         "out_stock_date_list": s0.get("out_stock_date_list") or item.get("out_stock_date_list") or [],
         "low_inventory_level_fee_applied": s0.get("low_inventory_level_fee_applied"),
         "estimated_excess_quantity": s0.get("estimated_excess_quantity"),
@@ -2164,7 +2499,7 @@ def extract_ngrams(text: str) -> list[tuple[str, str]]:
     """Extract deduplicated 1-grams and 2-grams per query after cleaning and stopword removal.
 
     Returns list of unique (ngram, gram_type) preserving first-seen order so repeated tokens
-    in a single query (e.g. 'widget holder widget') are NEVER double-counted!
+    in a single query (e.g. 'coffee grinder coffee') are NEVER double-counted!
     """
     words = re.findall(r"[\w]+", (text or "").lower(), re.UNICODE)
     valid_words = [w for w in words if w not in STOP_WORDS and len(w) > 1 and not w.isdigit()]
@@ -2364,7 +2699,7 @@ def _parse_ad_op_logs_negatives(src: Path) -> list[dict]:
     Replays chronological state per negative ID/key so archived/deleted/removed negatives are excluded.
     """
     raw_rows: list[dict] = []
-    for fname in ("sp_negative_op_logs.json", "ad_op_logs.json"):
+    for fname in ("sp_negative_op_logs.json", "hsa_negative_op_logs.json", "sd_negative_op_logs.json", "ad_op_logs.json"):
         fpath = Path(src) / fname
         if fpath.exists():
             for r in as_rows(load_json(fpath)):
@@ -2413,8 +2748,9 @@ def _parse_ad_op_logs_negatives(src: Path) -> list[dict]:
     active_rows: list[dict] = []
     for r in latest_by_key.values():
         method = str(r.get("method") or "").strip()
-        new_logs_blob = " ".join(str(x) for x in (r.get("new_logs") or [])).upper()
-        if method in ("删除", "归档", "移除") or any(tok in new_logs_blob for tok in ("ARCHIVED", "DELETED", "REMOVED", "PAUSED")):
+        new_logs_raw = " ".join(str(x) for x in (r.get("new_logs") or []))
+        new_logs_blob = new_logs_raw.upper()
+        if method in ("删除", "归档", "移除") or any(tok in new_logs_blob for tok in ("ARCHIVED", "DELETED", "REMOVED", "PAUSED")) or any(tok in new_logs_raw for tok in ("归档", "删除", "移除")):
             continue
         if method != "新增" and not any(tok in new_logs_blob for tok in ("CREATED", "ENABLED")):
             continue
@@ -2462,6 +2798,112 @@ def _parse_ad_op_logs_negatives(src: Path) -> list[dict]:
             "source": "ad_op_logs",
         })
     return active_rows
+
+
+def _parse_ad_op_logs_removed_negatives(src: Path | None) -> tuple[dict[tuple[str, str], dict], dict[str, dict]]:
+    """BUGFIX-19 (N8a): Return latest chronologically archived/deleted negatives keyed by (camp_l, expr_l) and neg_id."""
+    if src is None:
+        return {}, {}
+    neg_events = [
+        r for fname in ("sp_negative_op_logs.json", "hsa_negative_op_logs.json", "sd_negative_op_logs.json", "ad_op_logs.json")
+        if (Path(src) / fname).exists()
+        for r in as_rows(load_json(Path(src) / fname))
+        if isinstance(r, dict)
+        and ("neg" in str(r.get("operate_object") or "").lower() or "neg" in str(r.get("type") or "").lower() or "否定" in str(r.get("api_url") or ""))
+        and str(r.get("code") or "SUCCESS").strip().upper() in ("", "SUCCESS", "1", "0", "200")
+    ]
+    if not neg_events:
+        return {}, {}
+    neg_events.sort(key=lambda x: str(x.get("created_at") or x.get("local_time") or ""))
+    latest_pair, latest_id = {}, {}
+    for r in neg_events:
+        cn = str(r.get("campaigns_name") or r.get("campaign_name") or "").strip().lower()
+        ex = v2p.strip_invisible_unicode(str(r.get("expression") or r.get("searchtext") or r.get("keyword_text") or "")).strip().lower()
+        eid = str(r.get("keywordId") or r.get("keyword_id") or r.get("targetId") or r.get("target_id") or r.get("typeid") or "").strip()
+        if cn and ex:
+            latest_pair[(cn, ex)] = r
+        if eid:
+            latest_id[eid] = r
+
+    def _rem_rec(r: dict) -> dict | None:
+        m = str(r.get("method") or "").strip()
+        nl = " ".join(str(x) for x in (r.get("new_logs") or []))
+        nlu = nl.upper()
+        if not (m in ("删除", "归档", "移除") or any(t in nlu for t in ("ARCHIVED", "DELETED", "REMOVED")) or any(t in nl for t in ("归档", "删除", "移除"))):
+            return None
+        d1, d2 = str(r.get("created_at") or "")[:10], str(r.get("local_time") or "")[:10]
+        return {"event_date_cmp": max(d1, d2) if (d1 or d2) else "", "status": "ARCHIVED" if ("ARCHIVED" in nlu or "归档" in nl or m == "归档") else "REMOVED"}
+
+    rem_pair = {k: v for k, r in latest_pair.items() if (v := _rem_rec(r))}
+    rem_id = {k: v for k, r in latest_id.items() if (v := _rem_rec(r))}
+    return rem_pair, rem_id
+
+
+def _is_static_neg_non_truncated_for_pending(static_neg_cov: dict | None, camp_obj: dict | None, camp_name: str, mt_low: str, ent_low: str) -> bool:
+    """BUGFIX-19 (N8a): True ONLY when static negative snapshot is provably non-truncated for this item (NEVER under PARTIAL_TRUNCATED)."""
+    tools = (static_neg_cov or {}).get("tools") if isinstance(static_neg_cov, dict) else None
+    if not isinstance(tools, dict) or not tools:
+        return False
+    is_tg = mt_low in ("asinsameas", "negativetarget") or is_asin_term(ent_low)
+    st_t, cn_u = str((camp_obj or {}).get("sponsored_type") or "").strip().lower(), str(camp_name or "").upper()
+    if st_t == "sd" or "-SD" in cn_u or " SD" in cn_u:
+        tid = "ad_sd_negative_target_profile_list"
+    elif st_t in ("sb", "sbv", "hsa") or any(t in cn_u for t in ("-SBV", "-SB", " SBV", " SB ")):
+        tid = "ad_sb_negative_target_profile_list" if is_tg else "ad_sb_negative_keyword_profile_list"
+    else:
+        tid = "ad_sp_negative_target_profile_list" if is_tg else "ad_sp_negative_keyword_profile_list"
+    tm = tools.get(tid)
+    if not isinstance(tm, dict) or not tm.get("called") or tm.get("api_errors"):
+        return False
+    if not tm.get("truncated"):
+        return True
+    return tid == "ad_sp_negative_keyword_profile_list" and bool(ent_low) and ent_low in {str(x).strip().lower() for x in (tm.get("non_truncated_probed_keywords") or []) if x}
+
+
+def _get_own_variant_asins(profile: dict | None = None, meta: dict | None = None, rules: dict | None = None) -> set[str]:
+    """BUGFIX-22 (N10): Lowercase own ASIN + parent/same-portfolio variant ASINs."""
+    out: set[str] = set()
+    for obj in (profile, meta, rules):
+        if not isinstance(obj, dict):
+            continue
+        for k in ("asin", "parent_asin"):
+            v = str(obj.get(k) or "").strip().lower()
+            if is_asin_term(v):
+                out.add(v)
+        for lk in ("own_variant_asins", "own_asins", "variant_asins", "sibling_asins"):
+            for item in (obj.get(lk) if isinstance(obj.get(lk), (list, tuple, set)) else ()):
+                v = str(item or "").strip().lower()
+                if is_asin_term(v):
+                    out.add(v)
+    return out
+
+
+def _collect_own_variant_asins(profile: dict | None, meta: dict | None, src: Path | None, asin_campaigns: set[str] | None = None, xydc_traffic: dict | None = None, rules: dict | None = None) -> set[str]:
+    """BUGFIX-22 (N10): Gather own & same-portfolio variant ASINs from profile/meta/product_ads/listing/xydc."""
+    out = _get_own_variant_asins(profile, meta, rules)
+    if src is not None:
+        for r in as_rows(load_json(Path(src) / "product_ads.json")):
+            if isinstance(r, dict) and not skip_total(r):
+                cn = str(r.get("campaign_name") or "").strip()
+                a = str(r.get("asin") or "").strip().lower()
+                if is_asin_term(a) and (not asin_campaigns or not cn or cn in asin_campaigns):
+                    out.add(a)
+        for r in as_rows(load_json(Path(src) / "listing.json")):
+            if isinstance(r, dict):
+                for k in ("asin", "parent_asin"):
+                    a = str(r.get(k) or "").strip().lower()
+                    if is_asin_term(a):
+                        out.add(a)
+    pv = (xydc_traffic or {}).get("parent_overview") if isinstance(xydc_traffic, dict) else None
+    if isinstance(pv, dict):
+        pa = str((pv.get("scope") or {}).get("parentAsin") or pv.get("parent_asin") or "").strip().lower()
+        if is_asin_term(pa):
+            out.add(pa)
+        for tv in (pv.get("top_variations") or pv.get("topVariations") or []):
+            a = str(tv.get("asin") or "").strip().lower() if isinstance(tv, dict) else ""
+            if is_asin_term(a):
+                out.add(a)
+    return out
 
 
 def evaluate_static_negatives_coverage(src: Path | None, meta: dict | None = None) -> dict[str, Any]:
@@ -3382,9 +3824,12 @@ def audit_active_negatives(
                 if _negative_blocks_keyword_in_scope(item, t["text"], t.get("ad_group_id"))[0]
             ]
 
-            is_self_blocking_same_camp = bool(phrase_blocked_same_camp) or bool(eff_same_exact) or bool(eff_same_any and not enabled_other)
+            # BUGFIX-20 (N8b): In Amazon SP/SB, `negativeExact` ONLY self-blocks same-scope enabled `exact` keywords (`eff_same_exact`);
+            # it NEVER locks out `[broad]`/`[phrase]` keywords (which keep serving long-tail variants).
+            # Only `negativePhrase` (`phrase_blocked_same_camp`) self-blocks arbitrary match types (`exact`/`phrase`/`broad`).
+            is_self_blocking_same_camp = bool(phrase_blocked_same_camp) or bool(eff_same_exact)
             if is_self_blocking_same_camp:
-                blocked_list = phrase_blocked_same_camp or eff_same_exact or eff_same_any
+                blocked_list = phrase_blocked_same_camp or eff_same_exact
                 blocked_desc = "; ".join([f"'{t['text']}'[{t['match']}, bid=${t['bid']:.2f}, 30d={t['orders']}单]" for t in blocked_list[:3]])
                 neg_ids_list = item.get("negative_ids") or []
                 neg_id_tag = f", negative_id={','.join(str(x) for x in neg_ids_list[:3])}" if neg_ids_list else ""
@@ -3430,6 +3875,17 @@ def audit_active_negatives(
                 detail_reason = (
                     f"Automated Migration Funnel Active: Already targeted and active in destination campaign(s): {dest_desc}. "
                     f"Negation in {c_name} prevents internal cannibalization and protects dedicated Exact traffic. DO NOT un-negate in Broad!"
+                )
+
+            # Case A2 (BUGFIX-20 / N8b): Exact negative alongside enabled Broad/Phrase in same campaign is valid exact-query isolation
+            elif eff_same_any:
+                iso_desc = "; ".join([f"'{t['text']}'[{t['match']}, bid=${t['bid']:.2f}, 30d={t['orders']}单]" for t in eff_same_any[:3]])
+                audit_status = "BROAD_EXACT_ISOLATION"
+                recom_action = "Keep_Negated"
+                recom_val = f"Maintain Negative Exact in {c_name} (Non-Blocking Broad/Phrase Isolation)"
+                detail_reason = (
+                    f"广泛/词组仓正常精准否定隔离（非自锁）：活动 {c_name} 中的精准否定 '{q}' 仅屏蔽完全一致的精确搜索词，"
+                    f"不会锁死同活动在投广泛/词组词 {iso_desc} 的长尾变体曝光，维持否定防精准词耗损，切勿误删。"
                 )
 
             # Case B: Migrated to Exact, but currently PAUSED (Traffic Blackout vs Intentional Misfit Pause!)
@@ -4937,6 +5393,8 @@ def archive_daily_record(
         ],
         "dayparting_peak_hours": [f"{r['hour']:02d}:00" for r in dayparting_records if r.get("classification") == "PEAK_GOLDEN_HOUR"],
         "dayparting_bleeding_hours": [f"{r['hour']:02d}:00" for r in dayparting_records if r.get("classification") == "BLEEDING_OFFPEAK_HOUR"],
+        "dayparting_peak_windows": _format_hour_ranges([r["hour"] for r in dayparting_records if r.get("classification") == "PEAK_GOLDEN_HOUR"]),
+        "dayparting_bleeding_windows": _format_hour_ranges([r["hour"] for r in dayparting_records if r.get("classification") == "BLEEDING_OFFPEAK_HOUR"]),
     }
     record_file.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     return record_file
@@ -5622,15 +6080,19 @@ def evaluate_macro_scorecard(
         else:
             real_gp = round(raw_pred_gp, 2)
             profit_basis = "predict_gross_profit_fallback"
-        nat_cvr_d = max(0.0, _daily_ratio_to_pct(r.get("nature_cvr")))
+        nat_cvr_d = min(100.0, max(0.0, _daily_ratio_to_pct(r.get("nature_cvr"))))
         ad_cvr_d = max(0.0, _daily_ratio_to_pct(r.get("ad_cvr")))
+        sess_d = int(num(r.get("sessions_total") or r.get("sessions")))
+        ad_clk_d = int(num(r.get("clicks")))
+        org_sess_d = max(0, int(num(r.get("nature_click")))) if r.get("nature_click") is not None else max(0, sess_d - ad_clk_d)
         by_day[d_str] = {
             "date": d_str,
             "sales": day_sales,
             "units": vol,
             "organic_units": org_units,
             "ad_units": max(0, vol - org_units),
-            "sessions": int(num(r.get("sessions_total") or r.get("sessions"))),
+            "sessions": sess_d,
+            "organic_sessions": org_sess_d,
             "ad_spend": ad_sp,
             "contribution_profit": real_gp,
             "predict_gross_profit": real_gp,
@@ -5665,7 +6127,18 @@ def evaluate_macro_scorecard(
         sess_vals = [x["sessions"] for x in days_slice if x["sessions"] > 0]
         # BUGFIX-15 (N6): Detect trailing API 0-session lag days (sales > 0 & sessions == 0) that bias peak daily_sessions
         sess_zero_lag_days = sum(1 for x in days_slice if x["sessions"] <= 0 and (x["sales"] > 0 or x["units"] > 0))
-        nc_vals = [x["nature_cvr_pct"] for x in days_slice if x.get("nature_cvr_pct", 0) > 0]
+        # BUGFIX-23 (N11): Compute window-weighted organic CVR = sum(valid_org_units) / sum(valid_org_sessions),
+        # skipping lagged sessions=0 days, guarding against ad-click overlap denominator collapse, and capping <= 100%.
+        valid_sess_days = [x for x in days_slice if x["sessions"] > 0]
+        nc_vals = [min(100.0, x["nature_cvr_pct"]) for x in days_slice if x.get("nature_cvr_pct", 0) > 0]
+        if valid_sess_days:
+            sum_valid_org_u = sum(max(0, x.get("organic_units", 0)) for x in valid_sess_days)
+            sum_valid_sess = sum(x["sessions"] for x in valid_sess_days)
+            sum_valid_org_s_raw = sum(max(0, x.get("organic_sessions", 0)) for x in valid_sess_days)
+            eff_valid_org_s = max(sum_valid_org_s_raw, int(round(sum_valid_sess * 0.15))) if sum_valid_sess > 0 else 0
+            weighted_nat_cvr = round(min(100.0, max(0.0, sum_valid_org_u / eff_valid_org_s * 100.0)), 2) if eff_valid_org_s > 0 else 0.0
+        else:
+            weighted_nat_cvr = round(min(100.0, sum(nc_vals) / len(nc_vals)), 2) if nc_vals else 0.0
         ac_vals = [x["ad_cvr_pct"] for x in days_slice if x.get("ad_cvr_pct", 0) > 0]
         tot_sp = sum(x["ad_spend"] for x in days_slice)
         bb_vals = [x["buy_box_pct"] for x in days_slice if x["buy_box_pct"] > 0]
@@ -5690,7 +6163,7 @@ def evaluate_macro_scorecard(
             "daily_contribution_profit": round(tot_gp / n, 2),
             "daily_predict_gross_profit": round(tot_gp / n, 2),
             "daily_raw_predict_gross_profit": round(tot_raw_gp / n, 2),
-            "avg_nature_cvr_pct": round(sum(nc_vals) / len(nc_vals), 2) if nc_vals else 0.0,
+            "avg_nature_cvr_pct": weighted_nat_cvr,
             "avg_ad_cvr_pct": round(sum(ac_vals) / len(ac_vals), 2) if ac_vals else 0.0,
             "real_tacos_pct": round((tot_sp / tot_s * 100.0), 2) if tot_s > 0 else (999.0 if tot_sp > 0 else 0.0),
             "buy_box_pct": bb_pct,
@@ -5812,7 +6285,7 @@ def evaluate_macro_scorecard(
             "small_bsr": baseline_30d["small_bsr"],
         }
 
-    # Item 9e: Cross-shop shared Buy Box ASIN automatic omni_tacos linkage (e.g. cross-shop shared SBV campaign)
+    # Item 9e: Cross-shop shared Buy Box ASIN automatic omni_tacos linkage (e.g. US-MODEL-B-SBV)
     is_cross_shop_asin = bool(financial_prof and financial_prof.get("is_cross_shop_asin"))
     omni_summary = (financial_prof or {}).get("omni_shop_summary") or {}
     omni_tacos_pct = num(omni_summary.get("omni_tacos")) if is_cross_shop_asin else 0.0
@@ -5997,10 +6470,11 @@ def evaluate_macro_scorecard(
     if is_profit_opt_on_track:
         verdict = "PROFIT_OPTIMIZATION_ON_TRACK"
         verdict_cn = "【主动去肥增肌见效·日均毛利显著改善】"
+        nat_cvr_disp = f"自然CVR {recent_7d['avg_nature_cvr_pct']:.2f}%" if recent_7d.get("avg_nature_cvr_pct", 0.0) > 0 else "自然CVR 暂无有效样本"
         guidance = (
             f"主动削减低效毒流后（日均广告费 {deltas_7d_vs_prior7d['ad_spend_delta_pct']:+.1f}%），近7天日均销额虽微调 ({deltas_7d_vs_prior7d['sales_delta_pct']:+.1f}%)，"
             f"但日均预估毛利由 ${prior_7d['daily_predict_gross_profit']:.2f}/d 提升至 ${recent_7d['daily_predict_gross_profit']:.2f}/d ({gp_delta_usd:+.2f}/d, {gp_delta_pct:+.1f}%)，"
-            f"自然CVR {recent_7d['avg_nature_cvr_pct']:.2f}%；利润优化正轨推进，无需触发防缩量锁死。"
+            f"{nat_cvr_disp}；利润优化正轨推进，无需触发防缩量锁死。"
         )
     elif (sales_drop or org_drop or missed_prior_sales_floor) and not has_hard_confounder and prior_7d["daily_sales"] >= 30.0:
         verdict = "VELOCITY_SHRINKAGE_ALERT"
@@ -7196,7 +7670,7 @@ def analyze_search_terms(
                 paused_exact_by_camp_text[(c_name_k, text_k)] = entry_k
 
     # BUGFIX-1: Detect dedicated exact-only campaigns structurally (100% enabled exact keywords, not auto)
-    # even when the campaign name does not contain the substring 'exact' or '精准' (e.g. 'SP-MODEL-A-core-keyword')!
+    # even when the campaign name does not contain the substring 'exact' or '精准' (e.g. 'US-MODEL-A-...-coffee grinder')!
     exact_only_camps: set[str] = set()
     for c_low_e, klist_e in enabled_kws_by_camp.items():
         if not klist_e:
@@ -7516,12 +7990,12 @@ def analyze_search_terms(
         # ---- Branch A: ASIN Customer Queries (Strictly Product-Targeting Domain, NEVER Keyword Domain) ----
         if is_asin_term(q):
             asin_upper = q.upper()
-            own_asin_l = str((profile or {}).get("asin") or "").strip().lower()
+            own_asins_st = _get_own_variant_asins(profile, rules=rules)
             # Skip if already an explicit asinSameAs target in this campaign (handled by write_targets_tsv with full competitor profile)
             if (c_name, ql) in explicit_asin_targets_by_camp:
                 continue
-            # BUGFIX-17 (EXEC-BUG-4b): NEVER harvest own ASIN as a competitor product target!
-            if own_asin_l and ql == own_asin_l:
+            # BUGFIX-17 (EXEC-BUG-4b) + BUGFIX-22 (N10): NEVER harvest OR negate own ASIN / same-portfolio variant ASINs!
+            if ql in own_asins_st:
                 continue
             if not is_already_negated and not block_non_p0_cuts and ordn == 0 and (clk >= 8 or spend >= max(6.0, float(st_cfg["tcpa"]))):
                 waste.append(f"{asin_upper}\t{c_name}\tspend={spend:.2f}\tclk={int(clk)}\tctr={diag['ctr']}%\tcpc=${diag['cpc']:.2f}\tpos={diag['inferred_placement']}\ttag=BLEEDING_ASIN_QUERY\taction=Negative_Target")
@@ -8859,7 +9333,7 @@ def write_targets_tsv(
                             "reason": f"[竞品ASIN投放] {reason_text}{timing_rec}",
                         })
                 elif action_code == "Negative_Target" and not block_non_p0_cuts:
-                    if not (ord_7d >= 1 and acos(sp_7d, sl_7d) <= eval_target_acos):
+                    if str(c_info.get("asin") or "").strip().lower() not in _get_own_variant_asins(profile) and not (ord_7d >= 1 and acos(sp_7d, sl_7d) <= eval_target_acos):
                         bulk_adjustments.append({
                             "action_type": "Negative_Target",
                             "campaign": c_info["campaign_name"],
@@ -9301,10 +9775,9 @@ def resolve_entity_action_conflicts(
         if not act or not camp or not ent_low:
             continue
 
-        # 0a. Ironclad Global Pre-Flight Compliance & Hard Domain Firewall Veto + Own-ASIN Harvest Guard (BUGFIX-17/4b)
-        if act == "Harvest_ASIN":
-            own_asin_res = str((profile or {}).get("asin") or "").strip().lower()
-            if own_asin_res and ent_low == own_asin_res:
+        # 0a. Ironclad Global Pre-Flight Compliance & Hard Domain Firewall Veto + Own/Variant ASIN Guard (BUGFIX-17/4b + BUGFIX-22/N10)
+        if act in ("Harvest_ASIN", "Negative_Target"):
+            if ent_low in _get_own_variant_asins(profile, rules=rules):
                 continue
         if act in POSITIVE_RECOMMENDATION_ACTIONS or re.search(r"(?:Unpause|Harvest|Boost|Elevate|Probe_Bid_Recovery|Recover)", act, re.I):
             fw_hit, _, _ = check_global_compliance_firewall(ent_low, profile, rules)
@@ -10763,72 +11236,29 @@ def assemble_and_write_adjustments(
                     "reason": f"【碎片化低效孤岛归档】活动仅投放 {kw_cnt} 个词且低产高耗（30d仅 {int(ord_30d)} 单, ACOS {c_ac_txt}，已豁免新仓<21天及核心作战词单仓），迁移有效词后归档聚合预算至主仓。",
                 })
 
-    # 11.5 Dayparting schedule recommendations (§7.5 60-order sample-size gate)
-    total_ad_orders_30d_dp = sum(int(num(c.get("ord"))) for c in camps if c.get("state") == "enabled")
-    min_dp_orders = int(rcfg.get("daypart_min_orders_30d", 60))
-    dayparting_gate_info = {
-        "total_ad_orders_30d": total_ad_orders_30d_dp,
-        "min_orders_required": min_dp_orders,
-        "passed": bool(total_ad_orders_30d_dp >= min_dp_orders),
-    }
-    if dayparting_records and dayparting_gate_info["passed"]:
-        total_active_budget = sum(num(c.get("budget")) for c in camps if c.get("state") == "enabled")
-        total_daily_spend = sum(num(c.get("spend_30d") or c.get("spend")) / 30.0 for c in camps if c.get("state") == "enabled")
-        budget_utilization = (total_daily_spend / total_active_budget) if total_active_budget > 0 else 0.0
-
-        morning_peak = [r["hour"] for r in dayparting_records if r["classification"] == "PEAK_GOLDEN_HOUR" and 6 <= r["hour"] <= 11]
-        evening_peak = [r["hour"] for r in dayparting_records if r["classification"] == "PEAK_GOLDEN_HOUR" and 15 <= r["hour"] <= 21]
-        bleed_hours = [r["hour"] for r in dayparting_records if r["classification"] == "BLEEDING_OFFPEAK_HOUR"]
-
-        if budget_utilization >= 0.80:
-            if morning_peak:
-                m_str = ", ".join(f"{h:02d}:00" for h in sorted(morning_peak))
-                all_final_adjustments.append({
-                    "action_type": "Dayparting_Budget_Pacing",
-                    "campaign": "Portfolio/All_Active_SP",
-                    "target_entity": f"Morning Peak [{m_str}]",
-                    "match_type": "schedule",
-                    "current_value": "Baseline Budget/Bid (100%)",
-                    "recommended_value": "+0% ~ +5% Neutral Hold",
-                    "reason": f"【预算早竭防御】：大盘日预算利用率达 {budget_utilization*100:.1f}% (>=80%)；早间保持平价续航，防止下午前打空预算错失晚间高峰。",
-                })
-            if evening_peak and not freeze_expansion:
-                e_str = ", ".join(f"{h:02d}:00" for h in sorted(evening_peak))
-                all_final_adjustments.append({
-                    "action_type": "Dayparting_Boost",
-                    "campaign": "Portfolio/All_Active_SP",
-                    "target_entity": f"Evening Prime Peak [{e_str}]",
-                    "match_type": "schedule",
-                    "current_value": "Baseline Budget/Bid (100%)",
-                    "recommended_value": "+15% ~ +20% Bid Schedule",
-                    "reason": "晚间高转化黄金窗口（出单密集且投产优异），重点加注 +15%~+20% 抢占首屏红利。",
-                })
-        elif not freeze_expansion:
-            peak_hours = [r["hour"] for r in dayparting_records if r["classification"] == "PEAK_GOLDEN_HOUR"]
-            if peak_hours:
-                peak_str = ", ".join(f"{h:02d}:00" for h in sorted(peak_hours))
-                all_final_adjustments.append({
-                    "action_type": "Dayparting_Boost",
-                    "campaign": "Portfolio/All_Active_SP",
-                    "target_entity": f"Peak Hours [{peak_str}]",
-                    "match_type": "schedule",
-                    "current_value": "Baseline Budget/Bid (100%)",
-                    "recommended_value": "+15% ~ +20% Bid Schedule",
-                    "reason": "高转化黄金时段，分时策略配置 +15%~+20% 溢价放大首屏单量。",
-                })
-
-        if bleed_hours and not block_non_p0_cuts:
-            bleed_str = ", ".join(f"{h:02d}:00" for h in sorted(bleed_hours))
-            rec_sched = "-15% ~ -20% Bid Throttle" if shrinkage_guard else "-25% ~ -30% Bid Throttle"
-            all_final_adjustments.append({
-                "action_type": "Dayparting_Throttle",
-                "campaign": "Portfolio/All_Active_SP",
-                "target_entity": f"Bleeding Hours [{bleed_str}]",
-                "match_type": "schedule",
-                "current_value": "Baseline Budget/Bid (100%)",
-                "recommended_value": rec_sched,
-                "reason": f"低转化高耗散时段（仅浏览少购买，30d样本={total_ad_orders_30d_dp}单>={min_dp_orders}单门槛），分时策略降权控费，基础竞价折后底价不低于 ${(kw_fl_frg if use_elevated_floor else kw_fl_std):.2f}。",
-            })
+    # 11.5 Dayparting schedule recommendations (§7.5 single-source reconciler + 60-order sample gate)
+    dp_plan = reconcile_dayparting_plan(
+        dayparting_records=dayparting_records,
+        camps=camps,
+        kws=kws,
+        targets=targets,
+        stage_ctx=stage_ctx_eff,
+        scaled_thresholds=st_cfg,
+        shrinkage_guard=shrinkage_guard,
+        use_elevated_floor=use_elevated_floor,
+        rcfg=rcfg,
+    )
+    dayparting_gate_info = dp_plan["gate_info"]
+    if dp_plan["records"] and isinstance(dayparting_records, list):
+        dayparting_records[:] = dp_plan["records"]
+    if dp_plan["table_lines"]:
+        dayparting_table_lines = dp_plan["table_lines"]
+        tsv(
+            dest / "dayparting_analysis.tsv",
+            "hour_window\tspend\tad_orders\tstore_orders\tcvr\tacos\tcpc\tclassification\trecommendation",
+            dayparting_table_lines,
+        )
+    all_final_adjustments.extend(dp_plan["bulk_actions"])
 
     # High Refund Unit-Economics Hard Brake (gated by minimum spend floor!)
     is_high_refund = bool(financial_prof and financial_prof.get("refund_rate", 0) >= refund_lv2)
@@ -10982,6 +11412,29 @@ def assemble_and_write_adjustments(
 
     active_neg_pairs_set = {(str(cn_n).lower(), str(q_n).lower()) for (cn_n, q_n) in (active_neg_dict or {}).keys()}
     known_neg_set = {str(x).lower().strip() for x in (known_negatives or set())}
+    src_indir_adj = Path(args.indir) if getattr(args, "indir", None) else None
+    removed_neg_by_pair, removed_neg_by_id = _parse_ad_op_logs_removed_negatives(src_indir_adj)
+    static_neg_cov_adj = (profile or {}).get("static_negatives_coverage") or evaluate_static_negatives_coverage(src_indir_adj, meta)
+    own_asins_inh = _get_own_variant_asins(profile, meta, rules)
+
+    def _is_neg_still_active_in_snapshot(camp_l: str, ent_l: str, mt_l: str) -> bool:
+        want_ph = ("phrase" in mt_l)
+        for (nc_k, nq_k), ni_v in (active_neg_dict or {}).items():
+            if str(nc_k).strip().lower() == camp_l and str(nq_k).strip().lower() == ent_l:
+                if not isinstance(ni_v, dict):
+                    return True
+                sc_list = ni_v.get("scoped_entries")
+                if isinstance(sc_list, list) and sc_list:
+                    return any(
+                        (("phrase" in str(se.get("neg_match_type") or se.get("match_type") or "").lower())
+                         or ("词组" in str(se.get("neg_status") or se.get("raw_label") or ""))
+                         or ("phrase" in str(se.get("neg_status") or se.get("raw_label") or "").lower())) == want_ph
+                        for se in sc_list if isinstance(se, dict)
+                    )
+                nm = str(ni_v.get("neg_match_type") or ni_v.get("match_type") or "").lower()
+                ns = str(ni_v.get("neg_status") or "")
+                return (("phrase" in nm) or ("词组" in ns) or ("phrase" in ns.lower())) == want_ph
+        return False
 
     def _get_live_entity_snapshot(camp_s: str, mt_s: str, ent_s: str) -> dict:
         c_obj = camp_lookup_all.get(camp_s) or {}
@@ -11149,6 +11602,24 @@ def assemble_and_write_adjustments(
                 elif p_act == "Negative_Target" and ((camp_s.lower(), ent_s) in active_neg_pairs_set or ent_s in known_neg_set):
                     backend_executed = True
                     exec_val_desc = "negative_target_confirmed"
+                elif p_act == "Remove_Negative" and not _is_neg_still_active_in_snapshot(camp_s.lower(), ent_s, mt_s):
+                    # BUGFIX-19 (N8a): Confirm Remove_Negative execution ONLY via op-log ARCHIVED/DELETED/归档/移除
+                    # after first_recommended_date OR provably non-truncated static negative snapshot (NEVER under PARTIAL_TRUNCATED!)
+                    op_rem_hit = removed_neg_by_pair.get((camp_s.lower(), ent_s))
+                    if not op_rem_hit:
+                        for m_nid in re.findall(r"negative_id=([0-9,]+)", str(pend_rec.get("current_value") or "")):
+                            for nid_tok in m_nid.split(","):
+                                if nid_tok.strip() in removed_neg_by_id:
+                                    op_rem_hit = removed_neg_by_id[nid_tok.strip()]
+                                    break
+                            if op_rem_hit:
+                                break
+                    if op_rem_hit and (not p_first_dt or not op_rem_hit.get("event_date_cmp") or op_rem_hit["event_date_cmp"] >= p_first_dt):
+                        backend_executed = True
+                        exec_val_desc = f"op_log_archived({op_rem_hit.get('event_date_cmp') or today_str}:{op_rem_hit.get('status', 'ARCHIVED')})"
+                    elif _is_static_neg_non_truncated_for_pending(static_neg_cov_adj, camp_lookup_all.get(camp_s), camp_s, mt_s, ent_s):
+                        backend_executed = True
+                        exec_val_desc = "static_negatives_absent(non_truncated)"
                 elif p_act in ("Harvest_To_Exact", "Converge_Harvest_To_Exact") and (camp_s, "exact", ent_s) in kw_30d_by_camp_mt_ent:
                     backend_executed = True
                     exec_val_desc = f"exact_created(${live_snap['bid']:.2f})"
@@ -11219,8 +11690,9 @@ def assemble_and_write_adjustments(
         kws=kws, camps=camps,
     )
 
-    # BUGFIX-1: Pre-index enabled active keywords per campaign & enabled non-exact keywords + search-term 30d/7d orders for §11.7b inheritance audit
+    # BUGFIX-1 + BUGFIX-19/20: Pre-index enabled active keywords (all & exact-only) per campaign + search-term 30d/7d orders for §11.7b
     enabled_kws_by_camp_inh: dict[str, list[str]] = defaultdict(list)
+    enabled_exact_kws_by_camp_inh: dict[str, list[str]] = defaultdict(list)
     enabled_non_exact_kws_inh: list[str] = []
     for kw_i_m in (kws or []):
         if str(kw_i_m.get("state") or "enabled").lower().strip() != "enabled":
@@ -11231,8 +11703,11 @@ def assemble_and_write_adjustments(
             continue
         kt_i_m = v2p.strip_invisible_unicode(kw_i_m.get("keyword_text") or kw_i_m.get("targeting_text") or "").strip()
         if kt_i_m and cn_i_m:
+            mt_i_m = str(kw_i_m.get("match_type") or "").lower().strip()
             enabled_kws_by_camp_inh[cn_i_m.lower()].append(kt_i_m)
-            if str(kw_i_m.get("match_type") or "").lower().strip() in ("broad", "phrase") and not _is_non_sp_campaign(camp_lookup_all.get(cn_i_m), cn_i_m):
+            if mt_i_m == "exact":
+                enabled_exact_kws_by_camp_inh[cn_i_m.lower()].append(kt_i_m)
+            elif mt_i_m in ("broad", "phrase") and not _is_non_sp_campaign(camp_lookup_all.get(cn_i_m), cn_i_m):
                 enabled_non_exact_kws_inh.append(kt_i_m)
 
     # Search-term 30d orders lookup (so §11.7b cancels inherited Negative_Exact on converting search terms not in kw_lookup!)
@@ -11568,6 +12043,7 @@ def assemble_and_write_adjustments(
 
         cur_bk_str = f"${live_m['bid']:.2f}" if live_m["exists"] and live_m["bid"] > 0 else live_m["ent_state"]
         superseded_reason = ""
+        resolution_action_override = ""
         reclamped_cur_val = None
         reclamped_rec_val = None
         reclamped_path = None
@@ -11587,8 +12063,8 @@ def assemble_and_write_adjustments(
             superseded_reason = f"所属活动({live_m['camp_state']})或投放实体({live_m['ent_state']})已非启用状态，无需重复执行"
         elif (p_act in POSITIVE_RECOMMENDATION_ACTIONS or re.search(r"(?:Unpause|Harvest|Boost|Elevate|Probe_Bid_Recovery|Recover)", p_act, re.I)) and fw_hit_m:
             superseded_reason = f"触发全局合规/错品类防火墙({fw_rsn_m})，依法撤销正向推荐"
-        elif p_act == "Harvest_ASIN" and str((profile or {}).get("asin") or "").strip().lower() and ent_m == str((profile or {}).get("asin") or "").strip().lower():
-            superseded_reason = "BUGFIX-17(4b)自ASIN硬拦截：禁止将本品自有ASIN作为竞品定向收割(Harvest_ASIN)，依法撤销"
+        elif p_act in ("Harvest_ASIN", "Negative_Target") and ent_m in own_asins_inh:
+            superseded_reason = f"BUGFIX-22(N10)自ASIN硬拦截：禁止对本品及同组合变体自有ASIN({ent_m.upper()})执行 {p_act}，依法撤销"
         elif freeze_expansion and p_act in (
             "Elevate_To_TOS", "Boost_Ascender_TOS", "Increase_Budget",
             "Harvest_To_Exact", "Harvest_ASIN", "Converge_Harvest_To_Exact",
@@ -11741,13 +12217,30 @@ def assemble_and_write_adjustments(
                     recent_cpc=live_m.get("cpc30", 0.0),
                     camp_tos=num(c_obj_m.get("tos")),
                 )
+        elif p_act == "Remove_Negative":
+            # BUGFIX-19 (N8a) + BUGFIX-20 (N8b): Resolve stale/false Remove_Negative when no longer self-blocking
+            # (e.g. Broad/Phrase non-blocking negativeExact or exact target no longer enabled), while preserving true
+            # self-blocking items under PARTIAL_TRUNCATED!
+            is_ph_rn = ("phrase" in mt_m) or ("词组" in p_rec)
+            if is_ph_rn:
+                still_blocking_rn = any(v2p.is_phrase_negative_blocking_kw(ent_m, akw) for akw in enabled_kws_by_camp_inh.get(camp_m.lower(), []))
+                if not still_blocking_rn:
+                    superseded_reason = "BUGFIX-19(N8a)状态复核：该词组否定(negativePhrase)在同活动已无匹配在投关键词，不再构成自锁，依法销账"
+                    resolution_action_override = "RESOLVED_BY_DATA"
+            else:
+                still_blocking_rn = any(v2p.is_exact_close_variant_collision(ent_m, akw) for akw in enabled_exact_kws_by_camp_inh.get(camp_m.lower(), []))
+                if not still_blocking_rn:
+                    superseded_reason = "BUGFIX-19/20(N8a/N8b)状态复核：该精准否定(negativeExact)在同活动已无匹配在投精准词(系广泛/词组正常隔离或原精准词已停投)，不再构成自锁，依法销账"
+                    resolution_action_override = "RESOLVED_BY_DATA"
         elif p_act in ("Negative_Exact", "Negative_Target", "Negative_Phrase"):
             # BUGFIX-1 (CRITICAL): Immediately supersede any inherited Negative_Exact / Negative_Phrase that self-blocks
             # an enabled active keyword via Amazon singular/plural/punctuation close-variant equivalence!
             camp_en_kws_m = enabled_kws_by_camp_inh.get(camp_m.lower(), [])
             st_ord_m, st_sp_m, st_sl_m = st_orders_by_camp_q.get((camp_m.lower(), ent_m), (0, 0.0, 0.0))
             st_ac_m = acos(st_sp_m, st_sl_m) if st_sl_m > 0 else 999.0
-            if p_act == "Negative_Exact" and camp_en_kws_m and any(v2p.is_exact_close_variant_collision(ent_m, akw) for akw in camp_en_kws_m):
+            if p_act == "Negative_Target" and ent_m in own_asins_inh:
+                superseded_reason = f"BUGFIX-22(N10)自ASIN硬拦截：禁止对本品及同组合变体自有ASIN({ent_m.upper()})执行 Negative_Target，依法撤销"
+            elif p_act == "Negative_Exact" and camp_en_kws_m and any(v2p.is_exact_close_variant_collision(ent_m, akw) for akw in camp_en_kws_m):
                 superseded_reason = "BUGFIX-1硬拦截：单复数/标点近义精确否定会误杀同活动在投关键词致曝光归零，依法撤销"
             elif p_act == "Negative_Exact" and _is_non_sp_campaign(c_obj_m, camp_m):
                 superseded_reason = "BUGFIX-5跨广告类型隔离：禁止将SP搜索词精准否定继承写入SB/SBV/SD品牌展示活动，依法撤销"
@@ -11825,7 +12318,7 @@ def assemble_and_write_adjustments(
                 "prior_recommended_value": p_rec,
                 "current_backend_value": cur_bk_str,
                 "inheritance_status": "SUPERSEDED_BY_DATA",
-                "resolution_action": "CANCELLED_BY_NEW_DATA",
+                "resolution_action": resolution_action_override or "CANCELLED_BY_NEW_DATA",
                 "five_dim_evidence": _format_five_dim_evidence(rk_m, live_m, superseded_reason),
             })
         else:
@@ -12316,6 +12809,7 @@ def write_summary(
             f"v2_dayparting_sample_gate\tpassed={dayparting_gate_info.get('passed')}"
             f"\torders_30d={dayparting_gate_info.get('total_ad_orders_30d', 0)}"
             f"\tmin_required={dayparting_gate_info.get('min_orders_required', 60)}"
+            f"\tbudget_util_pct={dayparting_gate_info.get('budget_utilization_pct', 0.0)}%"
         )
     if ledger_calibration and ledger_calibration.get("calibration_alerts"):
         summary.append("v2_ledger_calibration_alerts\t" + " | ".join(ledger_calibration["calibration_alerts"]))
@@ -12499,24 +12993,25 @@ def write_summary(
         summary.append(f"listing_traffic_macro\tsessions={tot_sess}\tpageviews={traffic_prof.get('page_views_total', 0)}\tmobile_share={mob_share:.1f}%\tbuy_box={traffic_prof.get('buy_box_percentage', 0):.1f}%\tattribution_lag={traffic_prof.get('attribution_lag', False)}")
         summary.append(f"listing_cvr_comparison\tad_cvr={traffic_prof.get('ad_cvr', 0):.2f}%\tnature_cvr={traffic_prof.get('nature_cvr', 0):.2f}%\ttacos={traffic_prof.get('tacos', 0):.2f}%\tadv_sales_share={traffic_prof.get('adv_sales_share', 0):.2f}%")
     if dayparting_records:
-        peak_hrs = [f"{r['hour']:02d}:00" for r in dayparting_records if r["classification"] == "PEAK_GOLDEN_HOUR"]
-        bleed_hrs = [f"{r['hour']:02d}:00" for r in dayparting_records if r["classification"] == "BLEEDING_OFFPEAK_HOUR"]
+        peak_hr_nums = sorted(r["hour"] for r in dayparting_records if r["classification"] == "PEAK_GOLDEN_HOUR")
+        bleed_hr_nums = sorted(r["hour"] for r in dayparting_records if r["classification"] == "BLEEDING_OFFPEAK_HOUR")
+        peak_wins = _format_hour_ranges(peak_hr_nums)
+        bleed_wins = _format_hour_ranges(bleed_hr_nums)
+        peak_hrs = [f"{h:02d}:00-{h:02d}:59" for h in peak_hr_nums]
+        bleed_hrs = [f"{h:02d}:00-{h:02d}:59" for h in bleed_hr_nums]
+        summary.append(f"dayparting_peak_windows\t{peak_wins if peak_wins else 'None'}")
+        summary.append(f"dayparting_bleeding_windows\t{bleed_wins if bleed_wins else 'None'}")
         summary.append(f"dayparting_peak_hours\t{', '.join(peak_hrs) if peak_hrs else 'None'}")
         summary.append(f"dayparting_bleeding_hours\t{', '.join(bleed_hrs) if bleed_hrs else 'None'}")
     if kws:
-        timing_kws = [k for k in kws if k.get("is_apply_time")]
+        timing_kws = [k for k in kws if _is_item_dayparting_active(k)]
         summary.append(f"dayparting_keywords_active\t{len(timing_kws)} / {len(kws)}")
     if targets:
-        timing_targets = [t for t in targets if t.get("is_apply_time")]
+        timing_targets = [t for t in targets if _is_item_dayparting_active(t)]
         summary.append(f"dayparting_targets_active\t{len(timing_targets)} / {len(targets)}")
-    all_timing_templates = set()
-    for item in (kws or []) + (targets or []):
-        if item.get("is_apply_time"):
-            for t in item.get("applied_templates") or []:
-                if t.get("name"):
-                    all_timing_templates.add(t.get("name"))
+    all_timing_templates = _collect_active_dayparting_templates(camps=camps, kws=kws, targets=targets)
     if all_timing_templates:
-        summary.append(f"dayparting_active_templates\t{', '.join(sorted(all_timing_templates))}")
+        summary.append(f"dayparting_active_templates\t{', '.join(all_timing_templates)}")
     if diff_events:
         summary.append(f"diff_events_detected\t{' ; '.join(diff_events[:5])}")
     if xydc_map:
@@ -12706,6 +13201,9 @@ def main() -> None:
 
     # Sync settled v2 stage_ctx & thresholds back to profile & financial_profile.json
     profile["static_negatives_coverage"] = evaluate_static_negatives_coverage(src=src, meta=meta)
+    profile["own_variant_asins"] = sorted(_collect_own_variant_asins(
+        profile=profile, meta=meta, src=src, asin_campaigns=asin_campaigns, xydc_traffic=xydc_traffic, rules=rules
+    ))
     profile["stage_context"] = {k: v for k, v in stage_ctx.items() if k != "config"}
     profile["stage_mode"] = stage_ctx["stage_mode"]
     profile["peak_overlay"] = stage_ctx["peak_overlay"]
@@ -12844,6 +13342,30 @@ def main() -> None:
         scaled_thresholds=scaled_thresholds,
         active_neg_dict=early_active_neg_dict,
     )
+    # Reconcile dayparting with settled stage_ctx & thresholds before archiving daily_record
+    if dayparting_records:
+        _is_frag_dp = (traffic_prof or {}).get("organic_readiness") == "ORGANIC_FRAGILE"
+        _is_ref_dp = bool(financial_prof and num(financial_prof.get("refund_rate")) >= float((stage_ctx.get("config") or {}).get("refund_lv1", 12.0)))
+        _early_dp = reconcile_dayparting_plan(
+            dayparting_records=dayparting_records,
+            camps=camps,
+            kws=kws,
+            targets=targets,
+            stage_ctx=stage_ctx,
+            scaled_thresholds=scaled_thresholds,
+            shrinkage_guard=bool(macro_prelim.get("velocity_shrinkage_guard")),
+            use_elevated_floor=bool(_is_frag_dp or _is_ref_dp),
+            rcfg=stage_ctx.get("config"),
+        )
+        dayparting_records = _early_dp["records"]
+        dayparting_table_lines = _early_dp["table_lines"]
+        if dayparting_table_lines:
+            tsv(
+                dest / "dayparting_analysis.tsv",
+                "hour_window\tspend\tad_orders\tstore_orders\tcvr\tacos\tcpc\tclassification\trecommendation",
+                dayparting_table_lines,
+            )
+
     # BUGFIX-9 (D6): Anchor daily_record recorded_at to gen_time_str / meta.fetched_at instead of wall-clock datetime.now()!
     _, ref_rec_dt = _derive_gen_date_and_dt(gen_time_str)
     now_iso = ref_rec_dt.isoformat()

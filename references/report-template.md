@@ -1,5 +1,8 @@
 # 报告模板（v2 阶段驱动 · 13 节全量深度操盘版）
 
+> **配套离线 HTML 实操视图（v2.2.4）**：交付 `.md` 并通过 `validate_playbook_report.py` 后，运行 `scripts/render_html_report.py --report <手册.md>` 自动生成同名离线单文件 `.html` 调价驾驶舱（默认聚焦第 5 章活动卡片与改前→改后高亮，同时完整保留 13 章）。
+> **前端视觉与交互设计样板**：详见 [references/report-template.html](report-template.html)（可直接双击在浏览器离线预览）。
+
 写到 `outputs/{ASIN}-{country}-ads-playbook-{YYYYMMDD-HHmmss}.md`。配套导出 `outputs/{ASIN}-{country}-bulk-adjustments-{YYYYMMDD-HHmmss}.tsv`（严格 7 列）、`outputs/{ASIN}-{country}-action-plan-details-{YYYYMMDD-HHmmss}.tsv`、`outputs/{ASIN}-{country}-next-cycle-queue-{YYYYMMDD-HHmmss}.tsv`、`outputs/{ASIN}-{country}-core-keyword-battlecard-{YYYYMMDD-HHmmss}.tsv`、`outputs/{ASIN}-{country}-budget-reallocation-{YYYYMMDD-HHmmss}.tsv`、`outputs/{ASIN}-{country}-brand-display-health-{YYYYMMDD-HHmmss}.tsv`、`outputs/{ASIN}-{country}-rank-synergy-{YYYYMMDD-HHmmss}.tsv`、`outputs/{ASIN}-{country}-macro-scorecard-{YYYYMMDD-HHmmss}.json`（以及存在盲区词/竞品对标时的 `xydc-blindspot-opportunities` 与 `xydc-competitor-benchmark` 表）。严禁覆盖历史旧报告，保留全部带时间戳的历史文件便于多期纵向对比。聊天窗口中同步交付 5 段式核心诊断摘要 + 今日执行清单，绝不只丢文件路径。
 
 **全局排版与数据铁律**：
@@ -117,9 +120,9 @@
 - **广告 vs 自然转化承接力深度比对**：对比 **广告转化率 (`Ad CVR`) vs 自然转化率 (`Nature CVR`)**、广告销售占比 (`Adv Sales Share`) 与全店 `TACOS`（如存在跨期归因滞后 `attribution_lag == True`，在此明示修正说明）。
 
 ### 1.3 24 小时与周度分时转化画像、近 4 周趋势演进及领星多层级分时策略对账 (`dayparting_analysis.tsv` & `weekly_trends.tsv`)
-- **分时 60 单样本门槛核验 (`daypart_min_orders_30d`)**：交代全组合近 30d 在跑广告订单总数是否达到 `≥ 60` 单门槛（样本不足时显式标注“跳过分时调价，避免低样本噪声误调”）。
-- **领星多层级分时落地穿透核验**：逐层核查活动层、关键词层 (`dayparting_keywords_active`)、商品投放层 (`dayparting_targets_active`) 已绑定的领星分时模板名称、`is_apply_time` 状态与 `timing_base_value` 分时基准值（强调所有分时实体改价必须锚定并同步更新 `timing_base_value`，绝不误拿高峰瞬时出价算降价；分时良性豁免须同时满足 `ord_7d > 0` 且 `acos_7d ≤ 目标 × 1.35`）。
-- **黄金出单高峰窗口 (`PEAK_GOLDEN_HOUR`) vs 流血低效耗散窗口 (`BLEEDING_OFFPEAK_HOUR`)**：用真实分时花费、单量、CVR、ACOS、CPC 数据说话；结合活动**日预算利用率与日内超预算时间 (`avg_over_budget_time`)** 执行早竭防御（利用率 `≥ 80%` 或存在日内早竭断流时严禁早间盲加溢价，优先压低凌晨低效期并将火力留给晚间超级高峰），兼顾美东/美西 3 小时跨时区平权与日均加权 CPC 良性上浮去偏。
+- **分时 60 单样本门槛核验 (`daypart_min_orders_30d`)**：交代全组合近 30d 在跑广告订单总数是否达到 `≥ 60` 单门槛（样本不足时显式标注“跳过分时调价，避免低样本噪声误调”，与 `dayparting_analysis.tsv` 及 `bulk_adjustments.tsv` 保持 100% 一致）。
+- **领星多层级分时落地穿透核验与模板对账铁律**：逐层核查活动层、关键词层 (`dayparting_keywords_active`)、商品投放层 (`dayparting_targets_active`) 已绑定的领星分时模板名称 (`dayparting_active_templates`)、`is_apply_time` 状态与 `timing_base_value` 分时基准值（强调所有分时实体改价必须锚定并同步更新 `timing_base_value`，绝不误拿高峰瞬时出价算降价；分时良性豁免须同时满足 `ord_7d > 0` 且 `acos_7d ≤ 目标 × 1.35`）。**因为领星接口仅返回模板名而不返回模板内部小时细则，严禁在报告或批量表中脱离 24h 实盘数据笼统写“维持/沿用原模板”或照搬旧宽泛区间（如 `00:00-05:59`），必须明确要求运营进领星分时后台核对并将模板时段收敛至本次实盘闭区间（精确写到 `:59`，如 `00:00-01:59`），其余已转好过渡时段恢复基准 `100%`。**
+- **黄金出单高峰窗口 (`PEAK_GOLDEN_HOUR`) vs 流血低效耗散窗口 (`BLEEDING_OFFPEAK_HOUR`)**：用真实分时花费、单量、CVR、ACOS、CPC 数据说话，统一使用明确闭区间 `HH:00-HH:59`（与 `dayparting_analysis.tsv` 和 `bulk_adjustments.tsv` 中 `Dayparting_*` 行的时段及幅度 100% 逐字一致）；结合活动**日预算利用率与日内超预算时间 (`avg_over_budget_time`)** 执行早竭防御（利用率 `≥ 80%` 时 `00:00-11:59` 早间高峰降级为 `+0%~+5%` 续航、火力留给 `12:00-23:59` 午后/晚间实测高峰 `+15%~+20%`；流血窗口常规 `-25%~-30%` / 缩量 `-15%~-20%`，凌晨降幅硬上限 `≤ 35%` 兼顾美东/美西 3 小时跨时区平权）。
 - **周度星期转化走势与近 4 周趋势演进 (`weekly_trends.tsv`)**：对比近 4 个自然周的花费、广告销售额、订单数、CPC、CVR 与 ACOS 周度演进轨迹，同时指出周内（周一至周日）高投产日与低效日差异及预算节奏建议。
 
 ### 1.4 秒杀、优惠券与日常价格异动全景排查 (`deal_info.json` — 西柚 `get_asin_info_trends` + 领星促销交叉核验)
@@ -360,7 +363,7 @@ flowchart TD
    - `- [ ]` 逐条列出今天需要修改 `TOS / PP / ROS` 的活动名、`现在值 → 改后值`，以及需同步执行 `[例外 E3]` `Compensated_Base_Bid_Floor` 托底或 `[例外 E4]` / `[例外 E5]` `Anti_Drift_Base_Bid_Throttle` 防漂移/站外止血联动调价的广告组默认基础竞价（明确标注：凡本条改了溢价的活动，其下属关键词今日绝不叠砍基础竞价！）。
 3. **【第 2 顺位·关键词与商品投放基础竞价精调 & 领星分时基准值同步】**
    - `- [ ]` 逐条列出需上调冲刺（`Tier 2` / `Elevate_To_TOS` / 休克回踩 `Probe_Bid_Recovery`）与柔性下调（`Tier 1` 防内耗 / 动态保本降价）的具体活动、实体名、匹配方式与 `现在基础竞价 → 建议基础竞价`；
-   - `- [ ]` **领星 ERP 分时特别提醒**：点名所有 `is_apply_time == True` 的调价词条，提醒运营必须在领星后台同步修改分时模板基准值 (`timing_base_value`)，防止整点被旧基准值覆盖回弹！
+   - `- [ ]` **领星 ERP 分时特别提醒**：① 点名所有 `is_apply_time == True` 的调价词条，提醒运营必须在领星后台同步修改分时模板基准值 (`timing_base_value`)，防止整点被旧基准值覆盖回弹；② 如存在 `Dayparting_*` 分时调度建议且已绑定分时模板，逐一写出与 `1.3` 节及 `bulk_adjustments.tsv` 完全一致的精确闭区间（`HH:00-HH:59`），提醒运营进领星分时后台核对收敛（严禁笼统“维持原模板”）。
 4. **【第 3 顺位·赢家词收割、断流词复活、孤儿词归仓与西柚 Tier 5 自然盲区拓词】**
    - `- [ ]` 列出录入目标精准主仓的新增精准词（含赢家收割词、复活 `Unpause` 词、西柚 `Tier 5` 盲区潜力词）及倒推起步基础竞价；注明软交接第 1 阶段原仓保留观察 3-5 天后再否定。
 5. **【今日锁定·坚决不碰清单】**
@@ -408,7 +411,7 @@ flowchart TD
 2. **13 节 + 12 必选子节完整性核验**：是否完整包含 `## 0` 至 `## 12` 全部 13 个一级章节及全部 12 个必选子节（首屏复核速览卡、`0.0`、`0.2`、`0.3`、`0.4`、`1.3`、`1.4`、`1.8`、`1.9.1`、`1.9.2`、`1.9.3`、`2.1`、`2.2`），没有任何缩水、合并跳节或省略在跑活动？
 3. **阶段目标、双口径保本、COGS 与单杠杆核验**：`0.0` 阶段目标卡与 `0.3` 双口径保本（含 `DATA_MISSING: COGS` 与 `<8%` `STOP_LOSS` 不可持续区）是否一致？同一活动是否严守单杠杆原则与统一步长上限（含多期 `planned_path` 与 `next_cycle_queue.tsv`）？分时词降价是否严格小于 `timing_base_value`？`2.1`/`2.2` 是否交代 §10 达成率校准与未执行建议三态继承？
 4. **西柚洞察 (`xydc-mcp`) 全链路落地核验**：第 `0.2` 节竞品西柚自然流量护城河、第 `1.4` 节西柚每日价格/秒杀轨迹、第 `1.9` 节（`1.9.1` 本品流量得分+父体四渠道+14d 收录词/BSR 趋势、`1.9.2` 双轨五阶矩阵含 `0~100%` 真实流量占比与 `ΔOR`/`ΔSP`、`1.9.3` Tier 5 自然盲区拓词表）以及第 `5` 节四行卡片排名行是否全部真实填入？
-5. **第 4 节总表、第 5 节活动详情与 `bulk_adjustments.tsv` 三方 100% 一致**：同一活动的竞价策略（含 `Cohort%`）、日内超预算（`OOB`）、`TOS/PP/ROS`、`OFF AMAZON` 站外表现、默认基础竞价及同一关键词的建议动作与金额是否三处完全一致？
+5. **第 4 节总表、第 5 节活动详情、第 `1.3` 节分时与 `bulk_adjustments.tsv` 100% 一致**：同一活动的竞价策略（含 `Cohort%`）、日内超预算（`OOB`）、`TOS/PP/ROS`、`OFF AMAZON` 站外表现、默认基础竞价、同一关键词的建议动作与金额，以及分时 `HH:00-HH:59` 限流/加码区间与幅度是否全部逐字一致（零“维持原模板”笼统表述、零把实盘已转好过渡时段误并入限流区间）？
 6. **北极星总览与缩量防线核验**：第 `0.4` 节与第 `10.2` 节是否准确呈现 `macro_scorecard.tsv` 真实销售、日均预估毛利、自然单/自然 CVR 与真实 TACOS 走势，并在触发 `VELOCITY_SHRINKAGE_ALERT` 时严禁继续顺周期大砍核心出单仓？
 7. **防名称后缀碰撞与真实继承出价对齐**：是否存在因粗糙后缀匹配导致的跨活动数据串流？关键词/投放项未单独设出价时是否准确继承所属广告组/投放项真实的 `default_bid`？
 8. **单变量互斥锁与状态隔离**：当期修改了位置溢价的活动是否严格拦截了同日降基础竞价（`Anti_Double_Damping_Hold`）？是否 100% 排除了已暂停 (`paused`) 实体的降价/重复暂停建议？
@@ -420,5 +423,5 @@ flowchart TD
 - 无视大盘总销售额与自然单萎缩（`VELOCITY_SHRINKAGE_ALERT`），为了把广告 ACOS 做低而继续全盘大砍核心词流量
 - 脱离真实全广告位报表 (`real_placement_performance.tsv`) 机械一刀切清零原本高转化盈利的 `PP`、`ROS` 或 `OFF AMAZON` 溢价，或漏审 `提高和降低` 2x 顶展放大隐患
 - 调整某个关键词时遗忘前期历史调价记录与跨期自然位/广告位进退轨迹（如在自然排名大幅滑坡期叠砍核心出单词基础竞价）
-- 第 4 节总表与第 5 节活动详情的 `TOS/PP/ROS` 打架，或与 `bulk_adjustments.tsv` 推荐动作矛盾，或 `bulk_adjustments.tsv` 同一实体出现多条冲突指令
+- 第 4 节总表与第 5 节活动详情的 `TOS/PP/ROS` 打架，或与 `bulk_adjustments.tsv` 推荐动作矛盾，或 `1.3` 节 / `11` 节 / `bulk_adjustments.tsv` 的分时限流与加码时段前后打架（如脱离 24h 实盘笼统写“维持原模板 `00:00-05:59`”），或 `bulk_adjustments.tsv` 同一实体出现多条冲突指令
 - 把强相关核心功能词直接否定、对正常公差内的观察期活动频繁乱调、对已暂停实体提降价建议、或编造领星/西柚未返回的数字

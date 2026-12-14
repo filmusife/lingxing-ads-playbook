@@ -4,6 +4,58 @@ All notable deterministic bugfixes, MCP contract syncs, and calibrated rule upda
 
 ---
 
+## [v2.2.6] — 2026-12-14 (Single-Source-of-Truth Dayparting Reconciliation & Consistency Gate)
+
+### Root Cause & Motivation
+- Eliminated dayparting contradictions between Section `1.3` (24h empirical data, e.g. `00:00-01:59` bleeding), `dayparting_analysis.tsv`, `bulk_adjustments.tsv`, and legacy bound LingXing dayparting template names (e.g. writing "维持原模板 `00:00-05:59`" even when `02:00-05:59` had already recovered).
+- 100% backward-compatible with existing 7-column `bulk_adjustments.tsv`, 9-column `dayparting_analysis.tsv`, 13-section `.md` contract, `v2_policy.py`, and `product-rules-template.json` (`0` new `rules.json` parameters).
+
+### Fixes & Integrations Implemented
+1. **Single-Source-of-Truth Dayparting Reconciler (`scripts/analyze_ads_bundle.py`)**:
+   - Added `_format_hour_ranges`, `_is_item_dayparting_active`, `_collect_active_dayparting_templates` (covering campaign, ad-group-inherited `is_ad_group_apply_time` / `ad_group_applied_templates`, and direct keyword/target bindings), `_classify_dayparting_rows`, and `reconcile_dayparting_plan` so `dayparting_analysis.tsv`, `bulk_adjustments.tsv`, `daily_records`, and `summary.txt` are generated from ONE reconciled plan.
+   - **Closed `:59` Hour Windows**: Replaced ambiguous start-only lists (`[00:00, 01:00]`) with explicit closed minute ranges (`[00:00-01:59]`) across `bulk_adjustments.tsv` and `summary.txt` (`dayparting_peak_windows` / `dayparting_bleeding_windows`).
+   - **Target-ACOS & TCPA-Calibrated Bleeding Detection**: Calibrated `BLEEDING_OFFPEAK_HOUR` classification with settled `eval_target_acos` and `TCPA` so low-ACOS portfolios accurately detect genuine bleeding hours without sweeping recovered transition hours (`02:00-05:59`).
+   - **Zero Internal Contradictions**: Unified magnitudes (`+15% ~ +20%` peak boost, `+0% ~ +5%` morning budget pacing under `>=80%` utilization, `-25% ~ -30%` / shrinkage `-15% ~ -20%` throttle), propagated the 60-order sample gate / `freeze_expansion` / `PEAK_DAY` pause into `dayparting_analysis.tsv`, eliminated dropped `12:00-14:59` / `22:00-23:59` peaks under `>=80%` utilization, and embedded explicit bound-template reconciliation instructions (forbidding unverified "维持原模板") directly into `Dayparting_*` rows.
+2. **Hard Dayparting Consistency Gate (`scripts/validate_playbook_report.py`)**:
+   - Added `validate_dayparting_consistency` with 6 deterministic checks: `BULK_DAYPARTING_OVERLAP_CONFLICT`, `BULK_DAYPARTING_GATE_VIOLATION`, `BULK_DAYPARTING_VS_ANALYSIS_MISMATCH`, `REPORT_MISSING_DAYPARTING_WINDOW`, `REPORT_UNVERIFIED_LEGACY_TEMPLATE_KEEP`, and `REPORT_DAYPARTING_THROTTLE_CONFLICT`.
+3. **HTML Cockpit & Documentation Sync (`scripts/render_html_report.py`, `SKILL.md`, `references/analysis-framework.md`, `references/report-template.md`, `README.md`)**:
+   - Enhanced HTML cockpit `SCHEDULE` action rendering to display clean `分时基准 100% → ...` diffs and bound-template audit badges without truncation.
+   - Removed hardcoded `00:00-05:00` / `16:00-21:00` / `+15%~+25%` contradictions from `references/analysis-framework.md` §19, added §19.4 template reconciliation iron law, and aligned `SKILL.md` §7.5/§9.3 and `references/report-template.md` §1.3/§11.
+
+---
+
+## [v2.2.5] — 2026-12-13 (HTML Cockpit UX Fixes & Validator Auto-Render Integration)
+
+### Fixes & Integrations Implemented
+1. **Zero-Overflow「核心数据微标」Column (`references/report-template.html`, `scripts/render_html_report.py`)**:
+   - Refined `.act-table` / `.metrics-cell` / `.metric-row` CSS wrapping and condensed verbose metric placeholders into concise badges with full hover tooltips (`0 px` horizontal overflow).
+2. **Default Full-Screen Fluid Width + Sticky Topbar Width Toggle (`references/report-template.html`, `scripts/render_html_report.py`)**:
+   - Switched default page width to `data-width="full"` with a persisted `↔ 全屏宽` / `▣ 居中宽` toggle.
+3. **Validator Auto-Render Integration (`scripts/validate_playbook_report.py`, `SKILL.md`, `agents/openai.yaml`)**:
+   - Added opt-in `--render-html` and `--html-output` flags to `validate_playbook_report.py` (default behavior without `--render-html` remains 100% read-only; auto-renders companion `.html` on `[PASS]`).
+
+---
+
+## [v2.2.4] — 2026-12-13 (Offline Single-File HTML Cockpit Template & Renderer)
+
+### Additions Implemented
+1. **Design Spec & Showcase (`references/report-template.html`)**: Zero-CDN offline interactive cockpit spec with fast/full view mode toggle, Section 5 activity cards, diff boxes, offline Mermaid flowcharts, and print styles.
+2. **Offline Single-File Auto-Renderer (`scripts/render_html_report.py`)**: Pure Python stdlib renderer fusing `.md` report + `bulk-adjustments.tsv` + `action-plan-details.tsv` + `macro-scorecard.json` with 100% 13-section & bulk-row coverage, interactive filtering, 1-click copy, and `localStorage` execution progress tracking.
+
+---
+
+## [v2.2.3] — 2026-12-13 (Deterministic Bugfixes & MCP Capability Baseline Sync)
+
+### Deterministic Bugfixes Implemented (`BUGFIX-19` .. `BUGFIX-23`)
+1. **`BUGFIX-19` — Complete `§11.7b` `Remove_Negative` Confirmation & Cancellation Closure (`scripts/analyze_ads_bundle.py`)**: Added chronological op-log negative removal replay (`_parse_ad_op_logs_removed_negatives`) and non-truncated static-negative confirmation (`_is_static_neg_non_truncated_for_pending`) so archived negatives close cleanly without false cancellation under `PARTIAL_TRUNCATED`.
+2. **`BUGFIX-20` — Eliminate False Broad `negativeExact` P0 Self-Blocking Alerts (`scripts/analyze_ads_bundle.py`)**: Scoped `negativeExact` self-blocking checks strictly to same-scope enabled `exact` keywords (`negativePhrase` continues blocking any match type) and classified normal Broad/Exact funnel isolation as `BROAD_EXACT_ISOLATION`.
+3. **`BUGFIX-21` — Paginated, Noise-Filtered & Campaign-Scoped `ad_operation_log_standard` (`scripts/fetch_ads_bundle.py`)**: Switched to `operate_object=["negative_keyword", "negative_target"]`, paginated `page=1..10` with ID deduplication and client-side noise filtering, and enforced `campaign_id` scoping when `portfolio_id` is empty.
+4. **`BUGFIX-22` — Own & Same-Portfolio Variant ASIN Guard for `Negative_Target` (`scripts/analyze_ads_bundle.py`)**: Prevented own/parent/same-portfolio variant ASINs from being emitted in `Negative_Target` or `Harvest_ASIN` across generation, conflict resolution, and `§11.7b` inheritance replay.
+5. **`BUGFIX-23` — Weighted Window Organic CVR (`avg_nature_cvr_pct`) in `macro_scorecard` (`scripts/analyze_ads_bundle.py`)**: Replaced unweighted single-day averages with window-weighted `sum(valid_org_units) / eff_valid_org_sessions * 100` clamped to `[0%, 100%]`.
+6. **Non-Breaking MCP Capability Sync**: Promoted `references/mcp_capability_snapshot.json` and synced `references/tool-params.md` to verified live schemas.
+
+---
+
 ## [v2.2.2] — 2026-12-08 (E4/E5 Anti-Starvation & Low-Exposure Guard)
 
 ### Root Cause & Motivation
