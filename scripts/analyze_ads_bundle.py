@@ -207,6 +207,13 @@ GLOBAL_HARD_DOMAIN_CONFLICT_PATS = (
     (r"\b(?:meat|bone|sausage)\s+grinders?\b", "is_not_meat_grinder"),
     (r"\b(?:dog|cat|pet|baby|toe)?\s*nail\s+grinders?\b", "is_not_nail_grinder"),
     (r"\b(?:pill|tablet|medication)\s+(?:grinders?|crushers?)\b", "is_not_pill_crusher"),
+    # Title-gated distinct cross-appliance categories (ONLY fire when listing positive title does NOT match)
+    (r"\b(?:nut|soy|soya|almond|oat|plant(?:\s*[-]?\s*based)?|seed|cashew|coconut)\s*milk\s+(?:maker|machine)s?\b", "is_not_plant_milk_maker"),
+    (r"\bsoymilk\s+(?:maker|machine)s?\b", "is_not_plant_milk_maker"),
+    (r"\b(?:nugget|countertop|portable|bullet|crushed)?\s*ice\s+(?:maker|machine)s?\b", "is_not_ice_maker"),
+    (r"\bice\s+cream\s+(?:maker|machine)s?\b", "is_not_ice_cream_maker"),
+    (r"\b(?:waffle|bread|popcorn|yogurt|pasta|noodle|sandwich|donut|doughnut|crepe|quesadilla|omelet(?:te)?|cotton\s+candy|slushie|snow\s+cone)\s+(?:maker|machine)s?\b", "is_not_other_kitchen_maker"),
+    (r"\b(?:air\s+fryer|deep\s+fryer|rice\s+cooker|slow\s+cooker|pressure\s+cooker|toaster\s+oven|meat\s+slicer|food\s+dehydrator|panini\s+press|sous\s+vide)s?\b", "is_not_other_kitchen_appliance"),
 )
 
 GENERIC_APPLIANCE_HEAD_NOUNS = {
@@ -1911,11 +1918,8 @@ def classify_query(q: str, profile: dict, rules: dict) -> tuple[str, str, bool]:
     if fw_blocked:
         return fw_label, fw_reason, False
 
-    brand = str(profile.get("brand") or "").lower().strip()
-    if brand and len(brand) >= 2 and brand in ql:
-        return "brand", brand, True
-
-    # 1. Custom IS_NOT patterns (explicit misfits, wrong features, wrong forms)
+    # 1. Custom IS_NOT patterns MUST precede own-brand matching so multi-category brand queries
+    #    (e.g. "<brand> nut milk maker" on a milk frother) NEVER bypass is_not exclusion as "brand"!
     for item in rules.get("is_not_patterns", []) or []:
         pat = item if isinstance(item, str) else item.get("pattern", "")
         label = "is_not" if isinstance(item, str) else item.get("label", "is_not")
@@ -1925,6 +1929,10 @@ def classify_query(q: str, profile: dict, rules: dict) -> tuple[str, str, bool]:
                 continue
         if _safe_re_search(pat, ql):
             return label, pat, False
+
+    brand = str(profile.get("brand") or "").lower().strip()
+    if brand and len(brand) >= 2 and brand in ql:
+        return "brand", brand, True
 
     # 2. Competitor brands
     for comp in rules.get("competitor_brands", []) or []:
@@ -1969,7 +1977,8 @@ def classify_query(q: str, profile: dict, rules: dict) -> tuple[str, str, bool]:
     q_tokens = {t for t in q_tokens if len(t) > 2 and not t.isdigit() and t not in STOP_WORDS}
 
     common = q_tokens & title_tokens
-    if len(common) >= 2:
+    specific_common = common - GENERIC_APPLIANCE_HEAD_NOUNS
+    if len(common) >= 2 and (len(specific_common) >= 1 or q_tokens.issubset(title_tokens)):
         return "core_or_title", f"tokens:{','.join(sorted(common)[:3])}", True
     if len(common) == 1 and len(q_tokens) == 1:
         sole_tok = next(iter(common))
@@ -3021,6 +3030,12 @@ def extract_active_negatives(
         created_at: str = "",
         match_type_raw: str = "",
         add_metrics: bool = False,
+        direct_orders: int = 0,
+        indirect_orders: int = 0,
+        direct_sales: float = 0.0,
+        indirect_sales: float = 0.0,
+        ad_units: int = 0,
+        is_non_sp: bool = False,
     ) -> None:
         ql = q.lower().strip()
         cl = c_name.lower().strip()
@@ -3067,6 +3082,12 @@ def extract_active_negatives(
                 "sales": sales,
                 "orders": orders,
                 "clicks": clicks,
+                "direct_orders": direct_orders,
+                "indirect_orders": indirect_orders,
+                "direct_sales": direct_sales,
+                "indirect_sales": indirect_sales,
+                "ad_units": ad_units,
+                "is_non_sp": is_non_sp,
             }
             return
 
@@ -3076,6 +3097,12 @@ def extract_active_negatives(
             rec["sales"] += sales
             rec["orders"] += orders
             rec["clicks"] += clicks
+            rec["direct_orders"] = int(rec.get("direct_orders", 0)) + direct_orders
+            rec["indirect_orders"] = int(rec.get("indirect_orders", 0)) + indirect_orders
+            rec["direct_sales"] = float(rec.get("direct_sales", 0.0)) + direct_sales
+            rec["indirect_sales"] = float(rec.get("indirect_sales", 0.0)) + indirect_sales
+            rec["ad_units"] = int(rec.get("ad_units", 0)) + ad_units
+            rec["is_non_sp"] = bool(rec.get("is_non_sp")) or bool(is_non_sp)
         else:
             if spend > rec["spend"]:
                 rec["spend"] = spend
@@ -3085,6 +3112,16 @@ def extract_active_negatives(
                 rec["orders"] = orders
             if clicks > rec["clicks"]:
                 rec["clicks"] = clicks
+            if direct_orders > int(rec.get("direct_orders", 0)):
+                rec["direct_orders"] = direct_orders
+            if indirect_orders > int(rec.get("indirect_orders", 0)):
+                rec["indirect_orders"] = indirect_orders
+            if direct_sales > float(rec.get("direct_sales", 0.0)):
+                rec["direct_sales"] = direct_sales
+            if indirect_sales > float(rec.get("indirect_sales", 0.0)):
+                rec["indirect_sales"] = indirect_sales
+            if ad_units > int(rec.get("ad_units", 0)):
+                rec["ad_units"] = ad_units
 
         if neg_mt_norm == "negativePhrase":
             rec["neg_match_type"] = "negativePhrase"
@@ -3130,6 +3167,11 @@ def extract_active_negatives(
             if created_at and not existing_se.get("created_at"):
                 existing_se["created_at"] = created_at
 
+    camp_by_name_neg = {
+        str(c.get("name") or c.get("campaign_name") or "").strip(): c
+        for c in (camps or [])
+        if isinstance(c, dict) and (c.get("name") or c.get("campaign_name"))
+    }
     for r in sts:
         if skip_total(r):
             continue
@@ -3206,6 +3248,12 @@ def extract_active_negatives(
             target_id=(neg_ids[0] if neg_ids and neg_mt_norm == "negativeTarget" else ""),
             match_type_raw=r.get("match_type") or r.get("target_match_type") or "",
             add_metrics=True,
+            direct_orders=int(num(r.get("direct_orders"))),
+            indirect_orders=int(num(r.get("indirect_orders"))),
+            direct_sales=num(r.get("direct_sales")),
+            indirect_sales=num(r.get("indirect_sales")),
+            ad_units=int(num(r.get("ad_units"))),
+            is_non_sp=v2p._is_non_sp_row(r, camp_by_name_neg.get(c_name)),
         )
 
     # Merge all 5 static negative JSON files + active operation logs
@@ -3505,6 +3553,7 @@ def infer_search_term_placement(
     ad_group_name: str = "",
     target_match_type: str = "",
     scaled_thresholds: dict | None = None,
+    halo_info: dict | None = None,
 ) -> dict:
     """Infer search term placement using multi-dimensional behavioral fingerprinting + real target/adgroup bid binding + TCPA-scaled thresholds."""
     camp_obj = camp_lookup.get(c_name, {})
@@ -3577,8 +3626,33 @@ def infer_search_term_placement(
     periph_neg_clicks = max(18, int(round(fail_clicks * 0.72)))
     periph_neg_spend = max(12.0, round(tcpa_v * 1.5, 2))
     asin_neg_spend = max(6.0, round(tcpa_v * 1.0, 2))
+    is_halo_blocked = bool(halo_info and halo_info.get("block_positive_harvest"))
+    halo_status = str((halo_info or {}).get("status") or ("DIRECT_OR_UNSPLIT" if orders >= 1 else "NO_ORDERS"))
+    halo_reason = str((halo_info or {}).get("reason") or "")
 
-    if orders >= 1:
+    if is_halo_blocked and orders >= 1:
+        if bucket in ("is_not", "competitor_brand") or str(bucket).startswith("is_not"):
+            strategy_tag = "HARD_MISFIT"
+            action_type = "Negative_Exact"
+            recommended_val = "Add Negative Exact"
+            diagnostic_reason = (
+                f"物理冲突/跨品类错配词 ({bucket})，虽显示 {orders} 单但{halo_reason}，"
+                f"本品实际 0 直接转化（花费 ${spend:.2f}），果断精准否定彻底止血并防串流互抢。"
+            )
+        elif matched_bleed_ngs and (clicks >= 12 or spend >= max(9.0, tcpa_v)):
+            strategy_tag = "BLEEDING_NGRAM_VETO"
+            action_type = "Negative_Exact"
+            recommended_val = "Add Negative Exact"
+            diagnostic_reason = (
+                f"命中零直接单出血词根 ({', '.join(matched_bleed_ngs)}) 且{halo_reason}，"
+                f"累计 {clicks} 点击花费 ${spend:.2f} 仅产生跨品光环单，执行精准否定止血。"
+            )
+        else:
+            strategy_tag = halo_status
+            action_type = None
+            recommended_val = "品牌光环/跨品间接单观察：严禁收割进本品精准仓"
+            diagnostic_reason = f"{halo_reason}。花费 ${spend:.2f} / {clicks} 点击，严禁按本品直接出单词收割入精准仓。"
+    elif orders >= 1:
         current_acos = acos(spend, sales)
         if current_acos <= target_acos and (orders >= 3 or spend >= min_over_acos_sp):
             strategy_tag = "CONVERTING_WINNER"
@@ -3681,6 +3755,7 @@ def infer_search_term_placement(
         "inferred_placement": inferred_pos,
         "placement_evidence": pos_reason,
         "strategy_tag": strategy_tag,
+        "attribution_status": halo_status,
         "action_type": action_type,
         "recommended_value": recommended_val,
         "diagnostic_reason": diagnostic_reason,
@@ -3697,6 +3772,9 @@ def audit_active_negatives(
     xydc_map: dict = None,
     group_bid_lookup: dict | None = None,
     camp_group_bid_lookup: dict | None = None,
+    query_attr_map: dict | None = None,
+    own_price_band: tuple[float, float] = (0.0, 0.0),
+    target_acos: float = 25.0,
 ) -> tuple[list[dict], list[dict]]:
     """Audit existing active negatives cross-referencing portfolio targeting with global compliance firewall."""
     audit_records = []
@@ -3740,6 +3818,29 @@ def audit_active_negatives(
         sales = item["sales"]
         orders = item["orders"]
         clicks = item["clicks"]
+        dir_orders = int(item.get("direct_orders", 0))
+        indir_orders = int(item.get("indirect_orders", 0))
+        dir_sales = float(item.get("direct_sales", 0.0))
+        indir_sales = float(item.get("indirect_sales", 0.0))
+        ad_units_neg = int(item.get("ad_units", 0))
+        c_obj_neg = camp_lookup.get(c_name) or {}
+        is_non_sp_neg = bool(item.get("is_non_sp")) or _is_non_sp_campaign(c_obj_neg, c_name)
+        halo_neg = v2p.classify_attribution_halo(
+            orders=orders,
+            direct_orders=dir_orders,
+            indirect_orders=indir_orders,
+            sales=sales,
+            direct_sales=dir_sales,
+            indirect_sales=indir_sales,
+            ad_units=ad_units_neg,
+            is_non_sp=is_non_sp_neg,
+            is_shared_multi_asin=bool(c_obj_neg.get("is_shared_multi_asin_campaign")),
+            port_attr=(query_attr_map or {}).get(ql),
+            own_price_low=own_price_band[0],
+            own_price_high=own_price_band[1],
+        )
+        eff_ord_neg = int(halo_neg["effective_direct_orders"])
+        eff_sales_neg = float(halo_neg["effective_direct_sales"])
         cpc = round(spend / clicks, 2) if clicks else 0.0
         cvr = round(orders / clicks * 100, 1) if clicks else 0.0
 
@@ -3900,7 +4001,15 @@ def audit_active_negatives(
                         f"确凿合规/物理属性冲突（{match_reason}）：该词此前因属性矛盾被合规暂停/否定，"
                         f"绝非移词断流误杀！严禁建议 Unpause 重新激活，彻底规避违规、买家差评与高退货。"
                     )
-                elif is_strong_relevance or (orders >= 1 and bucket in ("brand", "core_feature", "core_or_title")) or (sr is not None and sr < 30000 and is_strong_relevance):
+                elif halo_neg["block_positive_harvest"]:
+                    audit_status = "SAFE_INDIRECT_HALO_NEGATIVE"
+                    recom_action = "Keep_Paused"
+                    recom_val = f"Maintain Paused in {paused_other[0]['campaign']} and Negated in {c_name} (Pure Indirect / Brand Halo)"
+                    detail_reason = (
+                        f"品牌光环/跨品间接单拦截：{halo_neg['reason']}（花费 ${spend:.2f}, {clicks} 点击）。"
+                        f"精准仓暂停与源仓否定均合理，严禁误判为移词断流而 Unpause 复活！"
+                    )
+                elif is_strong_relevance or (eff_ord_neg >= 1 and bucket in ("brand", "core_feature", "core_or_title")) or (sr is not None and sr < 30000 and is_strong_relevance):
                     best_dest = sorted(paused_other, key=lambda x: -x["orders"])[0]
                     dest_camp = best_dest["campaign"]
                     dest_match = best_dest["match"]
@@ -3961,6 +4070,14 @@ def audit_active_negatives(
                     recom_action = "Keep_Negated"
                     recom_val = "Maintain Negative (Permanent Misfit)"
                     detail_reason = "Confirmed compliance/physical/category conflict via firewall/rules. Hard negative eliminates structural waste/bad reviews."
+                elif halo_neg["block_positive_harvest"]:
+                    audit_status = "SAFE_INDIRECT_HALO_NEGATIVE"
+                    recom_action = "Keep_Negated"
+                    recom_val = "Maintain Negative (Pure Indirect / Brand Halo Trap)"
+                    detail_reason = (
+                        f"品牌光环/跨品间接单拦截（非孤儿好词）：{halo_neg['reason']}（花费 ${spend:.2f}, {clicks} 点击）。"
+                        f"原活动否定完全正确，严禁误判为孤儿资产收割进本品精准仓！"
+                    )
                 else:
                     generic_conflict_patterns = [
                         r"\bno\s+plastic\b", r"\bplastic\s+free\b", r"\ball\s+glass\b", r"\ball\s+metal\b",
@@ -3971,13 +4088,16 @@ def audit_active_negatives(
                     has_generic_conflict = any(re.search(pat, q, re.I) for pat in generic_conflict_patterns)
 
                     already_enabled_here = any(t["state"] == "enabled" and t["match"] == "exact" for t in targets)
+                    eff_acos_neg = acos(spend, eff_sales_neg) if eff_sales_neg > 0 else (999.0 if spend > 0 else 0.0)
+                    is_extreme_bleed_neg = bool(spend >= 20.0 and eff_acos_neg > max(target_acos * 2.5, 80.0))
 
                     is_core_asset = (
                         not already_enabled_here
                         and (bucket == "brand" or is_strong_relevance or bucket in ("core_feature", "core_or_title"))
                         and not is_hard_misfit
                         and not has_generic_conflict
-                        and (orders >= 2 or (orders >= 1 and is_strong_relevance and bucket not in ("competitor_brand", "adjacent")))
+                        and not is_extreme_bleed_neg
+                        and (eff_ord_neg >= 2 or (eff_ord_neg >= 1 and is_strong_relevance and bucket not in ("competitor_brand", "adjacent")))
                     )
 
                     harvest_camp_obj = camp_lookup.get(harvest_camp, {})
@@ -4034,6 +4154,8 @@ def audit_active_negatives(
             "spend": spend,
             "sales": sales,
             "orders": orders,
+            "direct_orders": dir_orders,
+            "indirect_orders": indir_orders,
             "clicks": clicks,
             "cvr": cvr,
             "cpc": cpc,
@@ -4096,7 +4218,11 @@ def audit_keyword_misfits(
             continue
 
         # 2. 出单词防误杀最高豁免权（Rule 31）：凡非违禁词且历史累计出单 (orders >= 1)，不直接暂停
-        if orders >= 1:
+        #    但 SP 底层归因证实为纯间接品牌光环单 (direct_orders==0 且 indirect_orders>0) 时不得享受出单豁免！
+        dir_ord_k = int(num(k.get("direct_orders")))
+        indir_ord_k = int(num(k.get("indirect_orders")))
+        is_pure_indir_kw = (not v2p._is_non_sp_row(k, camp_lookup.get(c_name))) and (dir_ord_k == 0 and indir_ord_k > 0)
+        if orders >= 1 and not is_pure_indir_kw:
             continue
 
         fw_hit, fw_lbl, fw_rsn = check_global_compliance_firewall(text, profile, rules)
@@ -7422,13 +7548,18 @@ def _compute_protected_ngram_tokens(profile: dict, rules: dict) -> set[str]:
                     tokens.add(w[:-3])
                 elif w.endswith("s") and len(w) > 3:
                     tokens.add(w[:-1])
-    # Core appliance & functional nouns that must NEVER be killed as 1-gram roots
+    # Core generic appliance nouns that should never be killed as 1-gram roots
     core_functional_nouns = {
-        "grind", "grinder", "grinders", "mill", "mills", "machine", "machines", "maker", "makers",
-        "coffee", "bean", "beans", "electric", "blade", "blades", "spice", "spices",
-        "herb", "herbs", "seed", "seeds", "bowl", "bowls", "motor", "capacity",
-        "stainless", "steel", "dry", "wet", "nut", "nuts", "grain", "grains"
+        "machine", "machines", "maker", "makers", "electric", "stainless", "steel", "motor", "capacity",
     }
+    # Only protect grinder/mill-specific nouns when the listing itself is a grinder/mill (never on milk frothers, kettles, winch ropes, etc.!)
+    if re.search(r"\b(?:grinder|grinders|mill|mills|molinillo)\b", " ".join(blobs), re.I):
+        core_functional_nouns |= {
+            "grind", "grinder", "grinders", "mill", "mills", "molino", "molinillo", "cafe",
+            "coffee", "bean", "beans", "blade", "blades", "spice", "spices",
+            "herb", "herbs", "seed", "seeds", "bowl", "bowls",
+            "dry", "wet", "nut", "nuts", "grain", "grains",
+        }
     tokens |= core_functional_nouns
     return tokens
 
@@ -7457,6 +7588,7 @@ def analyze_search_terms(
     entity_memory=None,
     stage_ctx=None,
     scaled_thresholds=None,
+    query_attr_map=None,
 ):
     """The core pass: aggregate queries by (campaign, query), pre-compute bleeding N-gram veto,
     classify queries & ASINs cleanly, enforce 2-stage migration soft handoff, and build raw adjustments.
@@ -7470,7 +7602,7 @@ def analyze_search_terms(
     if asin_campaigns and sts_7d:
         sts_7d = [r for r in sts_7d if r.get("campaign_name") in asin_campaigns]
 
-    st_7d_map = defaultdict(lambda: {"spend": 0.0, "sales": 0.0, "orders": 0, "clicks": 0, "impressions": 0})
+    st_7d_map = defaultdict(lambda: {"spend": 0.0, "sales": 0.0, "orders": 0, "direct_orders": 0, "indirect_orders": 0, "direct_sales": 0.0, "clicks": 0, "impressions": 0})
     for r7 in sts_7d:
         q7 = (r7.get("query") or "").strip().lower()
         c7 = r7.get("campaign_name") or ""
@@ -7479,11 +7611,19 @@ def analyze_search_terms(
             slot7["spend"] += num(r7.get("spends") or r7.get("spend") or r7.get("cost"))
             slot7["sales"] += num(r7.get("sales"))
             slot7["orders"] += int(num(r7.get("orders")))
+            slot7["direct_orders"] += int(num(r7.get("direct_orders")))
+            slot7["indirect_orders"] += int(num(r7.get("indirect_orders")))
+            slot7["direct_sales"] += num(r7.get("direct_sales"))
             slot7["clicks"] += int(num(r7.get("clicks")))
             slot7["impressions"] += int(num(r7.get("impressions")))
 
     if group_bid_lookup is None or camp_group_bid_lookup is None:
         group_bid_lookup, camp_group_bid_lookup = build_adgroup_bid_lookups(src, asin_campaigns)
+
+    own_p_low, own_p_high = v2p.resolve_own_price_band(profile, financial_prof)
+    if query_attr_map is None:
+        query_attr_map = v2p.build_portfolio_query_attribution(sts, camps)
+    eval_target_acos_pre = float((stage_ctx or {}).get("effective_eval_acos") or target_acos)
 
     active_neg_dict, active_neg_camp_pairs, all_neg_queries = extract_active_negatives(
         sts, src=src, camps=camps, asin_campaigns=asin_campaigns, known_negatives_out=known_negatives,
@@ -7495,6 +7635,8 @@ def analyze_search_terms(
     audit_records, unnegative_adjustments = audit_active_negatives(
         active_neg_dict, profile, rules, sr_map, kws=kws, camps=camps, xydc_map=xydc_map,
         group_bid_lookup=group_bid_lookup, camp_group_bid_lookup=camp_group_bid_lookup,
+        query_attr_map=query_attr_map, own_price_band=(own_p_low, own_p_high),
+        target_acos=eval_target_acos_pre,
     )
     kw_misfit_adjustments = audit_keyword_misfits(
         kws, rules, camps=camps, group_bid_lookup=group_bid_lookup, camp_group_bid_lookup=camp_group_bid_lookup,
@@ -7502,7 +7644,7 @@ def analyze_search_terms(
     )
 
     bucket_stats = defaultdict(lambda: {"spend": 0.0, "sales": 0.0, "ord": 0.0, "clk": 0.0})
-    ngram_stats = defaultdict(lambda: {"spend": 0.0, "sales": 0.0, "ord": 0.0, "clk": 0.0, "queries": set(), "gram_type": "1-gram"})
+    ngram_stats = defaultdict(lambda: {"spend": 0.0, "sales": 0.0, "ord": 0.0, "eff_ord": 0.0, "eff_sales": 0.0, "indir_ord": 0.0, "clk": 0.0, "queries": set(), "gram_type": "1-gram"})
     cannibal_map = defaultdict(list)
 
     st_lines = []
@@ -7755,8 +7897,16 @@ def analyze_search_terms(
         sp_r = num(r.get("spends"))
         sl_r = num(r.get("sales"))
         od_r = num(r.get("orders"))
+        di_r = int(num(r.get("direct_orders")))
+        in_r = int(num(r.get("indirect_orders")))
+        dsl_r = num(r.get("direct_sales"))
+        isl_r = num(r.get("indirect_sales"))
+        au_r = int(num(r.get("ad_units")))
         ck_r = num(r.get("clicks"))
         im_r = int(num(r.get("impressions")))
+        c_obj_r = camp_lookup.get(c_name) or {}
+        is_non_sp_r = v2p._is_non_sp_row(r, c_obj_r)
+        is_shared_r = bool(c_obj_r.get("is_shared_multi_asin_campaign"))
         mt_r = r.get("match_type") or r.get("target_match_type") or ""
         tmt_r = r.get("target_match_type") or ""
         tt_r = r.get("keyword_text") or r.get("target_text") or ""
@@ -7772,6 +7922,13 @@ def analyze_search_terms(
                 "spends": sp_r,
                 "sales": sl_r,
                 "orders": od_r,
+                "direct_orders": di_r,
+                "indirect_orders": in_r,
+                "direct_sales": dsl_r,
+                "indirect_sales": isl_r,
+                "ad_units": au_r,
+                "is_non_sp": is_non_sp_r,
+                "is_shared_multi_asin": is_shared_r,
                 "clicks": ck_r,
                 "impressions": im_r,
                 "match_type": mt_r,
@@ -7787,6 +7944,13 @@ def analyze_search_terms(
             slot["spends"] += sp_r
             slot["sales"] += sl_r
             slot["orders"] += od_r
+            slot["direct_orders"] += di_r
+            slot["indirect_orders"] += in_r
+            slot["direct_sales"] += dsl_r
+            slot["indirect_sales"] += isl_r
+            slot["ad_units"] += au_r
+            slot["is_non_sp"] = slot["is_non_sp"] and is_non_sp_r
+            slot["is_shared_multi_asin"] = slot["is_shared_multi_asin"] or is_shared_r
             slot["clicks"] += ck_r
             slot["impressions"] += im_r
             if sp_r > slot["_top_row_spend"]:
@@ -7803,6 +7967,11 @@ def analyze_search_terms(
                 "spends": 0.0,
                 "sales": 0.0,
                 "orders": 0.0,
+                "direct_orders": 0,
+                "indirect_orders": 0,
+                "direct_sales": 0.0,
+                "indirect_sales": 0.0,
+                "ad_units": 0,
                 "clicks": 0.0,
                 "impressions": 0,
                 "target_text": tt_r,
@@ -7814,6 +7983,11 @@ def analyze_search_terms(
         bm["spends"] += sp_r
         bm["sales"] += sl_r
         bm["orders"] += od_r
+        bm["direct_orders"] += di_r
+        bm["indirect_orders"] += in_r
+        bm["direct_sales"] += dsl_r
+        bm["indirect_sales"] += isl_r
+        bm["ad_units"] += au_r
         bm["clicks"] += ck_r
         bm["impressions"] += im_r
 
@@ -7831,8 +8005,23 @@ def analyze_search_terms(
         c_name = r["campaign_name"]
 
         bucket, match_reason, is_strong_relevance = classify_query(q, profile, rules)
+        halo_r = v2p.classify_attribution_halo(
+            orders=int(ordn),
+            direct_orders=int(r.get("direct_orders", 0)),
+            indirect_orders=int(r.get("indirect_orders", 0)),
+            sales=sales,
+            direct_sales=float(r.get("direct_sales", 0.0)),
+            indirect_sales=float(r.get("indirect_sales", 0.0)),
+            ad_units=int(r.get("ad_units", 0)),
+            is_non_sp=bool(r.get("is_non_sp")),
+            is_shared_multi_asin=bool(r.get("is_shared_multi_asin")),
+            port_attr=(query_attr_map or {}).get(ql),
+            own_price_low=own_p_low,
+            own_price_high=own_p_high,
+        )
         r["_bucket"] = bucket
         r["_is_strong"] = is_strong_relevance
+        r["_halo"] = halo_r
 
         bucket_stats[bucket]["spend"] += spend
         bucket_stats[bucket]["sales"] += sales
@@ -7844,6 +8033,9 @@ def analyze_search_terms(
                 ngram_stats[ng]["spend"] += spend
                 ngram_stats[ng]["sales"] += sales
                 ngram_stats[ng]["ord"] += ordn
+                ngram_stats[ng]["eff_ord"] += int(halo_r["effective_direct_orders"])
+                ngram_stats[ng]["eff_sales"] += float(halo_r["effective_direct_sales"])
+                ngram_stats[ng]["indir_ord"] += int(r.get("indirect_orders", 0))
                 ngram_stats[ng]["clk"] += clk
                 ngram_stats[ng]["queries"].add(ql)
                 ngram_stats[ng]["gram_type"] = gtype
@@ -7867,22 +8059,33 @@ def analyze_search_terms(
     ng_min_sp = float(st_cfg.get("ngram_bleed_spend", 10.0))
     ng_min_clk = int(st_cfg.get("ngram_bleed_clicks", 8))
     for ng, stat in ngram_stats.items():
+        eff_od_ng = int(stat.get("eff_ord", stat["ord"]))
         is_zero_ord_bleed = (stat["spend"] >= ng_min_sp and stat["ord"] == 0 and stat["clk"] >= ng_min_clk and len(stat["queries"]) >= 2)
+        is_halo_zero_direct_bleed = (
+            stat["ord"] > 0
+            and eff_od_ng == 0
+            and stat["spend"] >= max(15.0, ng_min_sp * 1.5)
+            and stat["clk"] >= max(12, ng_min_clk)
+            and len(stat["queries"]) >= 3
+        )
         is_extreme_loss_bleed = (
             stat["ord"] >= 1
             and len(stat["queries"]) >= 3
             and stat["spend"] >= max(25.0, float(st_cfg.get("fail_test_spend", 20.0)) * 1.25)
             and acos(stat["spend"], stat["sales"]) >= max(150.0, eff_be_ng * 3.0)
         )
-        if is_zero_ord_bleed or is_extreme_loss_bleed:
-            _, _, ng_strong = classify_query(ng, profile, rules)
+        if is_zero_ord_bleed or is_halo_zero_direct_bleed or is_extreme_loss_bleed:
+            fw_ng_b, _, _ = check_global_compliance_firewall(ng, profile, rules)
+            bkt_ng_b, _, ng_strong = classify_query(ng, profile, rules)
+            is_p0_ng_b = bool(fw_ng_b or bkt_ng_b in ("is_not", "competitor_brand") or str(bkt_ng_b).startswith("is_not"))
             ng_tokens = {t for t in re.findall(r"[a-z0-9]+", ng.lower()) if len(t) > 2 and not t.isdigit() and t not in STOP_WORDS}
-            if ng_strong or not ng_tokens:
-                continue
-            if stat["gram_type"] == "1-gram" and (ng_tokens & protected_ng_tokens):
-                continue
-            if stat["gram_type"] != "1-gram" and ng_tokens.issubset(protected_ng_tokens):
-                continue
+            if not is_p0_ng_b:
+                if ng_strong or not ng_tokens:
+                    continue
+                if stat["gram_type"] == "1-gram" and (ng_tokens & protected_ng_tokens):
+                    continue
+                if stat["gram_type"] != "1-gram" and ng_tokens.issubset(protected_ng_tokens):
+                    continue
             bleeding_ng_set.add(ng)
 
     harvest_camp = find_exact_harvest_campaign(camps, kws)
@@ -7903,6 +8106,12 @@ def analyze_search_terms(
         target_text = r["target_text"]
         bucket = r["_bucket"]
         is_strong_relevance = r["_is_strong"]
+        halo_r = r["_halo"]
+        eff_ord = int(halo_r["effective_direct_orders"])
+        eff_sales = float(halo_r["effective_direct_sales"])
+        is_halo_blocked = bool(halo_r["block_positive_harvest"])
+        dir_ord_r = int(r.get("direct_orders", 0))
+        indir_ord_r = int(r.get("indirect_orders", 0))
         fw_blocked, _, _ = check_global_compliance_firewall(q, profile, rules)
 
         sr, v_tier = get_searchrank(q, sr_map)
@@ -7945,6 +8154,7 @@ def analyze_search_terms(
                 round(spend, 2), round(sales, 2), row_acos,
                 int(ordn), int(clk), row_cvr, row_cpc,
                 st_org_rank_str, st_sp_rank_str, eval_st["synergy_tier"],
+                dir_ord_r, indir_ord_r, halo_r["status"],
             ]))
 
         diag = infer_search_term_placement(
@@ -7972,6 +8182,7 @@ def analyze_search_terms(
             ad_group_name=r.get("ad_group_name", ""),
             target_match_type=r.get("target_match_type", ""),
             scaled_thresholds=st_cfg,
+            halo_info=halo_r,
         )
         if spend >= 3 or ordn >= 1 or clk >= 5:
             placement_diagnoses.append(diag)
@@ -8008,7 +8219,7 @@ def analyze_search_terms(
                     "recommended_value": f"Add Negative Target (asinSameAs={asin_upper})",
                     "reason": f"[竞品ASIN商品投放否定] 自动/类目活动跑出低效竞品详情页 {asin_upper}，累计 {int(clk)} 点击 0 订单（花费 ${spend:.2f}），执行商品投放否定（Negative Target）止血。",
                 })
-            elif not freeze_expansion and ordn >= 2 and acos(spend, sales) <= eval_target_acos and spend >= 6.0 and ql not in enabled_asin_target_any:
+            elif not freeze_expansion and not is_halo_blocked and eff_ord >= 2 and acos(spend, eff_sales) <= eval_target_acos and spend >= 6.0 and ql not in enabled_asin_target_any:
                 dest_asin_camp = harvest_asin_camp or c_name
                 if (camp_lookup.get(dest_asin_camp) or {}).get("state", "enabled") == "enabled":
                     dest_pp = num((camp_lookup.get(dest_asin_camp) or {}).get("pp", 0))
@@ -8325,10 +8536,14 @@ def analyze_search_terms(
 
             if action_code in ("Throttle_TOS_Bid", "Lower_Bid", "Negative_Exact"):
                 # Rule 31 & Rule 24 Hard Guard:
-                # NEVER negate a converting search term (orders >= 1)!
-                if ordn >= 1:
+                # NEVER negate a direct converting search term; DO allow Negative_Exact when pure indirect halo
+                # triggers HARD_MISFIT / BLEEDING_NGRAM_VETO (`is_halo_blocked` + `action_code == "Negative_Exact"`).
+                st7_dir_ord = int(st7.get("direct_orders", 0))
+                st7_indir_ord = int(st7.get("indirect_orders", 0))
+                st7_is_pure_indir = (not bool(r.get("is_non_sp"))) and (st7_dir_ord == 0 and st7_indir_ord > 0)
+                if eff_ord >= 1 and not is_halo_blocked:
                     pass
-                elif st7_ord >= 1 and st7_acos <= eval_target_acos:
+                elif st7_ord >= 1 and not st7_is_pure_indir and not is_halo_blocked and st7_acos <= eval_target_acos:
                     pass
                 else:
                     # BUGFIX-1 (CRITICAL): Amazon Exact & Negative Exact treat singular/plural & punctuation close variants
@@ -8344,11 +8559,12 @@ def analyze_search_terms(
                         continue
                     is_core_hero = (
                         not fw_blocked
+                        and not is_halo_blocked
                         and (bucket in ("brand", "core", "core_feature", "core_or_title") or is_strong_relevance)
                         and diag.get("strategy_tag") != "BLEEDING_NGRAM_VETO"
                     )
                     has_proven_organic_rank = (st_org_rank is not None and 1 <= st_org_rank <= 25)
-                    if not freeze_expansion and is_core_hero and action_code == "Throttle_TOS_Bid" and has_proven_organic_rank and can_harvest_to_exact:
+                    if not freeze_expansion and not is_halo_blocked and is_core_hero and action_code == "Throttle_TOS_Bid" and has_proven_organic_rank and can_harvest_to_exact:
                         target_cpc = diag.get("cpc", 0.0) or (spend / max(1, clk))
                         dest_tos = num(harvest_camp_obj.get("tos", 0))
                         defensive_bid = max(0.25, round((target_cpc * 0.75) / (1.0 + dest_tos / 100.0), 2))
@@ -8383,9 +8599,9 @@ def analyze_search_terms(
                         "reason": f"{rank_tag}非独立投放词由宽泛/自动匹配触发，累计 {int(clk)} 点击 {int(ordn)} 订单（花费 ${spend:.2f}），在活动 {c_name} 中精准否定阻断无效出血。",
                     })
             elif action_code in ("Elevate_To_TOS", "Refine_Bid_Placement"):
-                if not freeze_expansion and not fw_blocked and not (bucket in ("is_not", "competitor_brand", "adjacent") or str(bucket).startswith("is_not")):
+                if not freeze_expansion and not fw_blocked and not is_halo_blocked and not (bucket in ("is_not", "competitor_brand", "adjacent") or str(bucket).startswith("is_not")):
                     qualifies_trapped_hero = (
-                        (ordn >= 1 and acos(spend, sales) <= eval_target_acos * 1.15)
+                        (eff_ord >= 1 and acos(spend, eff_sales) <= eval_target_acos * 1.15)
                         or (not freeze_expansion and st_org_rank is not None and 1 <= st_org_rank <= 20 and is_strong_relevance and action_code == "Elevate_To_TOS")
                     )
                     if qualifies_trapped_hero and can_harvest_to_exact:
@@ -8404,23 +8620,30 @@ def analyze_search_terms(
                             "reason": f"{rank_tag}高潜核心词在宽泛仓低效位受抑；移入专用精准仓 ({harvest_camp}) 独立控价测试首屏（软交接第1阶段）。{bid_calc_desc}",
                         })
 
-        # ---- Branch D: Proven Converting Winner Harvest (respects freeze_expansion, Level 2 MULTI_PURPOSE_PROVEN_HERO CVR_adj >= 5% & spend >= TCPA) ----
-        q_cvr_adj = v2p.calc_smoothed_cvr(ordn, max(1, clk), cvr_base_ratio, cvr_prior_k)
+        # ---- Branch D: Proven Converting Winner Harvest (strict direct-conversion gate: NEVER harvest pure indirect / SBV cross-SKU halo!) ----
+        q_cvr_adj = v2p.calc_smoothed_cvr(eff_ord, max(1, clk), cvr_base_ratio, cvr_prior_k)
         hero_sp_min = float(st_cfg.get("hero_proven_spend", 10.0))
+        eff_acos_d = acos(spend, eff_sales) if eff_sales > 0 else (999.0 if spend > 0 else 0.0)
+        tot_acos_d = acos(spend, sales) if sales > 0 else (999.0 if spend > 0 else 0.0)
+        # Allow mixed direct+variation winners (>=2 direct orders + strong total ACOS + bounded direct ACOS)
+        # while strictly blocking 0-direct-order pure indirect or SB cross-SKU brand-halo queries!
+        mixed_var_ok = bool(eff_ord >= 2 and indir_ord_r >= 1 and tot_acos_d <= eval_target_acos * 0.90 and eff_acos_d <= eval_target_acos * 1.35)
         is_winning_harvest_candidate = (
             not freeze_expansion
             and not fw_blocked
+            and not is_halo_blocked
+            and eff_ord >= 1
             and (
-                (ordn >= 3 and acos(spend, sales) <= eval_target_acos * 1.10 and spend >= 8.0)
-                or (ordn >= 2 and acos(spend, sales) <= eval_target_acos * 0.90 and is_strong_relevance and spend >= 6.0)
-                or (ordn >= 1 and q_cvr_adj >= 5.0 and spend >= hero_sp_min and acos(spend, sales) <= eval_target_acos and is_strong_relevance)
+                (eff_ord >= 3 and (eff_acos_d <= eval_target_acos * 1.10 or mixed_var_ok) and spend >= 8.0)
+                or (eff_ord >= 2 and (eff_acos_d <= eval_target_acos * 0.90 or mixed_var_ok) and is_strong_relevance and spend >= 6.0)
+                or (eff_ord >= 1 and q_cvr_adj >= 5.0 and spend >= hero_sp_min and eff_acos_d <= eval_target_acos and is_strong_relevance)
             )
             and bucket not in ("is_not", "competitor_brand", "adjacent")
             and not str(bucket).startswith("is_not")
         )
         if is_winning_harvest_candidate:
             harvest_camp_obj = camp_lookup.get(harvest_camp, {})
-            already_in_exact_anywhere = bool(enabled_exact_by_text.get(ql))
+            already_in_exact_anywhere = bool(enabled_exact_by_text.get(ql)) or bool(q_canon and enabled_exact_by_canon.get(q_canon))
             if (
                 harvest_camp_obj.get("state", "enabled") == "enabled"
                 and c_name != harvest_camp
@@ -8462,7 +8685,7 @@ def write_search_term_outputs(args, dest, gen_time_str, harvest, meta, placement
     """search_terms.tsv, waste.txt, harvest.txt and the placement diagnosis tables."""
     tsv(
         dest / "search_terms.tsv",
-        "bucket\tvolume_tier\tsearchrank\tcampaign\tquery\tmatch\ttarget\tspend\tsales\tacos\tord\tclk\tcvr\tcpc\torganic_rank\tsp_rank\tsynergy_tier",
+        "bucket\tvolume_tier\tsearchrank\tcampaign\tquery\tmatch\ttarget\tspend\tsales\tacos\tord\tclk\tcvr\tcpc\torganic_rank\tsp_rank\tsynergy_tier\tdirect_ord\tindirect_ord\tattribution_flag",
         st_lines,
     )
     dest.joinpath("waste.txt").write_text("\n".join(waste), encoding="utf-8")
@@ -8520,6 +8743,9 @@ def write_rank_synergy_tsv(
     gen_date_str=None,
     scaled_thresholds=None,
     stage_ctx=None,
+    query_attr_map=None,
+    all_neg_queries=None,
+    financial_prof=None,
 ):
     """Output rank_synergy.tsv & xydc_blindspot_opportunities.tsv -- comprehensive mapping of organic rank vs ad rank (西柚洞察)."""
     if not xydc_map:
@@ -8611,6 +8837,34 @@ def write_rank_synergy_tsv(
                     return False
         return True
 
+    own_p_low_rk, own_p_high_rk = v2p.resolve_own_price_band(eff_prof, financial_prof)
+    neg_q_set_rk = {str(x).strip().lower() for x in (all_neg_queries or set())}
+
+    def _is_blindspot_blocked_by_halo(term_low: str) -> bool:
+        if term_low in neg_q_set_rk:
+            return True
+        pa_rk = (query_attr_map or {}).get(term_low)
+        if not pa_rk:
+            return False
+        if pa_rk.get("sp_direct_orders", 0) >= 1:
+            return False
+        if (pa_rk.get("sp_has_split") and pa_rk.get("sp_indirect_orders", 0) > 0) or pa_rk.get("sp_clicks", 0) >= 10:
+            return True
+        if pa_rk.get("sb_orders", 0) > 0:
+            h_rk = v2p.classify_attribution_halo(
+                orders=int(pa_rk.get("sb_orders", 0)),
+                sales=float(pa_rk.get("sb_sales", 0.0)),
+                ad_units=int(pa_rk.get("sb_units", 0)),
+                is_non_sp=True,
+                is_shared_multi_asin=bool(pa_rk.get("sb_all_shared")),
+                port_attr=pa_rk,
+                own_price_low=own_p_low_rk,
+                own_price_high=own_p_high_rk,
+            )
+            if h_rk["block_positive_harvest"]:
+                return True
+        return False
+
     synergy_rows = []
     blindspot_candidates = []
     sorted_kws = sorted(xydc_map.keys(), key=lambda k: -xydc_map[k].get("total_traffic", 0.0))
@@ -8649,6 +8903,7 @@ def write_rank_synergy_tsv(
             and not str(q_bucket).startswith("is_not")
             and (q_strong or q_bucket in ("brand", "core_feature", "core_or_title"))
             and _is_clean_blindspot_term(kw.lower())
+            and not _is_blindspot_blocked_by_halo(kw.lower())
         )
 
         syn_tier = eval_res["synergy_tier"]
@@ -9022,8 +9277,6 @@ def write_ngram_outputs(all_neg_queries, bulk_adjustments, dest, known_negatives
         cn_ng = str(k_ng.get("campaign_name") or "").strip()
         if cn_ng and camp_state_ng.get(cn_ng, "enabled") != "enabled":
             continue
-        if _is_non_sp_campaign(camp_obj_ng.get(cn_ng), cn_ng):
-            continue
         mt_ng = str(k_ng.get("match_type") or "").lower().strip()
         if mt_ng in ("broad", "phrase"):
             kt_ng = v2p.strip_invisible_unicode(k_ng.get("keyword_text") or k_ng.get("targeting_text") or "").strip()
@@ -9054,9 +9307,17 @@ def write_ngram_outputs(all_neg_queries, bulk_adjustments, dest, known_negatives
             int(od), int(ck), cvr_val, cpc_val, len(stat["queries"])
         ])))
 
+        eff_od = int(stat.get("eff_ord", od))
         is_zero_ord_bleed = (sp >= ng_min_sp and od == 0 and ck >= ng_min_clk and len(stat["queries"]) >= 2)
+        is_halo_zero_direct_bleed = (
+            od > 0
+            and eff_od == 0
+            and sp >= max(15.0, ng_min_sp * 1.5)
+            and ck >= max(12, ng_min_clk)
+            and len(stat["queries"]) >= 3
+        )
         is_extreme_loss_bleed = (od >= 1 and len(stat["queries"]) >= 3 and sp >= ng_ext_sp and acos_val >= max(150.0, eff_be * 3.0))
-        if is_zero_ord_bleed or is_extreme_loss_bleed:
+        if is_zero_ord_bleed or is_halo_zero_direct_bleed or is_extreme_loss_bleed:
             fw_ng, _, _ = check_global_compliance_firewall(ng, profile, rules)
             bkt_ng, _, ng_strong = classify_query(ng, profile, rules)
             is_p0_ng = bool(fw_ng or bkt_ng in ("is_not", "competitor_brand") or str(bkt_ng).startswith("is_not"))
@@ -9092,6 +9353,9 @@ def write_ngram_outputs(all_neg_queries, bulk_adjustments, dest, known_negatives
             if od == 0:
                 cur_ng_desc = f"[词根词组否定·非单独立词] 累计花费=${sp:.2f}, {int(ck)}点击0订单 (覆盖{len(stat['queries'])}个搜索词)"
                 rsn_ng_desc = f"[高耗零单词根词组否定] 词根 '{ng}' 跨 {len(stat['queries'])} 个搜索词累计花费 ${sp:.2f} 且 0 转化，在广泛/自动仓添加词组否定一举止血。"
+            elif eff_od == 0:
+                cur_ng_desc = f"[跨品光环零直接单词根否定] 累计花费=${sp:.2f}, {int(ck)}点击 本品0直接单(仅含{int(od)}单跨品/间接光环单, 覆盖{len(stat['queries'])}个搜索词)"
+                rsn_ng_desc = f"[跨品光环零直接单词根词组否定] 词根 '{ng}' 跨 {len(stat['queries'])} 个搜索词累计花费 ${sp:.2f}，本品实际 0 直接单（仅含 {int(od)} 单同店跨品/间接光环单），属串流出血词根，在广泛/自动仓添加词组否定止血并防同店互抢。"
             else:
                 cur_ng_desc = f"[高亏非核心词根否定] 累计花费=${sp:.2f}, {int(od)}单, ACOS={acos_val:.1f}% (覆盖{len(stat['queries'])}个搜索词)"
                 rsn_ng_desc = f"[极端亏损非核心词根否定] 词根 '{ng}' 跨 {len(stat['queries'])} 个搜索词累计花费 ${sp:.2f} 仅 {int(od)} 单（ACOS {acos_val:.1f}% >> 全口径保本上限），在广泛/自动仓添加词组否定止血。"
@@ -9409,11 +9673,12 @@ def write_negative_tsvs(active_neg_dict, audit_records, dest):
             rec["volume_tier"], rec["searchrank"],
             round(rec["spend"], 2), round(rec["sales"], 2), str(rec["orders"]), str(rec["clicks"]),
             str(rec["cvr"]), str(rec["cpc"]), rec["audit_status"], rec["recommended_action"],
-            rec["recommended_value"], rec["reason"]
+            rec["recommended_value"], rec["reason"],
+            str(rec.get("direct_orders", 0)), str(rec.get("indirect_orders", 0)),
         ]))
     tsv(
         dest / "active_negatives_audit.tsv",
-        "campaign\tquery\tnegative_status\tbucket\tvolume_tier\tsearchrank\tspend\tsales\torders\tclicks\tcvr\tcpc\taudit_status\trecommended_action\trecommended_value\treason",
+        "campaign\tquery\tnegative_status\tbucket\tvolume_tier\tsearchrank\tspend\tsales\torders\tclicks\tcvr\tcpc\taudit_status\trecommended_action\trecommended_value\treason\tdirect_orders\tindirect_orders",
         audit_lines,
     )
 
@@ -9709,6 +9974,7 @@ def resolve_entity_action_conflicts(
     stage_ctx: dict | None = None,
     kws: list[dict] | None = None,
     camps: list[dict] | None = None,
+    blocked_halo_terms: set[str] | None = None,
 ) -> list[dict]:
     """Deterministic single-winner conflict resolver keyed by (campaign_low, match_type_low, entity_low),
     preserving Negative_Exact + Broad Lower_Bid coexistence while guaranteeing 0 intra-TSV entity conflicts,
@@ -9730,7 +9996,7 @@ def resolve_entity_action_conflicts(
         if not kt_r or not cn_r:
             continue
         enabled_kws_by_camp_res[cn_r].append(kt_r)
-        if str(kw_r.get("match_type") or "").lower().strip() in ("broad", "phrase") and not _is_non_sp_campaign(camp_obj_res.get(cn_r), cn_r):
+        if str(kw_r.get("match_type") or "").lower().strip() in ("broad", "phrase"):
             enabled_non_exact_kws_res.append(kt_r)
 
     zero_ad_cb = bool(
@@ -9782,6 +10048,9 @@ def resolve_entity_action_conflicts(
         if act in POSITIVE_RECOMMENDATION_ACTIONS or re.search(r"(?:Unpause|Harvest|Boost|Elevate|Probe_Bid_Recovery|Recover)", act, re.I):
             fw_hit, _, _ = check_global_compliance_firewall(ent_low, profile, rules)
             if fw_hit:
+                continue
+        if blocked_halo_terms and act in ("Harvest_To_Exact", "Converge_Harvest_To_Exact", "Harvest_ASIN", "Unpause_Keyword"):
+            if ent_low in blocked_halo_terms:
                 continue
 
         # 0a-2. BUGFIX-1 Final Safety Net: NEVER emit Negative_Exact / Negative_Phrase that self-blocks an active enabled keyword!
@@ -10466,6 +10735,7 @@ def assemble_and_write_adjustments(
     stage_ctx=None,
     scaled_thresholds=None,
     battlecard=None,
+    query_attr_map=None,
 ):
     """Merge every adjustment source, apply real-placement, OFF AMAZON & velocity-shrinkage guards,
     enforce Three-State Recommendation Inheritance (EXECUTED_IN_COOLDOWN / INHERITED_PENDING / SUPERSEDED_BY_DATA),
@@ -11211,8 +11481,11 @@ def assemble_and_write_adjustments(
                 kw_text = (camp_kws[0].get("keyword_text") or camp_kws[0].get("text") or "").strip() if camp_kws else ""
                 target_bid = max(kw_fl_frg if use_elevated_floor else kw_fl_std, round(cpc_30d / 1.40, 2)) if cpc_30d > 0 else 0.35
                 fw_hit_conv, _, _ = check_global_compliance_firewall(kw_text, profile, rules)
+                c_dir_ord = int(num(c.get("direct_ord")))
+                c_indir_ord = int(num(c.get("indirect_ord")))
+                is_pure_indir_frag = (not _is_non_sp_campaign(c, c_name)) and (c_dir_ord == 0 and c_indir_ord > 0)
 
-                if not fw_hit_conv and exact_prove_camp and ord_30d >= 1 and kw_text and kw_text.lower() not in enabled_exact_texts_in_prove:
+                if not fw_hit_conv and not is_pure_indir_frag and exact_prove_camp and ord_30d >= 1 and kw_text and kw_text.lower() not in enabled_exact_texts_in_prove:
                     all_final_adjustments.append({
                         "action_type": "Converge_Harvest_To_Exact",
                         "campaign": exact_prove_camp,
@@ -11684,15 +11957,61 @@ def assemble_and_write_adjustments(
         d5 = f"[5.全口径保本]trueBE={true_be_tacos:.1f}%,target={target_acos:.1f}%,cb={zero_ad_cb}"
         return f"{extra_reason} | {d1}; {d2}; {d3}; {d4}; {d5}"
 
+    # Build portfolio-wide attribution halo map & blocked_halo_terms BEFORE conflict resolution & §11.7b inheritance!
+    own_p_low_adj, own_p_high_adj = v2p.resolve_own_price_band(profile, financial_prof)
+    st_rows_inh_raw: list[dict] = []
+    st_path_inh = Path(args.indir) / "search_terms.json" if getattr(args, "indir", None) else None
+    if st_path_inh and st_path_inh.exists():
+        st_rows_inh_raw = [
+            sr_i for sr_i in as_rows(load_json(st_path_inh))
+            if isinstance(sr_i, dict) and not skip_total(sr_i)
+            and (not camp_lookup_all or str(sr_i.get("campaign_name") or "").strip() in camp_lookup_all)
+        ]
+    if query_attr_map is None:
+        query_attr_map = v2p.build_portfolio_query_attribution(st_rows_inh_raw, camps)
+
+    kw_direct_orders_any: dict[str, int] = defaultdict(int)
+    for kw_d_row in (kws or []):
+        kt_d = v2p.strip_invisible_unicode(kw_d_row.get("keyword_text") or kw_d_row.get("targeting_text") or "").strip().lower()
+        if kt_d:
+            kw_direct_orders_any[kt_d] += int(num(kw_d_row.get("direct_orders")))
+
+    blocked_halo_terms: set[str] = set()
+    blocked_halo_reasons: dict[str, str] = {}
+    for q_h, pa_h in (query_attr_map or {}).items():
+        if pa_h.get("sp_direct_orders", 0) >= 1 or kw_direct_orders_any.get(q_h, 0) >= 1:
+            continue
+        if pa_h.get("sp_has_split") and pa_h.get("sp_indirect_orders", 0) > 0:
+            blocked_halo_terms.add(q_h)
+            blocked_halo_reasons[q_h] = (
+                f"SP底层归因证实 direct_orders=0 / indirect_orders={pa_h['sp_indirect_orders']}"
+                f"（间接销额 ${pa_h['sp_indirect_sales']:.2f}，100%品牌光环/跨品间接单）"
+            )
+        elif pa_h.get("sb_orders", 0) > 0:
+            h_sb_adj = v2p.classify_attribution_halo(
+                orders=int(pa_h.get("sb_orders", 0)),
+                sales=float(pa_h.get("sb_sales", 0.0)),
+                ad_units=int(pa_h.get("sb_units", 0)),
+                is_non_sp=True,
+                is_shared_multi_asin=bool(pa_h.get("sb_all_shared")),
+                port_attr=pa_h,
+                own_price_low=own_p_low_adj,
+                own_price_high=own_p_high_adj,
+            )
+            if h_sb_adj["block_positive_harvest"]:
+                blocked_halo_terms.add(q_h)
+                blocked_halo_reasons[q_h] = h_sb_adj["reason"]
+
     # Pre-resolve raw adjustments before memory gate so each (camp, mt, ent) has at most 1 candidate from today's fresh pass
     pre_deduped_today = resolve_entity_action_conflicts(
         all_final_adjustments, profile=profile, rules=rules, financial_prof=financial_prof, stage_ctx=stage_ctx_eff,
-        kws=kws, camps=camps,
+        kws=kws, camps=camps, blocked_halo_terms=blocked_halo_terms,
     )
 
     # BUGFIX-1 + BUGFIX-19/20: Pre-index enabled active keywords (all & exact-only) per campaign + search-term 30d/7d orders for §11.7b
     enabled_kws_by_camp_inh: dict[str, list[str]] = defaultdict(list)
     enabled_exact_kws_by_camp_inh: dict[str, list[str]] = defaultdict(list)
+    enabled_exact_canon_any_inh: set[str] = set()
     enabled_non_exact_kws_inh: list[str] = []
     for kw_i_m in (kws or []):
         if str(kw_i_m.get("state") or "enabled").lower().strip() != "enabled":
@@ -11707,25 +12026,32 @@ def assemble_and_write_adjustments(
             enabled_kws_by_camp_inh[cn_i_m.lower()].append(kt_i_m)
             if mt_i_m == "exact":
                 enabled_exact_kws_by_camp_inh[cn_i_m.lower()].append(kt_i_m)
-            elif mt_i_m in ("broad", "phrase") and not _is_non_sp_campaign(camp_lookup_all.get(cn_i_m), cn_i_m):
+                if not _is_non_sp_campaign(camp_lookup_all.get(cn_i_m), cn_i_m):
+                    ck_im = v2p.normalize_close_variant(kt_i_m)
+                    if ck_im:
+                        enabled_exact_canon_any_inh.add(ck_im)
+            elif mt_i_m in ("broad", "phrase"):
                 enabled_non_exact_kws_inh.append(kt_i_m)
 
-    # Search-term 30d orders lookup (so §11.7b cancels inherited Negative_Exact on converting search terms not in kw_lookup!)
-    st_orders_by_camp_q: dict[tuple[str, str], tuple[int, float, float]] = {}
-    st_path_inh = Path(args.indir) / "search_terms.json" if getattr(args, "indir", None) else None
-    if st_path_inh and st_path_inh.exists():
-        for sr_i in as_rows(load_json(st_path_inh)):
-            if not isinstance(sr_i, dict) or skip_total(sr_i):
-                continue
-            sc_i = str(sr_i.get("campaign_name") or "").strip().lower()
-            sq_i = v2p.strip_invisible_unicode(sr_i.get("query") or "").strip().lower()
-            if sc_i and sq_i:
-                prev_o, prev_sp, prev_sl = st_orders_by_camp_q.get((sc_i, sq_i), (0, 0.0, 0.0))
-                st_orders_by_camp_q[(sc_i, sq_i)] = (
-                    prev_o + int(num(sr_i.get("orders"))),
-                    prev_sp + num(sr_i.get("spends")),
-                    prev_sl + num(sr_i.get("sales")),
-                )
+    # Search-term 30d orders lookup (tracking total + effective direct orders so §11.7b never lets pure-indirect orders override Negative_Exact!)
+    st_orders_by_camp_q: dict[tuple[str, str], tuple[int, float, float, int]] = {}
+    for sr_i in st_rows_inh_raw:
+        sc_i = str(sr_i.get("campaign_name") or "").strip().lower()
+        sq_i = v2p.strip_invisible_unicode(sr_i.get("query") or "").strip().lower()
+        if sc_i and sq_i:
+            c_obj_si = camp_lookup_all.get(str(sr_i.get("campaign_name") or "").strip()) or {}
+            od_si = int(num(sr_i.get("orders")))
+            di_si = int(num(sr_i.get("direct_orders")))
+            in_si = int(num(sr_i.get("indirect_orders")))
+            is_nsp_si = v2p._is_non_sp_row(sr_i, c_obj_si)
+            eff_o_si = 0 if ((not is_nsp_si) and di_si == 0 and in_si > 0) else (di_si if ((not is_nsp_si) and (di_si + in_si) > 0) else od_si)
+            prev_o, prev_sp, prev_sl, prev_eff = st_orders_by_camp_q.get((sc_i, sq_i), (0, 0.0, 0.0, 0))
+            st_orders_by_camp_q[(sc_i, sq_i)] = (
+                prev_o + od_si,
+                prev_sp + num(sr_i.get("spends")),
+                prev_sl + num(sr_i.get("sales")),
+                prev_eff + eff_o_si,
+            )
 
     effective_cooldown = eff_cd_days
     inheritance_records: list[dict] = []
@@ -12236,7 +12562,7 @@ def assemble_and_write_adjustments(
             # BUGFIX-1 (CRITICAL): Immediately supersede any inherited Negative_Exact / Negative_Phrase that self-blocks
             # an enabled active keyword via Amazon singular/plural/punctuation close-variant equivalence!
             camp_en_kws_m = enabled_kws_by_camp_inh.get(camp_m.lower(), [])
-            st_ord_m, st_sp_m, st_sl_m = st_orders_by_camp_q.get((camp_m.lower(), ent_m), (0, 0.0, 0.0))
+            st_ord_m, st_sp_m, st_sl_m, st_eff_ord_m = st_orders_by_camp_q.get((camp_m.lower(), ent_m), (0, 0.0, 0.0, 0))
             st_ac_m = acos(st_sp_m, st_sl_m) if st_sl_m > 0 else 999.0
             if p_act == "Negative_Target" and ent_m in own_asins_inh:
                 superseded_reason = f"BUGFIX-22(N10)自ASIN硬拦截：禁止对本品及同组合变体自有ASIN({ent_m.upper()})执行 Negative_Target，依法撤销"
@@ -12251,10 +12577,43 @@ def assemble_and_write_adjustments(
                 superseded_reason = "BUGFIX-1硬拦截：词组否定命中同活动/广泛仓在投关键词词干（含单复数），依法撤销防误杀"
             elif block_non_p0_cuts and p_act != "Negative_Phrase" and not is_p0_ent_m:
                 superseded_reason = "当前处于大促峰值日(PEAK_DAY)，暂缓非P0精准/商品否定建议"
-            elif p_act == "Negative_Exact" and not is_p0_ent_m and st_ord_m >= 1 and (st_ac_m <= eval_target_acos * 1.15 or "移词二阶段闭环隔离" not in str(pend_m.get("reason") or "")):
-                superseded_reason = f"搜索词近30d已稳定出单 ({st_ord_m}单, ACOS {fmt_acos_text(st_ac_m, st_sp_m, st_sl_m)})，撤回历史否定建议保护转化词"
+            elif p_act == "Negative_Exact" and not is_p0_ent_m and st_eff_ord_m >= 1 and ent_m not in blocked_halo_terms and (st_ac_m <= eval_target_acos * 1.15 or "移词二阶段闭环隔离" not in str(pend_m.get("reason") or "")):
+                superseded_reason = f"搜索词近30d已稳定直接出单 ({st_eff_ord_m}直接单/{st_ord_m}总单, ACOS {fmt_acos_text(st_ac_m, st_sp_m, st_sl_m)})，撤回历史否定建议保护转化词"
             elif live_m["exists"] and ((live_m["od7"] >= 1 and live_m["ac7"] <= eval_target_acos * 1.15) or (live_m["od30"] >= 1 and live_m["ac30"] <= eval_target_acos * 1.15)):
                 superseded_reason = "归因延迟新出单且投产达标，撤回原否定建议保护出单词"
+        elif p_act in ("Harvest_To_Exact", "Converge_Harvest_To_Exact", "Harvest_ASIN", "Unpause_Keyword"):
+            # Direct-Attribution & Brand-Halo Re-Validation for inherited harvests/unpauses (eliminates zombie indirect-halo inheritance!)
+            pa_m_inh = (query_attr_map or {}).get(ent_m) or {}
+            kw_m_inh = kw_30d_by_camp_mt_ent.get((camp_m, mt_m, ent_m)) or {}
+            kw_m_dir = int(num(kw_m_inh.get("direct_orders")))
+            kw_m_ind = int(num(kw_m_inh.get("indirect_orders")))
+            kw_m_pure_indir = bool(kw_m_inh) and (not v2p._is_non_sp_row(kw_m_inh, c_obj_m)) and (kw_m_dir == 0 and kw_m_ind > 0)
+            ent_canon_inh = v2p.normalize_close_variant(ent_m)
+            eff_dir_30_inh = int(pa_m_inh.get("sp_direct_orders") or 0) + int(kw_direct_orders_any.get(ent_m, 0))
+            if not pa_m_inh.get("sp_has_split") and pa_m_inh.get("sp_orders", 0) > 0:
+                eff_dir_30_inh += int(pa_m_inh.get("sp_orders") or 0)
+            if pa_m_inh.get("sb_orders", 0) > 0 and ent_m not in blocked_halo_terms:
+                eff_dir_30_inh += int(pa_m_inh.get("sb_orders") or 0)
+            is_negated_anywhere_inh = any(str(nq_x).strip().lower() == ent_m for (_, nq_x) in (active_neg_dict or {}).keys())
+            if bkt_m in ("is_not", "competitor_brand", "adjacent") or str(bkt_m).startswith("is_not"):
+                superseded_reason = f"当前意图分桶为 {bkt_m}（跨品类/竞品/边缘词），依法撤销历史 {p_act} 建议"
+            elif ent_m in blocked_halo_terms or (p_act == "Unpause_Keyword" and kw_m_pure_indir):
+                halo_rsn_inh = blocked_halo_reasons.get(ent_m) or f"SP直接单=0/间接单={kw_m_ind}"
+                superseded_reason = f"品牌光环/跨品间接单硬拦截：{halo_rsn_inh}，本品无直接转化支撑，依法撤销历史 {p_act} 建议防误入精准仓"
+            elif p_act in ("Harvest_To_Exact", "Converge_Harvest_To_Exact") and ent_canon_inh and ent_canon_inh in enabled_exact_canon_any_inh:
+                superseded_reason = "该词（或其单复数/标点等价词）已在其他活跃SP精准仓启用覆盖，撤销重复收割建议"
+            elif p_act in ("Harvest_To_Exact", "Converge_Harvest_To_Exact", "Harvest_ASIN") and eff_dir_30_inh == 0:
+                has_clean_top25_or = (
+                    rk_m.get("organic_rank") is not None
+                    and 1 <= int(rk_m["organic_rank"]) <= 25
+                    and int(pa_m_inh.get("sp_clicks") or 0) < 10
+                    and not is_negated_anywhere_inh
+                )
+                if not has_clean_top25_or:
+                    superseded_reason = (
+                        f"近30d最新数据已无本品直接出单支撑（SP直接单=0, 点击={int(pa_m_inh.get('sp_clicks') or 0)}, "
+                        f"已否定={is_negated_anywhere_inh}），撤回过期/无直接转化历史收割建议"
+                    )
         elif p_act in UPWARD_BID_ACTIONS or p_act in ("Raise_Bid", "Increase_Bid"):
             ent_ag_u = live_m.get("ad_group_id") or ""
             is_ent_self_blocked_u = bool(
@@ -12375,7 +12734,7 @@ def assemble_and_write_adjustments(
     # 11.8 Final Deterministic Single-Winner Conflict Resolution (keyed by campaign, match_type, entity)
     deduped_adjustments = resolve_entity_action_conflicts(
         memory_vetted_adjustments, profile=profile, rules=rules, financial_prof=financial_prof, stage_ctx=stage_ctx_eff,
-        kws=kws, camps=camps,
+        kws=kws, camps=camps, blocked_halo_terms=blocked_halo_terms,
     )
     # BUGFIX-17 (EXEC-BUG-4b): Any INHERITED_PENDING row dropped by §11.8 conflict resolution MUST be explicitly
     # updated in inheritance_records to SUPERSEDED_BY_DATA / OVERRIDDEN_BY_CONFLICT (0% silent ghost inheritance!)
@@ -12926,6 +13285,11 @@ def write_summary(
     summary.append(f"true_orphan_negatives\t{true_orphan_count}")
     safe_hard_count = sum(1 for r in audit_records if r["audit_status"] in ("SAFE_HARD_NEGATIVE", "SAFE_ASIN_DEFENSE"))
     summary.append(f"safe_hard_negatives_confirmed\t{safe_hard_count}")
+    safe_indirect_halo_count = sum(1 for r in audit_records if r["audit_status"] == "SAFE_INDIRECT_HALO_NEGATIVE")
+    summary.append(f"safe_indirect_halo_negatives_confirmed\t{safe_indirect_halo_count}")
+    pure_indir_diag_cnt = sum(1 for d in placement_diagnoses if d.get("attribution_status") == "PURE_INDIRECT_SP_HALO")
+    sb_halo_diag_cnt = sum(1 for d in placement_diagnoses if d.get("attribution_status") == "SB_CROSS_SKU_HALO_SUSPECT")
+    summary.append(f"indirect_halo_guard\tpure_indirect_sp={pure_indir_diag_cnt}\tsb_cross_sku_suspect={sb_halo_diag_cnt}\tsafe_indirect_negatives={safe_indirect_halo_count}")
     soft_monitor_count = sum(1 for r in audit_records if r["audit_status"] == "SOFT_MONITOR")
     summary.append(f"soft_monitor_negatives\t{soft_monitor_count}")
     summary.append(f"conflicting_keywords_paused\t{len(kw_misfit_adjustments)}")
@@ -13249,6 +13613,7 @@ def main() -> None:
         r for r in as_rows(load_json(src / "search_terms.json"))
         if not skip_total(r) and (not asin_campaigns or r.get("campaign_name") in asin_campaigns)
     ]
+    query_attr_map = v2p.build_portfolio_query_attribution(st_rows_bc, camps)
     battlecard = v2p.build_core_keyword_battlecard(
         xydc_map=xydc_map,
         sr_map=sr_map,
@@ -13268,6 +13633,7 @@ def main() -> None:
         firewall_fn=check_global_compliance_firewall,
         get_searchrank_fn=get_searchrank,
         compute_rank_deltas_fn=_compute_rank_deltas,
+        financial_prof=financial_prof,
     )
     bc_header = (
         "keyword\tbucket\taba_rank\taba_tier\tcurr_org_rank\tdelta_or\tcurr_sp_rank\tdelta_sp\t"
@@ -13410,6 +13776,7 @@ def main() -> None:
         entity_memory=entity_memory,
         stage_ctx=stage_ctx,
         scaled_thresholds=scaled_thresholds,
+        query_attr_map=query_attr_map,
     )
     write_search_term_outputs(
         args=args,
@@ -13440,6 +13807,9 @@ def main() -> None:
         gen_date_str=gen_date_str,
         scaled_thresholds=scaled_thresholds,
         stage_ctx=stage_ctx,
+        query_attr_map=query_attr_map,
+        all_neg_queries=all_neg_queries,
+        financial_prof=financial_prof,
     )
     write_xydc_traffic_and_competitor_tsvs(
         args=args,
@@ -13532,6 +13902,7 @@ def main() -> None:
         stage_ctx=stage_ctx,
         scaled_thresholds=scaled_thresholds,
         battlecard=battlecard,
+        query_attr_map=query_attr_map,
     )
 
     # Persist final macro scorecard & expectations.json with settled v2 Target Card, battlecard targets & change budget

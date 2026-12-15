@@ -522,10 +522,110 @@ def validate_goal_card_00(report_path: Path, non_fenced_text: str) -> list[dict[
     return issues
 
 
+def _load_pure_indirect_halo_terms(
+    analysis_dir: Path | None,
+    keywords_tsv: Path | None = None,
+) -> dict[str, str]:
+    """Return {entity_low: evidence_str} for search terms proven to have 0 direct orders
+    (pure SP indirect brand halo or SB/SBV cross-SKU halo suspect) across the portfolio."""
+    if analysis_dir is None or not analysis_dir.exists():
+        return {}
+    kw_direct_pos: set[str] = set()
+    kw_p = keywords_tsv if (keywords_tsv and keywords_tsv.exists()) else (analysis_dir / "keywords.tsv")
+    if kw_p.exists():
+        try:
+            with kw_p.open("r", encoding="utf-8", errors="replace", newline="") as fk:
+                for row in csv.DictReader(fk, delimiter="\t"):
+                    kt = v2p.strip_invisible_unicode(row.get("keyword") or row.get("keyword_text") or row.get("text") or "").strip().lower()
+                    if not kt:
+                        continue
+                    try:
+                        d_ord = int(float(row.get("direct_ord") or row.get("direct_orders") or 0))
+                    except Exception:
+                        d_ord = 0
+                    if d_ord >= 1:
+                        kw_direct_pos.add(kt)
+        except Exception:
+            pass
+
+    st_tsv = analysis_dir / "search_terms.tsv"
+    sp_dir_by_q: dict[str, int] = {}
+    sp_ind_by_q: dict[str, int] = {}
+    halo_flag_by_q: dict[str, str] = {}
+    loaded_from_tsv = False
+    if st_tsv.exists():
+        try:
+            with st_tsv.open("r", encoding="utf-8", errors="replace", newline="") as fs:
+                reader = csv.DictReader(fs, delimiter="\t")
+                fnames = set(reader.fieldnames or [])
+                if {"direct_ord", "indirect_ord", "attribution_flag"}.issubset(fnames):
+                    loaded_from_tsv = True
+                    for row in reader:
+                        q = v2p.strip_invisible_unicode(row.get("query") or "").strip().lower()
+                        if not q:
+                            continue
+                        try:
+                            d_o = int(float(row.get("direct_ord") or 0))
+                            i_o = int(float(row.get("indirect_ord") or 0))
+                        except Exception:
+                            d_o, i_o = 0, 0
+                        sp_dir_by_q[q] = sp_dir_by_q.get(q, 0) + d_o
+                        sp_ind_by_q[q] = sp_ind_by_q.get(q, 0) + i_o
+                        aflag = str(row.get("attribution_flag") or "").strip().upper()
+                        if aflag in ("PURE_INDIRECT_SP_HALO", "SB_CROSS_SKU_HALO_SUSPECT"):
+                            halo_flag_by_q[q] = aflag
+        except Exception:
+            pass
+
+    # Fallback to raw parent search_terms.json if search_terms.tsv is legacy 17-column
+    if not loaded_from_tsv:
+        raw_st = analysis_dir.parent / "search_terms.json"
+        if raw_st.exists():
+            try:
+                raw_obj = json.loads(raw_st.read_text(encoding="utf-8", errors="replace"))
+                rows = raw_obj if isinstance(raw_obj, list) else (
+                    (raw_obj.get("data") or {}).get("list") if isinstance(raw_obj, dict) and isinstance(raw_obj.get("data"), dict)
+                    else (raw_obj.get("list") if isinstance(raw_obj, dict) else [])
+                ) or []
+                for r in rows:
+                    if not isinstance(r, dict):
+                        continue
+                    q = v2p.strip_invisible_unicode(r.get("query") or "").strip().lower()
+                    if not q:
+                        continue
+                    st_t = str(r.get("sponsored_type") or "").strip().lower()
+                    if st_t in ("sb", "sbv", "hsa", "sd"):
+                        continue
+                    try:
+                        d_o = int(float(r.get("direct_orders") or 0))
+                        i_o = int(float(r.get("indirect_orders") or 0))
+                    except Exception:
+                        d_o, i_o = 0, 0
+                    sp_dir_by_q[q] = sp_dir_by_q.get(q, 0) + d_o
+                    sp_ind_by_q[q] = sp_ind_by_q.get(q, 0) + i_o
+            except Exception:
+                pass
+
+    blocked: dict[str, str] = {}
+    all_qs = set(sp_dir_by_q.keys()) | set(sp_ind_by_q.keys()) | set(halo_flag_by_q.keys())
+    for q in all_qs:
+        if q in kw_direct_pos or sp_dir_by_q.get(q, 0) >= 1:
+            continue
+        ind_o = sp_ind_by_q.get(q, 0)
+        af = halo_flag_by_q.get(q, "")
+        if ind_o >= 1:
+            blocked[q] = f"SP direct_orders=0 / indirect_orders={ind_o}（100%纯间接品牌光环单）"
+        elif af == "SB_CROSS_SKU_HALO_SUSPECT":
+            blocked[q] = "SB/SBV跨品光环疑似（本品0直接单且客单价/SP交叉核验异常）"
+    return blocked
+
+
 def validate_bulk_tsv(
     bulk_path: Path,
     rules_path: Path | None = None,
     keywords_tsv: Path | None = None,
+    analysis_dir: Path | None = None,
+    legacy_v1: bool = False,
 ) -> list[dict[str, Any]]:
     violations: list[dict[str, Any]] = []
     raw_lines = bulk_path.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -549,6 +649,7 @@ def validate_bulk_tsv(
 
     custom_restricted_re = _load_custom_restricted_re(rules_path)
     enabled_kws_by_camp, enabled_non_exact_kws = _load_enabled_keywords_for_negative_guard(keywords_tsv)
+    pure_indirect_halo_map = {} if legacy_v1 else _load_pure_indirect_halo_terms(analysis_dir, keywords_tsv=keywords_tsv)
     seen_exact_action_keys: dict[tuple[str, str, str, str], int] = {}
     seen_entity_keys: dict[tuple[str, str, str], tuple[int, str]] = {}
     camp_levers: dict[str, dict[str, tuple[int, str]]] = {}
@@ -734,6 +835,20 @@ def validate_bulk_tsv(
                                 )
                             )
                             break
+
+        # Pure-indirect brand-halo / SBV cross-SKU harvest guard (v2.2.7)
+        if pure_indirect_halo_map and action_type in ("Harvest_To_Exact", "Converge_Harvest_To_Exact", "Harvest_ASIN", "Unpause_Keyword"):
+            halo_ev = pure_indirect_halo_map.get(v2p.strip_invisible_unicode(norm_ent).strip())
+            if halo_ev:
+                violations.append(
+                    make_violation(
+                        bulk_path,
+                        idx,
+                        "BULK_HARVEST_PURE_INDIRECT_HALO",
+                        f"严禁将纯间接品牌光环/跨品疑似词 '{target_entity}' 通过 {action_type} 收割或复活进精准仓 '{campaign}'（底层归因：{halo_ev}）",
+                        raw_line,
+                    )
+                )
 
         # Contraband / prohibited term firewall on positive actions (default + custom rules.json restricted_terms)
         if POSITIVE_ACTION_RE.search(action_type):
@@ -1393,7 +1508,15 @@ def main(argv: list[str] | None = None) -> int:
                 make_violation(bulk_path, 1, "BULK_NOT_FOUND", f"批量表文件不存在: {bulk_path}")
             )
         else:
-            all_violations.extend(validate_bulk_tsv(bulk_path, rules_path=rules_path, keywords_tsv=keywords_path))
+            all_violations.extend(
+                validate_bulk_tsv(
+                    bulk_path,
+                    rules_path=rules_path,
+                    keywords_tsv=keywords_path,
+                    analysis_dir=analysis_dir,
+                    legacy_v1=args.legacy_v1,
+                )
+            )
     elif analysis_dir is not None:
         # --analysis-dir was provided, so bulk_adjustments.tsv is expected inside it
         missing_bulk = analysis_dir / "bulk_adjustments.tsv"

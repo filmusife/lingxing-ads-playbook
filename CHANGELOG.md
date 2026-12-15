@@ -4,6 +4,32 @@ All notable deterministic bugfixes, MCP contract syncs, and calibrated rule upda
 
 ---
 
+## [v2.2.7] — 2026-12-15 (Brand-Halo / Pure-Indirect Attribution Firewall & Cross-Category Harvest Guard)
+
+### Governance, Scope & Complexity Summary
+- **Root Problem Addressed**: Eliminated multi-category same-store **brand-halo / pure-indirect attribution traps** where a listing (e.g., a milk frother) harvested cross-category sibling-store terms (e.g., `nut milk maker` or `<brand> nut milk maker`) into `SP-EXACT-PROVE` despite `direct_orders = 0, indirect_orders >= 1` in SP and cross-SKU AOV deviation in SBV, or misclassified valid negatives as `TRUE_ORPHAN_NEGATIVE` and zombie-inherited them across cycles.
+- **Schema & Compatibility**: 100% backward-compatible with existing 7-column `bulk_adjustments.tsv`, legacy search-term bundles lacking `direct_orders`/`indirect_orders` keys, 13-section `.md` contract, and `product-rules-template.json` (`0` new `rules.json` parameters). Appended non-breaking trailing columns `direct_ord\tindirect_ord\tattribution_flag` to `search_terms.tsv` and `direct_orders\tindirect_orders` to `active_negatives_audit.tsv`.
+- **Complexity Budget**: `SKILL.md` kept strictly within `≤ 375` lines (`372` lines, `+1` net line).
+
+### Deterministic Bugfixes Implemented (`BUGFIX-24` .. `BUGFIX-28`)
+1. **`BUGFIX-24` [HIGH] — Portfolio-Wide Direct vs. Indirect & SB/SBV Cross-SKU Halo Classifier (`scripts/v2_policy.py`, `scripts/analyze_ads_bundle.py`)**:
+   - Added `resolve_own_price_band`, `_is_non_sp_row`, `build_portfolio_query_attribution`, and `classify_attribution_halo` in `v2_policy.py`.
+   - Deterministically flags SP rows with `direct_orders == 0 and indirect_orders > 0` as `PURE_INDIRECT_SP_HALO`, and flags SB/SBV rows (where Amazon omits direct/indirect split) lacking SP direct conversion as `SB_CROSS_SKU_HALO_SUSPECT` when contradicted by SP pure-indirect/`≥10` zero-direct clicks, multi-ASIN shared SB campaigns, or unit-AOV deviation outside THIS ASIN's price band (while safely allowing clean 2x–4x multi-unit purchases of self).
+   - Wired across `analyze_search_terms` (Branch A `Harvest_ASIN`, Branch C-else, Branch D `Harvest_To_Exact`/`Unpause_Keyword`), `infer_search_term_placement`, `audit_keyword_misfits` (revoking `orders >= 1` misfit exemption on pure indirect SP keywords), `Converge_Harvest_To_Exact`, `write_rank_synergy_tsv` (excluding negated / pure-indirect / halo terms from `xydc_blindspot_opportunities.tsv`), `v2_policy.build_core_keyword_battlecard`, and `resolve_entity_action_conflicts` final veto.
+2. **`BUGFIX-25` [HIGH] — Prevent Pure-Indirect Negatives from Being Misclassified as `TRUE_ORPHAN_NEGATIVE` (`scripts/analyze_ads_bundle.py`)**:
+   - Upgraded `extract_active_negatives` to aggregate `direct_orders`, `indirect_orders`, `direct_sales`, `indirect_sales`, `ad_units`, and `is_non_sp`.
+   - Upgraded `audit_active_negatives` (Case B `paused_other` & Case C orphan check) to emit `SAFE_INDIRECT_HALO_NEGATIVE` (`Keep_Negated` / `Keep_Paused`) whenever `classify_attribution_halo` blocks positive harvest, and required direct-conversion + anti-extreme-bleed checks before emitting `TRUE_ORPHAN_NEGATIVE` → `Harvest_To_Exact`.
+3. **`BUGFIX-26` [HIGH] — Complete `§11.7b` Inheritance Re-Validation for `Harvest_*` / `Unpause_Keyword` (`scripts/analyze_ads_bundle.py`)**:
+   - Added explicit `elif p_act in ("Harvest_To_Exact", "Converge_Harvest_To_Exact", "Harvest_ASIN", "Unpause_Keyword"):` re-validation in `§11.7b` so historical pending harvests backed only by pure-indirect/SBV halo, cross-category/competitor buckets, already-covered exact campaigns, or expired 0-direct-order windows cleanly self-heal to `SUPERSEDED_BY_DATA` instead of zombie-inheriting indefinitely.
+   - Updated `§11.7b` `Negative_Exact` conversion check to require real effective direct orders so pure-indirect orders no longer cancel valid inherited negatives.
+4. **`BUGFIX-27` [MED-HIGH] — Fix Cross-Category Classification & Category-Leaking Protected N-Gram Tokens (`scripts/analyze_ads_bundle.py`)**:
+   - Moved `is_not_patterns` ahead of own-`brand` matching in `classify_query` so multi-category brand queries (`<brand> nut milk maker`) never bypass `is_not` exclusions; hardened `len(common) >= 2` token overlap to require at least 1 non-generic domain token (or full title subset); added empirically verified title-gated distinct cross-appliance conflict patterns (incl. `nut/soy/almond/oat/plant milk maker|machine`) to `GLOBAL_HARD_DOMAIN_CONFLICT_PATS`.
+   - Scoped grinder-specific protected N-gram tokens (`nut`, `nuts`, `grind`, `grinder`, `coffee`, `bean`, `spice`, `herb`, `seed`, `grain`, etc.) strictly to grinder/mill listings so non-grinder products can properly detect and `Negative_Phrase` cross-category bleeding roots like `nut milk`; enabled `eff_ord == 0` (0 direct orders across `≥ 3` queries, `≥ $15` spend) N-gram bleed detection and aligned `ALL_NON_EXACT` active broad/phrase keyword protection with the validator.
+5. **`BUGFIX-28` [HIGH] — Hard Validator Gate `BULK_HARVEST_PURE_INDIRECT_HALO` (`scripts/validate_playbook_report.py`)**:
+   - Added `_load_pure_indirect_halo_terms` (reading `search_terms.tsv` or fallback `search_terms.json`, cross-referenced with `keywords.tsv` direct orders) and enforced `BULK_HARVEST_PURE_INDIRECT_HALO` on `Harvest_To_Exact` / `Converge_Harvest_To_Exact` / `Harvest_ASIN` / `Unpause_Keyword` in `validate_bulk_tsv` (skipped under `--legacy-v1`).
+
+---
+
 ## [v2.2.6] — 2026-12-14 (Single-Source-of-Truth Dayparting Reconciliation & Consistency Gate)
 
 ### Root Cause & Motivation

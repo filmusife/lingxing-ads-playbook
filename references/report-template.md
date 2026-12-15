@@ -299,9 +299,10 @@ flowchart TD
 - **正常移词防内耗保护 (`PROMOTED_MIGRATED_PROTECTED`)**：列出在广泛/自动仓已否定、且在启用精准仓正常跑量出单的核心词——**明确告知运营：广泛/自动仓保持否定防内耗，严禁解否！**
 - **二阶段移词源仓隔离闭环 (`Stage-2 Source Isolation`)**：列出已在精准仓稳定出单、但原广泛/自动仓尚未隔离仍在低效重复耗费的词条，执行源仓精准否定完成闭环；对刚新建移入精准仓的高产大词（历史 `≥ 5` 单），严格保留 **3-5 天软过渡期** 暂不在源仓否定，防冷启动空窗断流。
 - **移词后断流误杀修复 (`MIGRATED_BUT_PAUSED_IN_EXACT`)**：列出在广泛仓被否、在精准仓又处于 `paused` 暂停（且经 `IS NOT` 防火墙核验无物理冲突）导致全账户彻底断流的出单核心词——**原广泛仓保持否定，直接在目标精准仓按 `Base Bid = 历史出单 CPC / (1 + 目标TOS%)` 重新启用 (`Unpause_Keyword`)**！
-- **全账户孤儿核心资产收割 (`TRUE_ORPHAN_NEGATIVE`)**：列出曾出单且强相关、被否定后全组合无任何活动承接的孤儿好词，按倒推基础竞价录入精准主仓 (`Harvest_To_Exact`)。
+- **全账户孤儿核心资产收割 (`TRUE_ORPHAN_NEGATIVE`)**：列出曾**直接出单（SP `direct_orders ≥ 1`）**且强相关、被否定后全组合无任何活动承接的孤儿好词，按倒推基础竞价录入精准主仓 (`Harvest_To_Exact`)。
+- **品牌光环/跨品纯间接单否定确认 (`SAFE_INDIRECT_HALO_NEGATIVE`)**：明确拦截 `direct_orders == 0, indirect_orders > 0`（或 SBV 跨品客单价异常）的同店串流假出单词，确认原否定正确、严禁收割进本品精准仓。
 
-### 7.2 已生效正确硬否定与合规暂停确认 (`SAFE_HARD_NEGATIVE` & `INTENTIONAL_PAUSE_CONFLICT`)
+### 7.2 已生效正确硬否定与合规暂停确认 (`SAFE_HARD_NEGATIVE`、`SAFE_INDIRECT_HALO_NEGATIVE` & `INTENTIONAL_PAUSE_CONFLICT`)
 - 确认后台已生效的物理属性冲突词、错品类词及断层碾压大牌竞品否定完全正确，永久维持，严禁误判为孤儿词或误建议解否/解暂停。
 
 ### 7.3 100% 去重后新增否定与“核心保护词绝不否定”红线清单

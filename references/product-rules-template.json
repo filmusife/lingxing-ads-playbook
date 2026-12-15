@@ -51,9 +51,9 @@
   ],
   "is_not_patterns": [
     {
-      "pattern": "\\b(wrong_attribute_1|unsupported_feature|misfit_type)\\b",
+      "pattern": "\\b(wrong_attribute_1|unsupported_feature|misfit_type|sibling_store_category_term)\\b",
       "label": "is_not",
-      "note": "本品不具备的功能/不兼容的型号/错品类词根（即使出单也优先否定）"
+      "note": "本品不具备的功能/不兼容的型号/错品类及同店铺其他产品线串流词根（如奶泡器屏蔽同店坚果豆浆机 nut milk / soy milk，即使带自有品牌词或产生间接单也优先拦截否定）"
     }
   ],
   "adjacent_patterns": [

@@ -2,8 +2,8 @@
 name: lingxing-ads-playbook
 description: 用领星 MCP (LingXing-MCP) + 西柚洞察 MCP (xydc-mcp) 按 ASIN+站点拉取 30d/14d/7d/3d 广告、真实四展位、财务毛利、库存、自然/广告双轨排名与竞品流量活数据，先定产品阶段与经营目标，再做产品匹配优先的 SP/SB/SBV/SD 深度诊断，输出 13 节广告调整手册（含 0.0 阶段目标卡）与零冲突批量表。用户给 ASIN+国家/站点、提到领星广告、广告组合、SP 优化、搜索词否定、基础竞价、位置溢价、分时、或输入 /lingxing-ads、/广告调整 时使用。不用于写 Listing 文案、选品，或没有活数据的空泛广告理论。
 metadata:
-  short-description: Stage-aware Lingxing + Xiyou Amazon ads audit and adjustment playbook (v2.2.6)
-  version: 2.2.6
+  short-description: Stage-aware Lingxing + Xiyou Amazon ads audit and adjustment playbook (v2.2.7)
+  version: 2.2.7
 ---
 
 # 领星广告调整手册 v2（阶段驱动 · 利润约束 · 自然排名导向）
@@ -251,7 +251,8 @@ TOS/PP/ROS 作用于整个活动内全部词。针对单个核心词的展位策
 - 意图分桶 + N-Gram 出血词根词组否定（TCPA/CVR 缩放阈值，P0 零冷静期，保护核心功能词根及非精准仓在投关键词词干/单复数）。
 - **单复数/标点近义精确否定防自锁铁律（P0 硬红线）**：亚马逊 Exact Match 与 Negative Exact Match 对**单复数（`coffee grinder` ↔ `coffee grinders`、`spice grinder` ↔ `spices grinder`、`seed grinder` ↔ `seeds grinder`）、连字符（`coffee-grinder`）、撇号/标点（`coffee grinder'`）及近义词形视为同一词组**；在同一活动/广告组内对在投关键词的单复数或标点近义搜索词添加 `Negative_Exact` 会直接**把该在投关键词的曝光锁死归零**！系统在生成端（Branch B/C/C-else、N-Gram）、继承端（§11.7b）与冲突仲裁端（`resolve_entity_action_conflicts`）全链路强制拦截自锁否定；同时 `audit_active_negatives` 反向体检若发现后台已存在同活动自锁否定，立即标记 `SELF_BLOCKING_NEGATIVE` 并输出 `Remove_Negative`（且禁止对自锁断流词误触发 `Probe_Bid_Recovery`）。
 - 两阶段移词软交接：第 1 阶段按倒推竞价入精准仓（已存在但暂停则 `Unpause_Keyword`），源仓保留 3~5 天软过渡；第 2 阶段仅限同广告类型（`SP → SP`，严禁跨类型将 SP 精准词否定写入 `SB/SBV/SD`）且仅限非精准活动（按实际关键词结构判定，而非仅看活动名称），精准仓出单稳态后再在源仓 `Negative_Exact`（`PEAK_DAY` 期间暂缓非 P0 常规隔离）。
-- 同步 SP/SB/SD 静态否定（`v2.2.1` 接入 5 个新接口 `ad_sp_negative_keyword_profile_list` / `ad_sp_negative_target_profile_list` / `ad_sb_negative_keyword_profile_list` / `ad_sb_negative_target_profile_list` / `ad_sd_negative_target_profile_list`，原 `ad_sp_negative_target_list` 与 `ad_hsa_negative_*` 保留 `DEPRECATED` 留档），融合 `search_terms.json` 与操作日志 100% 去重；严格区分**活动级否定**（`negative_level="活动层级"` / `ad_group_id="0"`，作用于该活动全部广告组）与**广告组级否定**（`negative_level="组层级"`，精准匹配同 `ad_group_id`），执行含 `SELF_BLOCKING_NEGATIVE` 的五态否定审计，并在 `meta.json["static_negatives_meta"]` 如实透传 `recordsFiltered` 与截断状态。
+- **品牌光环 / 跨品纯间接出单防误收割铁律（`v2.2.7`）**：多品类同店最易触发跨品间接归因假象——SP 底层 `direct_orders == 0` 且 `indirect_orders > 0`（本品实际 0 直接单），或 SB/SBV（报表不拆直接/间接单）在同词无 SP 直接单且满足「SP 同词仅间接单 / ≥10 点击 0 直接单 / 多 ASIN 共享活动 / 折合单价显著偏离本品价格带」时，**一律拦截** `Harvest_To_Exact` / `Converge_Harvest_To_Exact` / `Harvest_ASIN` / `Unpause_Keyword`、`TRUE_ORPHAN_NEGATIVE`（改为 `SAFE_INDIRECT_HALO_NEGATIVE` 确认原否定有效）、`xydc_blindspot_opportunities`、`core_keyword_battlecard`、`audit_keyword_misfits` 出单豁免及 `§11.7b` 历史继承；同时 `is_not_patterns` 优先级高于自有品牌词，跨品类词根（如奶泡器下的 `nut milk / soy milk`）不再受硬编码磨豆机词根保护，可直接触发 N-Gram 词组否定止血。
+- 同步 SP/SB/SD 静态否定（`v2.2.1` 接入 5 个新接口 `ad_sp_negative_keyword_profile_list` / `ad_sp_negative_target_profile_list` / `ad_sb_negative_keyword_profile_list` / `ad_sb_negative_target_profile_list` / `ad_sd_negative_target_profile_list`，原 `ad_sp_negative_target_list` 与 `ad_hsa_negative_*` 保留 `DEPRECATED` 留档），融合 `search_terms.json` 与操作日志 100% 去重；严格区分**活动级否定**（`negative_level="活动层级"` / `ad_group_id="0"`，作用于该活动全部广告组）与**广告组级否定**（`negative_level="组层级"`，精准匹配同 `ad_group_id`），执行含 `SELF_BLOCKING_NEGATIVE` 与 `SAFE_INDIRECT_HALO_NEGATIVE` 的六态否定审计，并在 `meta.json["static_negatives_meta"]` 如实透传 `recordsFiltered` 与截断状态。
 
 ### 7.8 熔断、观察期与台账闭环
 
@@ -311,7 +312,7 @@ TOS/PP/ROS 作用于整个活动内全部词。针对单个核心词的展位策
 
 ### 9.3 交付硬门禁（不参与动作裁决）
 
-- 第 4 节、第 5 节与 `bulk_adjustments.tsv` 三方 100% 一致；`bulk_adjustments.tsv` 严格 7 列、无制表符污染、竞价与预算为纯美元绝对值、零同实体冲突、零单杠杆违规、零超步长溢价跳变、零违禁正向词、**零自锁在投关键词的单复数/标点近义否定（`BULK_NEGATIVE_BLOCKS_ACTIVE_KEYWORD`）**、**零分时时段打架或未核实笼统“维持原模板”（`BULK_DAYPARTING_*` / `REPORT_DAYPARTING_*` / `REPORT_UNVERIFIED_LEGACY_TEMPLATE_KEEP`）**。
+- 第 4 节、第 5 节与 `bulk_adjustments.tsv` 三方 100% 一致；`bulk_adjustments.tsv` 严格 7 列、无制表符污染、竞价与预算为纯美元绝对值、零同实体冲突、零单杠杆违规、零超步长溢价跳变、零违禁正向词、**零自锁在投关键词的单复数/标点近义否定（`BULK_NEGATIVE_BLOCKS_ACTIVE_KEYWORD`）**、**零纯间接品牌光环/跨品疑似词收割或复活（`BULK_HARVEST_PURE_INDIRECT_HALO`）**、**零分时时段打架或未核实笼统“维持原模板”（`BULK_DAYPARTING_*` / `REPORT_DAYPARTING_*` / `REPORT_UNVERIFIED_LEGACY_TEMPLATE_KEEP`）**。
 - 交付前必跑标准校验与自动 HTML 渲染命令直至返回码 `0`（`[PASS]` 即自动产出同名 `.html`；不传 `--render-html` 时严格只读）：
   ```bash
   python ~/.gemini/config/skills/lingxing-ads-playbook/scripts/validate_playbook_report.py \

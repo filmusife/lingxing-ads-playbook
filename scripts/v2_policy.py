@@ -1064,6 +1064,284 @@ def is_dedicated_hero_campaign(
     return False
 
 
+def resolve_own_price_band(
+    profile: dict | None = None,
+    financial_prof: dict | None = None,
+) -> tuple[float, float]:
+    """Derive (own_price_low, own_price_high) from realized financial ASP and listing price."""
+    cands: list[float] = []
+    if isinstance(financial_prof, dict):
+        fp = _safe_float(financial_prof.get("avg_price"))
+        if fp > 0.0:
+            cands.append(fp)
+    if isinstance(profile, dict):
+        lp = _safe_float(profile.get("price") or profile.get("listing_price"))
+        if lp > 0.0:
+            cands.append(lp)
+    if not cands:
+        return 0.0, 0.0
+    return round(min(cands), 2), round(max(cands), 2)
+
+
+def _is_non_sp_row(row: dict | None, camp_obj: dict | None = None) -> bool:
+    """Return True when a search_terms/keywords row belongs to SB/SBV/HSA/SD (no direct/indirect split)."""
+    st = str((row or {}).get("sponsored_type") or (camp_obj or {}).get("sponsored") or (camp_obj or {}).get("sponsored_type") or "").strip().lower()
+    if st in ("sb", "sbv", "hsa", "sd"):
+        return True
+    ast = str((row or {}).get("ad_sponsored_type") or "").strip().lower()
+    if ast.startswith(("sb", "sd", "hsa")):
+        return True
+    if st == "sp":
+        return False
+    cn_u = str((row or {}).get("campaign_name") or (camp_obj or {}).get("name") or "").upper()
+    return any(tok in cn_u for tok in ("-SBV", "-SB", " SBV", " SB ", "-SD", " SD ", "品牌视频", "品牌推广", "展示推广"))
+
+
+def build_portfolio_query_attribution(
+    search_terms: list[dict] | None,
+    camps: list[dict] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Aggregate portfolio-wide SP direct/indirect and SB/SBV attribution stats per lowercase search query."""
+    camp_lu = {
+        str(c.get("name") or c.get("campaign_name") or "").strip(): c
+        for c in (camps or [])
+        if isinstance(c, dict) and (c.get("name") or c.get("campaign_name"))
+    }
+    out: dict[str, dict[str, Any]] = {}
+    for r in (search_terms or []):
+        if not isinstance(r, dict):
+            continue
+        q = strip_invisible_unicode(r.get("query") or "").strip().lower()
+        if not q:
+            continue
+        cn = str(r.get("campaign_name") or "").strip()
+        c_obj = camp_lu.get(cn) or {}
+        is_non_sp = _is_non_sp_row(r, c_obj)
+        is_shared = bool(c_obj.get("is_shared_multi_asin_campaign"))
+
+        sp_v = _safe_float(r.get("spends") or r.get("spend") or r.get("cost"))
+        sl_v = _safe_float(r.get("sales"))
+        od_v = int(_safe_float(r.get("orders")))
+        ck_v = int(_safe_float(r.get("clicks")))
+        au_v = int(_safe_float(r.get("ad_units")))
+        di_v = int(_safe_float(r.get("direct_orders")))
+        in_v = int(_safe_float(r.get("indirect_orders")))
+        dsl_v = _safe_float(r.get("direct_sales"))
+        isl_v = _safe_float(r.get("indirect_sales"))
+
+        slot = out.get(q)
+        if slot is None:
+            slot = {
+                "sp_rows": 0, "sp_spend": 0.0, "sp_sales": 0.0, "sp_orders": 0, "sp_clicks": 0,
+                "sp_direct_orders": 0, "sp_indirect_orders": 0,
+                "sp_direct_sales": 0.0, "sp_indirect_sales": 0.0,
+                "sp_has_split": False,
+                "sb_rows": 0, "sb_spend": 0.0, "sb_sales": 0.0, "sb_orders": 0, "sb_clicks": 0,
+                "sb_units": 0, "sb_shared_rows": 0, "sb_non_shared_rows": 0,
+                "total_orders": 0, "total_spend": 0.0, "total_sales": 0.0, "total_clicks": 0,
+            }
+            out[q] = slot
+
+        slot["total_orders"] += od_v
+        slot["total_spend"] += sp_v
+        slot["total_sales"] += sl_v
+        slot["total_clicks"] += ck_v
+        if is_non_sp:
+            slot["sb_rows"] += 1
+            slot["sb_spend"] += sp_v
+            slot["sb_sales"] += sl_v
+            slot["sb_orders"] += od_v
+            slot["sb_clicks"] += ck_v
+            slot["sb_units"] += au_v
+            if is_shared:
+                slot["sb_shared_rows"] += 1
+            else:
+                slot["sb_non_shared_rows"] += 1
+        else:
+            slot["sp_rows"] += 1
+            slot["sp_spend"] += sp_v
+            slot["sp_sales"] += sl_v
+            slot["sp_orders"] += od_v
+            slot["sp_clicks"] += ck_v
+            slot["sp_direct_orders"] += di_v
+            slot["sp_indirect_orders"] += in_v
+            slot["sp_direct_sales"] += dsl_v
+            slot["sp_indirect_sales"] += isl_v
+            if di_v + in_v > 0:
+                slot["sp_has_split"] = True
+
+    for slot in out.values():
+        slot["sb_all_shared"] = bool(slot["sb_rows"] > 0 and slot["sb_non_shared_rows"] == 0)
+    return out
+
+
+def classify_attribution_halo(
+    *,
+    orders: int,
+    direct_orders: int = 0,
+    indirect_orders: int = 0,
+    sales: float = 0.0,
+    direct_sales: float = 0.0,
+    indirect_sales: float = 0.0,
+    ad_units: int = 0,
+    is_non_sp: bool = False,
+    is_shared_multi_asin: bool = False,
+    port_attr: dict[str, Any] | None = None,
+    own_price_low: float = 0.0,
+    own_price_high: float = 0.0,
+) -> dict[str, Any]:
+    """Classify whether search-term / keyword conversions are genuine direct conversions for THIS ASIN
+    or a same-store cross-SKU / brand-halo indirect attribution trap.
+
+    - SP rows with explicit direct/indirect split (`direct_orders == 0 and indirect_orders > 0`) are
+      deterministically flagged `PURE_INDIRECT_SP_HALO` (`block_positive_harvest=True`).
+    - Non-SP (SB/SBV/HSA) rows do not split direct vs indirect orders in Amazon's API; when THIS ASIN
+      has 0 direct SP orders on the same query, cross-SKU halo is flagged (`SB_CROSS_SKU_HALO_SUSPECT`)
+      if SP shows pure-indirect/0-direct-click contradiction, the SB campaign is multi-ASIN shared, or
+      implied unit AOV deviates materially from THIS ASIN's price band (accounting for clean 2x-4x
+      multi-unit purchases when ad_units is omitted).
+    - Legacy/synthetic bundles without direct/indirect keys stay 100% backward-compatible (`UNSPLIT_OK`).
+    """
+    od = int(orders or 0)
+    di = int(direct_orders or 0)
+    ind = int(indirect_orders or 0)
+    sl = float(sales or 0.0)
+    dsl = float(direct_sales or 0.0)
+    au = int(ad_units or 0)
+    pa = port_attr if isinstance(port_attr, dict) else {}
+    sp_dir_port = int(pa.get("sp_direct_orders") or 0)
+    sp_ind_port = int(pa.get("sp_indirect_orders") or 0)
+    sp_clk_port = int(pa.get("sp_clicks") or 0)
+    aov = round(sl / od, 2) if (od > 0 and sl > 0.0) else 0.0
+    has_sp_split = (not is_non_sp) and ((di + ind) > 0)
+
+    # 1. Explicit SP direct/indirect split
+    if has_sp_split:
+        if di == 0 and ind > 0:
+            return {
+                "status": "PURE_INDIRECT_SP_HALO",
+                "block_positive_harvest": True,
+                "is_pure_indirect": True,
+                "is_sb_halo_suspect": False,
+                "has_sp_split": True,
+                "effective_direct_orders": 0,
+                "effective_direct_sales": 0.0,
+                "aov": aov,
+                "reason": (
+                    f"SP底层归因证实 direct_orders=0 / indirect_orders={ind}"
+                    f"（间接销额 ${float(indirect_sales or sl):.2f}，100%跨品/品牌光环间接单，本品实际0直接单）"
+                ),
+            }
+        return {
+            "status": "DIRECT_VERIFIED",
+            "block_positive_harvest": False,
+            "is_pure_indirect": False,
+            "is_sb_halo_suspect": False,
+            "has_sp_split": True,
+            "effective_direct_orders": di,
+            "effective_direct_sales": dsl if dsl > 0.0 else (sl if ind == 0 else round(sl * di / max(1, di + ind), 2)),
+            "aov": aov,
+            "reason": f"SP直接出单验证(direct_orders={di}, indirect_orders={ind})",
+        }
+
+    # 2. Non-SP (SB/SBV/HSA) rows with orders (API does not split direct vs indirect)
+    if is_non_sp and od > 0:
+        if sp_dir_port >= 1:
+            return {
+                "status": "UNSPLIT_OK",
+                "block_positive_harvest": False,
+                "is_pure_indirect": False,
+                "is_sb_halo_suspect": False,
+                "has_sp_split": False,
+                "effective_direct_orders": od,
+                "effective_direct_sales": sl,
+                "aov": aov,
+                "reason": f"SB/SBV出单({od}单)且同词在SP已有本品直接单({sp_dir_port}单)交叉印证",
+            }
+        suspect_reasons: list[str] = []
+        if sp_ind_port >= 1:
+            suspect_reasons.append(f"同词在SP仅产生间接单(SP直接单=0, 间接单={sp_ind_port}, {sp_clk_port}点击)")
+        elif sp_clk_port >= 10:
+            suspect_reasons.append(f"同词在SP已获{sp_clk_port}点击但本品0直接单")
+        if is_shared_multi_asin:
+            suspect_reasons.append("来源SB/SBV属多ASIN共享品牌活动，无法证实本品直接成交")
+        if own_price_low > 0.0 and own_price_high > 0.0 and sl > 0.0:
+            single_unit_price = round(sl / au, 2) if (au >= od and au > 0) else aov
+            too_low = aov < (own_price_low * 0.68)
+            is_multi_unit_self = (au < od) and any(
+                (own_price_low * 0.82 * k) <= aov <= (own_price_high * 1.15 * k)
+                for k in (2, 3, 4)
+            )
+            too_high = (single_unit_price > (own_price_high * 1.22)) and (not is_multi_unit_self)
+            if too_low or too_high:
+                p_band = f"${own_price_low:.2f}" if abs(own_price_low - own_price_high) < 0.01 else f"${own_price_low:.2f}~${own_price_high:.2f}"
+                suspect_reasons.append(
+                    f"SB/SBV折合客单价${single_unit_price:.2f}(AOV=${aov:.2f})显著偏离本品价格带({p_band})"
+                )
+        if suspect_reasons:
+            return {
+                "status": "SB_CROSS_SKU_HALO_SUSPECT",
+                "block_positive_harvest": True,
+                "is_pure_indirect": False,
+                "is_sb_halo_suspect": True,
+                "has_sp_split": False,
+                "effective_direct_orders": 0,
+                "effective_direct_sales": 0.0,
+                "aov": aov,
+                "reason": "SB/SBV跨品光环疑似（报表不拆直接/间接单：" + "；".join(suspect_reasons) + "）",
+            }
+        return {
+            "status": "UNSPLIT_OK",
+            "block_positive_harvest": False,
+            "is_pure_indirect": False,
+            "is_sb_halo_suspect": False,
+            "has_sp_split": False,
+            "effective_direct_orders": od,
+            "effective_direct_sales": sl,
+            "aov": aov,
+            "reason": "",
+        }
+
+    # 3. Zero-order row, check if portfolio SP already proved this query is a pure-indirect halo trap
+    if od == 0:
+        if sp_dir_port == 0 and sp_ind_port >= 1:
+            return {
+                "status": "PORTFOLIO_INDIRECT_HALO",
+                "block_positive_harvest": True,
+                "is_pure_indirect": True,
+                "is_sb_halo_suspect": False,
+                "has_sp_split": bool(pa.get("sp_has_split")),
+                "effective_direct_orders": 0,
+                "effective_direct_sales": 0.0,
+                "aov": 0.0,
+                "reason": f"全组合SP证实该词仅产生跨品间接单(SP直接单=0, 间接单={sp_ind_port})",
+            }
+        return {
+            "status": "NO_ORDERS",
+            "block_positive_harvest": False,
+            "is_pure_indirect": False,
+            "is_sb_halo_suspect": False,
+            "has_sp_split": False,
+            "effective_direct_orders": 0,
+            "effective_direct_sales": 0.0,
+            "aov": 0.0,
+            "reason": "",
+        }
+
+    # 4. Legacy SP bundle without direct/indirect columns populated
+    return {
+        "status": "UNSPLIT_OK",
+        "block_positive_harvest": False,
+        "is_pure_indirect": False,
+        "is_sb_halo_suspect": False,
+        "has_sp_split": False,
+        "effective_direct_orders": od,
+        "effective_direct_sales": sl,
+        "aov": aov,
+        "reason": "",
+    }
+
+
 def build_core_keyword_battlecard(
     *,
     xydc_map: dict | None,
@@ -1084,6 +1362,7 @@ def build_core_keyword_battlecard(
     firewall_fn,
     get_searchrank_fn,
     compute_rank_deltas_fn,
+    financial_prof: dict | None = None,
 ) -> list[dict[str, Any]]:
     """§6.3 Core Keyword Battlecard: pick 5~15 highest-priority IS core keywords with ABA tier,
     OR/ΔOR, SP/ΔSP, 14d/7d conversion, smoothed CVR_adj, role, target OR, verify window & reconciliation."""
@@ -1093,9 +1372,12 @@ def build_core_keyword_battlecard(
         if str(k.get("state") or "enabled").lower() == "enabled":
             kw_count_by_camp[str(k.get("campaign_name") or "")] += 1
 
+    port_attr_bc = build_portfolio_query_attribution(search_terms, camps)
+    own_p_low, own_p_high = resolve_own_price_band(profile, financial_prof)
+
     # Aggregate conversion performance per keyword across 14d (preferred) -> 7d -> 30d
     def _agg_kws(rows: list[dict] | None) -> dict[str, dict]:
-        out: dict[str, dict] = defaultdict(lambda: {"spend": 0.0, "sales": 0.0, "orders": 0, "clicks": 0, "camps": set(), "enabled_camps": set()})
+        out: dict[str, dict] = defaultdict(lambda: {"spend": 0.0, "sales": 0.0, "orders": 0, "direct_orders": 0, "indirect_orders": 0, "clicks": 0, "camps": set(), "enabled_camps": set()})
         for r in (rows or []):
             t = strip_invisible_unicode(r.get("keyword_text") or r.get("targeting_text") or "").strip().lower()
             if not t:
@@ -1104,6 +1386,8 @@ def build_core_keyword_battlecard(
             out[t]["spend"] += _safe_float(r.get("spends") or r.get("spend") or r.get("cost"))
             out[t]["sales"] += _safe_float(r.get("sales"))
             out[t]["orders"] += int(_safe_float(r.get("orders")))
+            out[t]["direct_orders"] += int(_safe_float(r.get("direct_orders")))
+            out[t]["indirect_orders"] += int(_safe_float(r.get("indirect_orders")))
             out[t]["clicks"] += int(_safe_float(r.get("clicks")))
             if cn:
                 out[t]["camps"].add(cn)
@@ -1117,7 +1401,7 @@ def build_core_keyword_battlecard(
     conv_window_lbl = "14d" if kws_14d else "7d"
 
     # Also aggregate converting non-ASIN search terms as fallback when portfolio relies on Auto/Broad or lacks xydc_ranks
-    perf_st: dict[str, dict] = defaultdict(lambda: {"spend": 0.0, "sales": 0.0, "orders": 0, "clicks": 0, "camps": set(), "enabled_camps": set()})
+    perf_st: dict[str, dict] = defaultdict(lambda: {"spend": 0.0, "sales": 0.0, "orders": 0, "direct_orders": 0, "indirect_orders": 0, "clicks": 0, "camps": set(), "enabled_camps": set()})
     for sr in (search_terms or []):
         q = strip_invisible_unicode(sr.get("query") or "").strip().lower()
         if not q or re.fullmatch(r"b0[0-9a-z]{8}", q):
@@ -1126,11 +1410,42 @@ def build_core_keyword_battlecard(
         perf_st[q]["spend"] += _safe_float(sr.get("spends") or sr.get("spend") or sr.get("cost"))
         perf_st[q]["sales"] += _safe_float(sr.get("sales"))
         perf_st[q]["orders"] += int(_safe_float(sr.get("orders")))
+        perf_st[q]["direct_orders"] += int(_safe_float(sr.get("direct_orders")))
+        perf_st[q]["indirect_orders"] += int(_safe_float(sr.get("indirect_orders")))
         perf_st[q]["clicks"] += int(_safe_float(sr.get("clicks")))
         if cn:
             perf_st[q]["camps"].add(cn)
             if camp_state.get(cn, "enabled") == "enabled":
                 perf_st[q]["enabled_camps"].add(cn)
+
+    def _is_term_blocked_by_halo_bc(tl_chk: str) -> bool:
+        kw_p = perf_30.get(tl_chk)
+        if kw_p and kw_p.get("direct_orders", 0) >= 1:
+            return False
+        pa_c = port_attr_bc.get(tl_chk)
+        if not pa_c:
+            # Check keyword-only pure indirect
+            if kw_p and kw_p.get("orders", 0) > 0 and kw_p.get("direct_orders", 0) == 0 and kw_p.get("indirect_orders", 0) > 0:
+                return True
+            return False
+        if pa_c["sp_direct_orders"] >= 1:
+            return False
+        if pa_c["sp_has_split"] and pa_c["sp_indirect_orders"] > 0:
+            return True
+        if pa_c["sb_orders"] > 0:
+            h_sb = classify_attribution_halo(
+                orders=pa_c["sb_orders"],
+                sales=pa_c["sb_sales"],
+                ad_units=pa_c["sb_units"],
+                is_non_sp=True,
+                is_shared_multi_asin=pa_c["sb_all_shared"],
+                port_attr=pa_c,
+                own_price_low=own_p_low,
+                own_price_high=own_p_high,
+            )
+            if h_sb["block_positive_harvest"]:
+                return True
+        return False
 
     # BUGFIX-18 (CE-14): Deduplicate xydc_map keys after stripping U+FFFC / invisible unicode so ghost rows never double-appear!
     clean_xydc_map: dict[str, dict] = {}
@@ -1178,6 +1493,8 @@ def build_core_keyword_battlecard(
             continue
         bucket, _, is_strong = classify_fn(tl, profile, rules)
         if bucket in ("is_not", "competitor_brand", "asin") or str(bucket).startswith("is_not"):
+            continue
+        if _is_term_blocked_by_halo_bc(tl):
             continue
 
         x_info = (xydc_map or {}).get(tl) or {}
