@@ -1009,6 +1009,332 @@ def fetch_asin_traffic_intelligence(
     return result
 
 
+def _parse_optional_pct(raw: Any) -> float | None:
+    """Normalize a rate/percentage field to 0~100% float, returning None when absent or <= 0."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    s = str(raw).strip()
+    if not s or s in ("--", "None", "null", "N/A"):
+        return None
+    has_pct = s.endswith("%")
+    s_num = s.replace("%", "").replace(",", "").replace("$", "").strip()
+    try:
+        v = float(s_num)
+    except Exception:
+        return None
+    if v <= 0.0 or v != v:
+        return None
+    if has_pct:
+        return round(v, 2) if v <= 100.0 else None
+    if v <= 1.0:
+        return round(v * 100.0, 2)
+    return round(v, 2) if v <= 100.0 else None
+
+
+def _parse_optional_pos_float(raw: Any) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    s = str(raw).strip().replace("$", "").replace(",", "").replace("%", "")
+    if not s or s in ("--", "None", "null", "N/A"):
+        return None
+    try:
+        v = float(s)
+    except Exception:
+        return None
+    if v <= 0.0 or v != v:
+        return None
+    return round(v, 4)
+
+
+def _parse_optional_pos_int(raw: Any) -> int | None:
+    v = _parse_optional_pos_float(raw)
+    if v is None:
+        return None
+    iv = int(round(v))
+    return iv if iv > 0 else None
+
+
+def _pick_nested(obj: dict[str, Any], keys: tuple[str, ...]) -> Any:
+    """Lookup candidate keys at top level first, then one level deep inside nested metric dicts."""
+    for k in keys:
+        if obj.get(k) is not None and str(obj.get(k)).strip() not in ("", "--"):
+            return obj.get(k)
+    for sub_k in (
+        "metrics",
+        "searchMetrics",
+        "keywordMetrics",
+        "conversion",
+        "purchase",
+        "cpc",
+        "bid",
+        "bidRange",
+        "ppcBid",
+        "aba",
+        "summary",
+        "overview",
+        "data",
+    ):
+        sub = obj.get(sub_k)
+        if isinstance(sub, dict):
+            for k in keys:
+                if sub.get(k) is not None and str(sub.get(k)).strip() not in ("", "--"):
+                    return sub.get(k)
+    return None
+
+
+def _parse_keyword_info_response(res: dict[str, Any], fallback_kw: str | None = None) -> dict[str, dict[str, Any]]:
+    """Extract normalized keyword market info entries from a get_keyword_info response."""
+    if not isinstance(res, dict) or "error" in res:
+        return {}
+    data_block = res.get("data")
+    raw_items: list[dict[str, Any]] = []
+    if isinstance(data_block, list):
+        raw_items = [x for x in data_block if isinstance(x, dict)]
+    elif isinstance(data_block, dict):
+        for list_key in ("list", "keywords", "items", "records", "entities"):
+            cand = data_block.get(list_key)
+            if isinstance(cand, list):
+                raw_items = [x for x in cand if isinstance(x, dict)]
+                break
+        if not raw_items:
+            # Handle single keyword object or dict keyed by keyword string
+            if any(k in data_block for k in ("keyword", "searchTerm", "search_term", "purchaseRate", "conversionRate", "searchVolume")):
+                raw_items = [data_block]
+            else:
+                for k_str, v_obj in data_block.items():
+                    if isinstance(v_obj, dict):
+                        item_copy = dict(v_obj)
+                        item_copy.setdefault("keyword", k_str)
+                        raw_items.append(item_copy)
+    elif isinstance(res.get("list"), list):
+        raw_items = [x for x in res["list"] if isinstance(x, dict)]
+    elif isinstance(res.get("keywords"), list):
+        raw_items = [x for x in res["keywords"] if isinstance(x, dict)]
+
+    parsed: dict[str, dict[str, Any]] = {}
+    for item in raw_items:
+        kw_raw = (
+            item.get("keyword")
+            or item.get("searchTerm")
+            or item.get("search_term")
+            or item.get("word")
+            or item.get("query")
+            or fallback_kw
+            or ""
+        )
+        kw_low = _strip_invisible(str(kw_raw)).lower()
+        if not kw_low:
+            continue
+
+        market_cvr = _parse_optional_pct(
+            _pick_nested(
+                item,
+                (
+                    "purchaseRate",
+                    "purchase_rate",
+                    "conversionRate",
+                    "conversion_rate",
+                    "marketCvr",
+                    "market_cvr",
+                    "cvr",
+                    "avgConversionRate",
+                    "avg_conversion_rate",
+                    "purchaseConversionRate",
+                    "orderRate",
+                    "order_rate",
+                ),
+            )
+        )
+        search_vol = _parse_optional_pos_int(
+            _pick_nested(
+                item,
+                (
+                    "monthlySearches",
+                    "monthly_searches",
+                    "monthlySearchVolume",
+                    "searchVolume",
+                    "search_volume",
+                    "exactSearchVolume",
+                    "searches",
+                    "searchCount",
+                ),
+            )
+        )
+        cpc_raw = _pick_nested(
+            item,
+            (
+                "cpc",
+                "avgCpc",
+                "avg_cpc",
+                "exactBid",
+                "suggestedBid",
+                "suggested_bid",
+                "ppcBid",
+                "bid",
+                "exact",
+                "median",
+                "mid",
+            ),
+        )
+        cpc_val = _parse_optional_pos_float(cpc_raw)
+        if cpc_val is not None:
+            cpc_val = round(cpc_val, 2)
+        click_conc = _parse_optional_pct(
+            _pick_nested(
+                item,
+                (
+                    "clickConcentration",
+                    "click_concentration",
+                    "top3ClickShare",
+                    "top3_click_share",
+                    "clickShareTop3",
+                    "monopolyClickRate",
+                ),
+            )
+        )
+        aba_rank = _parse_optional_pos_int(
+            _pick_nested(
+                item,
+                (
+                    "abaRank",
+                    "aba_rank",
+                    "searchFrequencyRank",
+                    "search_frequency_rank",
+                    "searchRank",
+                    "rank",
+                ),
+            )
+        )
+        parsed[kw_low] = {
+            "keyword": kw_low,
+            "market_cvr": market_cvr,
+            "search_volume": search_vol,
+            "monthly_searches": search_vol,
+            "cpc": cpc_val,
+            "click_concentration": click_conc,
+            "aba_rank": aba_rank,
+            "source": "xydc_get_keyword_info",
+        }
+    return parsed
+
+
+def fetch_keyword_market_info(
+    keywords: list[str],
+    country: str = "US",
+    max_keywords: int = 12,
+    anchor_date: str | None = None,
+    user_task: str | None = None,
+    timeout: int = 40,
+) -> dict[str, Any]:
+    """Fetch optional keyword-level market CVR / search volume / CPC from xydc-mcp `get_keyword_info`.
+
+    Credit-safe (1 Credit/keyword; NEVER invokes 500-credit `generate_category_insight_resource`).
+    Deduplicates and caps input to `max_keywords` (default 12, hard ceiling 20), gracefully degrades
+    per keyword on API/network/quota failures without raising, and normalizes `market_cvr` to 0~100%.
+
+    Returns:
+      {
+        "fetched_at": "<YYYY-MM-DD>",
+        "country": "<COUNTRY>",
+        "keywords": {
+          "<kw_lower>": {
+            "keyword": "<kw_lower>",
+            "market_cvr": float | None,
+            "search_volume": int | None,
+            "monthly_searches": int | None,
+            "cpc": float | None,
+            "click_concentration": float | None,
+            "aba_rank": int | None,
+            "source": "xydc_get_keyword_info",
+          }
+        }
+      }
+      or `{}` if no keywords were queried / all calls failed.
+    """
+    ctry = (country or "US").strip().upper()
+    cap = max(0, min(int(max_keywords or 12), 20))
+    if cap == 0 or not keywords:
+        return {}
+
+    clean_kws: list[str] = []
+    seen: set[str] = set()
+    for raw_kw in keywords:
+        kw_clean = re.sub(r"\s+", " ", _strip_invisible(str(raw_kw or ""))).strip().lower()
+        if not kw_clean or len(kw_clean) < 2 or kw_clean in seen:
+            continue
+        if re.fullmatch(r"b0[0-9a-z]{8}", kw_clean):
+            continue
+        seen.add(kw_clean)
+        clean_kws.append(kw_clean)
+        if len(clean_kws) >= cap:
+            break
+
+    if not clean_kws:
+        return {}
+
+    fetched_ymd = (anchor_date or date.today().isoformat())[:10]
+    task_str = user_task or f"查询 {ctry} 站点候选核心词市场转化率(CVR)与搜索体量用于精准收割经济性校验"
+    intent_str = "批量获取候选词市场转化率、月搜索量、参考CPC与点击集中度"
+
+    kw_map: dict[str, dict[str, Any]] = {}
+    try:
+        # 1. Try single batched call first (1 Credit/keyword, minimum HTTP roundtrips)
+        batch_res = call_xydc_tool(
+            "get_keyword_info",
+            {
+                "country": ctry,
+                "keywords": clean_kws,
+                "user_task": task_str,
+                "intent_summary": intent_str,
+            },
+            timeout=timeout,
+        )
+        if isinstance(batch_res, dict) and "error" not in batch_res:
+            kw_map.update(_parse_keyword_info_response(batch_res))
+        else:
+            err_msg = str((batch_res or {}).get("error") or "")
+            # If auth token is completely missing or all accounts exhausted, skip per-keyword retries
+            is_fatal_auth = "Missing xydc-mcp" in err_msg or _is_failover_error(
+                batch_res if isinstance(batch_res, dict) else {}, None, True
+            )[0]
+            if is_fatal_auth or len(clean_kws) <= 1:
+                if err_msg:
+                    print(f"[xydc-mcp] Optional get_keyword_info skipped: {err_msg}")
+            else:
+                # Graceful per-keyword fallback so one bad term does not discard the whole batch
+                for kw in clean_kws:
+                    try:
+                        single_res = call_xydc_tool(
+                            "get_keyword_info",
+                            {
+                                "country": ctry,
+                                "keywords": [kw],
+                                "user_task": task_str,
+                                "intent_summary": intent_str,
+                            },
+                            timeout=timeout,
+                        )
+                        if isinstance(single_res, dict) and "error" not in single_res:
+                            kw_map.update(_parse_keyword_info_response(single_res, fallback_kw=kw))
+                        elif isinstance(single_res, dict):
+                            should_stop, _ = _is_failover_error(single_res, None, True)
+                            if should_stop:
+                                break
+                    except Exception:
+                        continue
+    except Exception as exc:
+        print(f"[xydc-mcp] Optional get_keyword_info degraded gracefully: {exc}")
+
+    if not kw_map:
+        return {}
+
+    return {
+        "fetched_at": fetched_ymd,
+        "country": ctry,
+        "keywords": kw_map,
+    }
+
+
 if __name__ == "__main__":
     import sys
 

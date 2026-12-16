@@ -64,6 +64,7 @@ ACTION_LABELS: Dict[str, Tuple[str, str]] = {
     "Harvest_To_Exact": ("精准收割入仓", "pill-blue"),
     "Harvest_ASIN": ("赢家 ASIN 收割", "pill-blue"),
     "Converge_Harvest_To_Exact": ("收敛收割入精准", "pill-blue"),
+    "Probe_Conflict_To_Exact": ("物理冲突精准观察", "pill-amber"),
     "Unpause_Keyword": ("复活启用词", "pill-green"),
     "Unpause_Target": ("复活启用投放", "pill-green"),
     "Unpause_In_Exact": ("精准仓复活启用", "pill-green"),
@@ -139,6 +140,7 @@ HARVEST_ACTION_TYPES = {
     "Harvest_To_Exact",
     "Harvest_ASIN",
     "Converge_Harvest_To_Exact",
+    "Probe_Conflict_To_Exact",
     "Unpause_Keyword",
     "Unpause_Target",
     "Unpause_In_Exact",
@@ -335,7 +337,10 @@ def fuse_bulk_and_plan(
         is_p0 = (
             lever in ("P0_CIRCUIT_BREAKER", "P0_COMPLIANCE_NEGATIVE")
             or act in P0_ACTION_TYPES
-            or bool(re.search(r"\[例外\s*E[12]|P0紧急|物理属性硬冲突|违禁", reason))
+            or (
+                act not in HARVEST_ACTION_TYPES
+                and bool(re.search(r"\[例外\s*E[12]|P0紧急|物理属性硬冲突|违禁", reason))
+            )
         )
         if is_p0:
             priority = "P0"
@@ -1043,6 +1048,8 @@ def parse_section_5(
                         act_t = "Pause_Keyword"
                     elif "精准否定" in st:
                         act_t = "Negative_Exact"
+                    elif "物理冲突精准观察" in st:
+                        act_t = "Probe_Conflict_To_Exact"
                     elif "收割" in st:
                         act_t = "Harvest_To_Exact"
                     elif me["old_bid"] and me["new_bid"] and (parse_float(me["new_bid"]) or 0) > (parse_float(me["old_bid"]) or 0):
@@ -1333,18 +1340,22 @@ def render_change_cell(act: Dict[str, Any], camp: Optional[Dict[str, Any]]) -> s
             f'<div class="change-sub">{esc(act["match_type"])}</div></div>'
         )
 
-    # 4. Harvest / Unpause
+    # 4. Harvest / Unpause / Conflict Exact Probe
     if at in HARVEST_ACTION_TYPES:
         m_rec_usd = re.search(r"\$(\d+(?:\.\d+)?)", rec)
         rec_disp = f"${m_rec_usd.group(1)}" if m_rec_usd else rec
-        verb = "▶ 复活启用" if "Unpause" in at else "🌱 新增精准"
         eff_html = ""
         if m_rec_usd and tos_pct > 0:
             eff_val = float(m_rec_usd.group(1)) * (1.0 + tos_pct / 100.0)
             eff_html = f'<span>顶展折合 <b class="mono">${eff_val:.2f}</b></span>'
         elif md_ent.get("eff_tos"):
             eff_html = f'<span>顶展折合 <b class="mono">{esc(md_ent["eff_tos"])}</b></span>'
-        sub = eff_html or "第1阶段软交接（源仓保留3-5天）"
+        if at == "Probe_Conflict_To_Exact":
+            verb = "🧪 精准观察测试"
+            sub = eff_html or "物理冲突探索词隔离测试（不达标转否定）"
+        else:
+            verb = "▶ 复活启用" if "Unpause" in at else "🌱 新增精准"
+            sub = eff_html or "第1阶段软交接（源仓保留3-5天）"
         return (
             f'<div class="change-box chg-harvest">'
             f'<div class="change-main"><span class="val-new is-harvest">{verb} {esc(rec_disp)}</span></div>'
@@ -1442,6 +1453,11 @@ def render_action_row(act: Dict[str, Any], camp: Optional[Dict[str, Any]], targe
     if act["inherit_days"] > 0:
         icls = "pill-red" if act["inherit_days"] >= 7 else "pill-amber"
         badge_row2.append(f'<span class="badge {icls}">继承·{act["inherit_days"]}天</span>')
+    raw_rsn_chk = act.get("reason") or ""
+    if re.search(r"[\[【]间接出单陷阱|HIGH_INDIRECT_DOMINATED", raw_rsn_chk):
+        badge_row2.append('<span class="badge pill-red">间接出单陷阱</span>')
+    if re.search(r"[\[【]预算容量校验|HARVEST_CAPACITY_CAP", raw_rsn_chk):
+        badge_row2.append('<span class="badge pill-blue">预算容量校验</span>')
     row2_html = f'<div class="prio-row">{"".join(badge_row2)}</div>' if badge_row2 else ""
 
     ent_text = act["target_entity"]
@@ -1534,7 +1550,8 @@ def render_campaign_card(camp: Dict[str, Any], target_acos: float) -> str:
         cnt_pl = sum(1 for a in camp["actions"] if a["action_type"] in ("Placement_TOS_PP_ROS", "Placement_TOS", "Placement_PP", "Placement_ROS", "Emergency_Placement_Throttle"))
         cnt_str = sum(1 for a in camp["actions"] if a["action_type"] == "Update_Bidding_Strategy")
         cnt_neg = sum(1 for a in camp["actions"] if a["action_type"] in ("Negative_Exact", "Negative_Target", "Negative_Phrase"))
-        cnt_harv = sum(1 for a in camp["actions"] if a["action_type"] in HARVEST_ACTION_TYPES)
+        cnt_probe_conflict = sum(1 for a in camp["actions"] if a["action_type"] == "Probe_Conflict_To_Exact")
+        cnt_harv = sum(1 for a in camp["actions"] if a["action_type"] in HARVEST_ACTION_TYPES and a["action_type"] != "Probe_Conflict_To_Exact")
 
         if cnt_p0_rem:
             badges.append(f'<span class="badge pill-red">🔴 P0解自锁 ×{cnt_p0_rem}</span>')
@@ -1556,6 +1573,8 @@ def render_campaign_card(camp: Dict[str, Any], target_acos: float) -> str:
             badges.append(f'<span class="badge pill-orange">🚫 否定 ×{cnt_neg}</span>')
         if cnt_harv:
             badges.append(f'<span class="badge pill-blue">🌱 收割 ×{cnt_harv}</span>')
+        if cnt_probe_conflict:
+            badges.append(f'<span class="badge pill-amber">🧪 冲突观察 ×{cnt_probe_conflict}</span>')
         badges.append(f'<span class="camp-prog-badge" data-camp-prog="{cid}">0/{len(camp["actions"])}</span>')
 
     # --- 4-Cell Parameter Dashboard ---
@@ -1929,21 +1948,41 @@ def enhance_inline_html(html_str: str) -> str:
         # Rank arrows
         chunk = re.sub(r"(↑\s*\d+)", r'<span class="rk-up">\1</span>', chunk)
         chunk = re.sub(r"(↓\s*\d+)", r'<span class="rk-down">\1</span>', chunk)
-        # Inherited pending badge
+        # Inherited pending badge & operational highlight tags
         chunk = re.sub(
             r"(\[待执行继承(?:·连续\d+天)?\])",
             r'<span class="inline-tag pill-amber">\1</span>',
             chunk,
         )
-        # Key semantic keywords
         chunk = re.sub(
-            r"\b(STOP_LOSS|VELOCITY_SHRINKAGE_ALERT|CRITICAL_REFUND_ALERT|SELF_BLOCKING_NEGATIVE|DATA_MISSING)\b",
+            r"(\[间接出单陷阱[^\]]*\]|【间接出单陷阱[^】]*】)",
             r'<span class="inline-tag pill-red">\1</span>',
             chunk,
         )
         chunk = re.sub(
-            r"\b(DEFEND|OOB|E[1-5])\b",
+            r"(\[物理冲突精准观察[^\]]*\]|【物理冲突精准观察[^】]*】)",
             r'<span class="inline-tag pill-amber">\1</span>',
+            chunk,
+        )
+        chunk = re.sub(
+            r"(\[预算容量校验[^\]]*\]|【预算容量校验[^】]*】)",
+            r'<span class="inline-tag pill-blue">\1</span>',
+            chunk,
+        )
+        # Key semantic keywords
+        chunk = re.sub(
+            r"\b(STOP_LOSS|VELOCITY_SHRINKAGE_ALERT|CRITICAL_REFUND_ALERT|SELF_BLOCKING_NEGATIVE|DATA_MISSING|HIGH_INDIRECT_DOMINATED|PURE_INDIRECT_SP_HALO|SB_CROSS_SKU_HALO_SUSPECT)\b",
+            r'<span class="inline-tag pill-red">\1</span>',
+            chunk,
+        )
+        chunk = re.sub(
+            r"\b(DEFEND|OOB|E[1-5]|MIXED_INDIRECT_WATCH)\b",
+            r'<span class="inline-tag pill-amber">\1</span>',
+            chunk,
+        )
+        chunk = re.sub(
+            r"\b(HARVEST_CAPACITY_CAP)\b",
+            r'<span class="inline-tag pill-blue">\1</span>',
             chunk,
         )
         chunk = re.sub(

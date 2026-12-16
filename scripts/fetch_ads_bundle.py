@@ -2459,6 +2459,355 @@ def _fetch_negative_op_logs_paginated(
     return collected, meta
 
 
+CHANGE_OP_LOG_OPERATE_OBJECTS: tuple[str, ...] = (
+    "keyword",
+    "product_target",
+    "auto_target",
+    "campaign",
+    "ad_group",
+)
+
+_CHANGE_OP_LOG_ALLOWED_OBJECTS = frozenset({
+    "keyword", "keywords",
+    "product_target", "product_targets",
+    "auto_target", "auto_targets",
+    "campaign", "campaigns",
+    "ad_group", "ad_groups", "adgroup",
+})
+
+_CHANGE_OP_LOG_ALLOWED_TYPES = frozenset({
+    "keyword", "keywords",
+    "target", "targets",
+    "producttarget", "producttargets", "product_target", "product_targets",
+    "autotarget", "autotargets", "auto_target", "auto_targets",
+    "campaign", "campaigns",
+    "adgroup", "adgroups", "ad_group", "ad_groups",
+})
+
+_CHANGE_OP_LOG_OOB_TOKEN_RE = re.compile(
+    r"^(?:(?:广告活动|投放|预算)?状态\s*[:：]\s*|"
+    r"(?:serving[_\s]?status|delivery[_\s]?status|budget[_\s]?status|status)\s*[:：]\s*)?"
+    r"(?:"
+    r"(?:广告活动|组合|账户)?(?:已)?超(?:出)?预算"
+    r"|在预算内|预算内|恢复(?:至)?预算内|恢复预算|预算(?:已)?(?:耗尽|用完|不足)"
+    r"|(?:campaign[_\s]+|portfolio[_\s]+|account[_\s]+)?out[_\s]+of[_\s]+budget"
+    r"|(?:campaign[_\s]+)?in[_\s]+budget"
+    r"|budget[_\s]+exhausted"
+    r")$",
+    re.IGNORECASE,
+)
+
+_CHANGE_OP_LOG_DELIVERY_SIDE_RE = re.compile(
+    r"^(?:(?:广告活动|投放)?状态\s*[:：]\s*|(?:serving[_\s]?status|delivery[_\s]?status)\s*[:：]\s*)?"
+    r"(?:正在投放|投放中|delivering)$",
+    re.IGNORECASE,
+)
+
+
+def _flatten_op_log_entries(val: Any) -> list[str]:
+    """Flatten LingXing `old_logs`/`new_logs` (list, str, dict, or scalar) into clean text entries."""
+    out: list[str] = []
+    if val is None:
+        return out
+    if isinstance(val, list):
+        for item in val:
+            out.extend(_flatten_op_log_entries(item))
+    elif isinstance(val, dict):
+        for k, v in val.items():
+            ks = str(k).strip()
+            vs = str(v).strip() if v is not None else ""
+            if ks or vs:
+                out.append(f"{ks} : {vs}" if ks and vs else (ks or vs))
+    else:
+        s = str(val).strip()
+        if s:
+            out.append(s)
+    return out
+
+
+def _is_change_op_log_row(row: dict[str, Any]) -> bool:
+    """v2.2.8 (Item #10): Keep valid SP change operation log rows (`keyword`, `product_target`, `auto_target`,
+    `campaign`, `ad_group`), while dropping negative-only rows (already in `sp_negative_op_logs.json`),
+    non-target objects (e.g. `product_ad`/`portfolio`/`profile`), failed pushes, empty no-change rows,
+    and system OOB/budget-exhausted alert noise (e.g. `在预算内 <-> 超预算` with no real edit).
+    """
+    if not isinstance(row, dict):
+        return False
+    if _is_negative_op_log_row(row):
+        return False
+    code_up = str(row.get("code") or "").strip().upper()
+    if code_up in ("FAIL", "FAILED", "ERROR"):
+        return False
+
+    op_obj = str(row.get("operate_object") or "").strip().lower()
+    r_type = str(row.get("type") or "").strip().lower()
+    api_url = str(row.get("api_url") or "").strip()
+
+    if op_obj:
+        if op_obj not in _CHANGE_OP_LOG_ALLOWED_OBJECTS:
+            return False
+    else:
+        type_ok = r_type in _CHANGE_OP_LOG_ALLOWED_TYPES
+        url_ok = (
+            any(tok in api_url for tok in ("关键词", "商品投放", "自动投放", "投放", "广告活动", "广告组"))
+            and not any(bad in api_url for bad in ("否定", "商品广告", "产品广告", "广告组合"))
+        )
+        if not (type_ok or url_ok):
+            return False
+
+    entries = _flatten_op_log_entries(row.get("old_logs")) + _flatten_op_log_entries(row.get("new_logs"))
+    if not entries:
+        for fallback_key in ("old_value", "new_value", "operate_desc"):
+            entries.extend(_flatten_op_log_entries(row.get(fallback_key)))
+    if not entries:
+        return False
+
+    # Drop pure system OOB / budget-exhausted delivery alerts (preserve mixed rows that also edit budget/bid/state)
+    oob_hits = 0
+    non_oob_hits = 0
+    for ent in entries:
+        parts = [p.strip() for p in re.split(r"\s*(?:->|→|=>)\s*", ent) if p.strip()]
+        if not parts:
+            continue
+        for part in parts:
+            if _CHANGE_OP_LOG_OOB_TOKEN_RE.match(part):
+                oob_hits += 1
+            elif _CHANGE_OP_LOG_DELIVERY_SIDE_RE.match(part):
+                continue
+            else:
+                non_oob_hits += 1
+    if non_oob_hits == 0:
+        return False
+    return True
+
+
+def _fetch_change_op_logs_paginated(
+    pid_str: str,
+    ads_types: list[str] | None = None,
+    portfolio_id: str | None = None,
+    campaign_ids: list[str] | None = None,
+    allowed_campaign_names: list[str] | None = None,
+    lookback_days: int = 14,
+    max_pages: int = 10,
+    log_type: str = "history",
+    _caller: Any = None,
+    _today: date | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """v2.2.8 (Item #10): Schema-strict paginated `ad_operation_log_standard` fetcher for SP manual/change logs.
+    Conforms strictly to `additionalProperties=False` live schema (required: profile_id, log_type, report_date,
+    page, order). Queries `operate_object=["keyword", "product_target", "auto_target", "campaign", "ad_group"]`,
+    deduplicates across pages/batches by `id` (with composite fallback), filters out negative-only and system OOB
+    alert noise client-side, and strictly scopes by `portfolio_id` or `campaign_id` chunks (<=50/batch) + client-side
+    campaign whitelist when `portfolio_id` is None/empty (zero cross-shop leakage).
+    """
+    call_fn = _caller or lx.action
+    eff_ads_types = list(ads_types) if ads_types else ["sp"]
+    ref_today = _today or date.today()
+    end_d = ref_today.isoformat()
+    start_d = (ref_today - timedelta(days=max(1, int(lookback_days)))).isoformat()
+    pf_clean = str(portfolio_id or "").strip()
+    if pf_clean.lower() in ("", "none", "null", "0"):
+        pf_clean = ""
+    cid_list = sorted({
+        str(c).strip() for c in (campaign_ids or [])
+        if str(c).strip() and str(c).strip().lower() not in ("0", "none", "null")
+    })
+    cid_set = set(cid_list)
+    cname_set = {str(n).strip() for n in (allowed_campaign_names or []) if str(n).strip()}
+
+    meta: dict[str, Any] = {
+        "date_range": f"{start_d} - {end_d}",
+        "ads_types": eff_ads_types,
+        "operate_objects": list(CHANGE_OP_LOG_OPERATE_OBJECTS),
+        "log_type": log_type,
+        "scoped_by": "portfolio_id" if pf_clean else ("campaign_id_chunks" if cid_list else "skipped_unscoped"),
+        "pages_fetched": 0,
+        "raw_rows": 0,
+        "kept_rows": 0,
+        "noise_dropped_rows": 0,
+        "cross_scope_dropped_rows": 0,
+        "recordsFiltered": 0,
+        "truncated": False,
+        "errors": [],
+    }
+    if not pid_str or meta["scoped_by"] == "skipped_unscoped":
+        return [], meta
+
+    batches: list[dict[str, Any]] = (
+        [{"portfolio_id": [pf_clean]}]
+        if pf_clean
+        else [{"campaign_id": cid_list[i:i + 50]} for i in range(0, len(cid_list), 50)]
+    )
+    base_params: dict[str, Any] = {
+        "profile_id": str(pid_str),
+        "log_type": log_type,
+        "report_date": f"{start_d} - {end_d}",
+        "order": [],
+        "ads_type": eff_ads_types,
+        "operate_object": list(CHANGE_OP_LOG_OPERATE_OBJECTS),
+    }
+
+    collected: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    eff_max_pages = max(1, int(max_pages))
+
+    for batch_filter in batches:
+        batch_rf: int | None = None
+        batch_raw_seen = 0
+        covered_start_date = False
+        hit_page_limit = False
+        for page_num in range(1, eff_max_pages + 1):
+            req_params = dict(base_params, **batch_filter, page=page_num)
+            try:
+                res = call_fn("ad_operation_log_standard", req_params)
+            except Exception as exc:
+                meta["pages_fetched"] += 1
+                meta["errors"].append(f"page={page_num}:exception:{exc}")
+                break
+            meta["pages_fetched"] += 1
+            if not isinstance(res, dict):
+                meta["errors"].append(f"page={page_num}:non_dict_response")
+                break
+            err = lx.extract_api_error(res)
+            if err:
+                meta["errors"].append(f"page={page_num}:{err}")
+                break
+            rf = _extract_records_filtered(res)
+            if rf is not None:
+                batch_rf = rf if batch_rf is None else max(batch_rf, rf)
+            rows = lx.rows(res)
+            if not rows:
+                break
+            meta["raw_rows"] += len(rows)
+            batch_raw_seen += len(rows)
+            new_in_page = 0
+            oldest_dt_in_page = ""
+            for r in rows:
+                if not isinstance(r, dict):
+                    continue
+                dt_candidates = [
+                    str(r.get("local_time") or "")[:10],
+                    str(r.get("created_at") or "")[:10],
+                ]
+                dt_candidates = [d for d in dt_candidates if len(d) == 10 and d[4] == "-"]
+                r_dt = max(dt_candidates) if dt_candidates else ""
+                if r_dt and (not oldest_dt_in_page or r_dt < oldest_dt_in_page):
+                    oldest_dt_in_page = r_dt
+                rid = str(r.get("id") or "").strip()
+                dedup_k = f"id:{rid}" if rid else (
+                    f"{r.get('local_time') or r.get('created_at')}|"
+                    f"{r.get('campaignId') or r.get('campaign_id')}|"
+                    f"{r.get('adGroupId') or r.get('ad_group_id')}|"
+                    f"{r.get('operate_object') or r.get('type')}|"
+                    f"{r.get('keywordId') or r.get('keyword_id') or r.get('targetId') or r.get('target_id') or r.get('typeid')}|"
+                    f"{r.get('expression') or r.get('searchtext') or r.get('keyword_text')}|"
+                    f"{r.get('old_logs') or r.get('old_value')}|"
+                    f"{r.get('new_logs') or r.get('new_value')}"
+                )
+                if dedup_k in seen_ids:
+                    continue
+                seen_ids.add(dedup_k)
+                new_in_page += 1
+                if not _is_change_op_log_row(r):
+                    meta["noise_dropped_rows"] += 1
+                    continue
+                r_cid = str(r.get("campaignId") or r.get("campaign_id") or "").strip()
+                r_cname = str(r.get("campaigns_name") or r.get("campaign_name") or "").strip()
+                r_pf = str(r.get("portfolio_id") or "").strip()
+                if not pf_clean:
+                    in_scope = (bool(r_cid) and r_cid in cid_set) or (bool(r_cname) and r_cname in cname_set)
+                    if not in_scope:
+                        meta["cross_scope_dropped_rows"] += 1
+                        continue
+                elif r_pf and r_pf not in ("0", "None", "null", pf_clean) and (not r_cid or r_cid not in cid_set):
+                    meta["cross_scope_dropped_rows"] += 1
+                    continue
+                collected.append(r)
+            if len(rows) < 100 or new_in_page == 0:
+                break
+            if batch_rf is not None and batch_raw_seen >= batch_rf:
+                break
+            if oldest_dt_in_page and oldest_dt_in_page < start_d:
+                covered_start_date = True
+                break
+            if page_num == eff_max_pages:
+                hit_page_limit = True
+        if batch_rf is not None:
+            meta["recordsFiltered"] += batch_rf
+            if batch_raw_seen < batch_rf and not covered_start_date:
+                meta["truncated"] = True
+        elif hit_page_limit:
+            meta["truncated"] = True
+
+    meta["kept_rows"] = len(collected)
+    return collected, meta
+
+
+def fetch_sp_change_op_logs(
+    profile_id: str,
+    local_campaigns: list[dict],
+    asin_keys: set[str],
+    portfolio_id: str | None,
+    outdir: Path,
+    lookback_days: int = 14,
+    max_pages: int = 10,
+    _caller: Any = None,
+    _today: date | None = None,
+) -> tuple[dict[str, int], dict[str, Any]]:
+    """v2.2.8 (Item #10): Fetch recent SP bid/budget/placement/strategy/state change operation logs
+    into `sp_change_op_logs.json` without touching `sp_negative_op_logs.json` (non-fatal).
+    """
+    pid_str = str(profile_id or "").strip()
+    sp_camp_ids: list[str] = []
+    sp_camp_names: list[str] = []
+    for c in (local_campaigns if isinstance(local_campaigns, list) else []):
+        if not isinstance(c, dict) or _is_brand_or_display_campaign(c):
+            continue
+        cid_str = str(c.get("campaign_id") or c.get("key") or "").strip()
+        cname = str(c.get("name") or c.get("campaign_name") or "").strip()
+        if portfolio_id:
+            c_pf = str(c.get("portfolio_id") or "").strip()
+            if c_pf and c_pf != str(portfolio_id).strip():
+                continue
+        elif asin_keys and cid_str not in asin_keys and cname not in asin_keys:
+            continue
+        if cid_str:
+            sp_camp_ids.append(cid_str)
+        if cname:
+            sp_camp_names.append(cname)
+
+    if not sp_camp_ids and not sp_camp_names and asin_keys:
+        for k in asin_keys:
+            ks = str(k or "").strip()
+            if not ks:
+                continue
+            if ks.isdigit():
+                sp_camp_ids.append(ks)
+            else:
+                sp_camp_names.append(ks)
+
+    change_rows, change_meta = _fetch_change_op_logs_paginated(
+        pid_str=pid_str,
+        ads_types=["sp"],
+        portfolio_id=portfolio_id,
+        campaign_ids=sp_camp_ids,
+        allowed_campaign_names=sp_camp_names,
+        lookback_days=lookback_days,
+        max_pages=max_pages,
+        _caller=_caller,
+        _today=_today,
+    )
+    save(outdir / "sp_change_op_logs.json", change_rows)
+    print(
+        f"[v2.2.8 Change Op Logs SP] kept={len(change_rows)} (raw={change_meta.get('raw_rows', 0)}, "
+        f"pages={change_meta.get('pages_fetched', 0)}, noise_dropped={change_meta.get('noise_dropped_rows', 0)}, "
+        f"cross_scope_dropped={change_meta.get('cross_scope_dropped_rows', 0)}, "
+        f"scope={change_meta.get('scoped_by', 'n/a')}, truncated={change_meta.get('truncated', False)}).",
+        file=sys.stderr,
+    )
+    return {"sp_change_op_logs": len(change_rows)}, change_meta
+
+
 def probe_shared_brand_and_hsa_intelligence(
     sid: str,
     profile_id: str,
@@ -3159,6 +3508,248 @@ def probe_shared_brand_and_hsa_intelligence(
     return extra_counts
 
 
+def _resolve_db_root_dir(db_dir: str | None, outdir: Path) -> Path | None:
+    """Locate portfolio workspace db/ directory (matching log_fetch_history convention)."""
+    if db_dir:
+        p = Path(db_dir)
+        return p if p.exists() else None
+    for candidate in (Path("db"), outdir.parent / "db", outdir.parent.parent / "db"):
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def _collect_candidate_market_keywords(
+    xydc_ranks: dict[str, dict] | None,
+    outdir: Path,
+    asin_keys: set[str],
+    max_keywords: int = 12,
+) -> list[str]:
+    """Select up to `max_keywords` representative candidate keywords combining top-spend/converting
+    SP/SBV search terms and top-traffic xydc_ranks terms for credit-capped `get_keyword_info` lookup.
+    """
+    cap = max(1, min(int(max_keywords or 12), 20))
+    selected: list[str] = []
+    seen: set[str] = set()
+
+    def _clean_kw(raw: Any) -> str:
+        s = (
+            str(raw or "")
+            .replace("\ufffc", "")
+            .replace("\u200b", "")
+            .replace("\u200c", "")
+            .replace("\u200d", "")
+            .replace("\ufeff", "")
+        )
+        s = re.sub(r"\s+", " ", s).strip().lower()
+        if not s or len(s) < 3 or s.isdigit() or re.fullmatch(r"b0[0-9a-z]{8}", s):
+            return ""
+        return s
+
+    def _add(kw: str) -> bool:
+        if not kw or kw in seen or len(selected) >= cap:
+            return False
+        seen.add(kw)
+        selected.append(kw)
+        return True
+
+    # 1. Aggregate search terms (SP + SBV/SB) by query to prioritize converting & high-spend harvest candidates
+    st_agg: dict[str, dict[str, float]] = {}
+    st_path = outdir / "search_terms.json"
+    if st_path.exists():
+        try:
+            st_rows = json.loads(st_path.read_text(encoding="utf-8"))
+            for sr in (st_rows if isinstance(st_rows, list) else []):
+                if not isinstance(sr, dict):
+                    continue
+                if asin_keys and sr.get("campaign_name") not in asin_keys and str(sr.get("campaign_id") or "") not in asin_keys:
+                    continue
+                q_low = _clean_kw(sr.get("query"))
+                if not q_low:
+                    continue
+                slot = st_agg.setdefault(q_low, {"spend": 0.0, "orders": 0.0})
+                slot["spend"] += _safe_num(sr.get("spends") or sr.get("spend") or sr.get("cost"))
+                slot["orders"] += _safe_num(sr.get("orders"))
+        except Exception:
+            pass
+
+    st_ranked = sorted(
+        st_agg.items(),
+        key=lambda kv: (1 if kv[1]["orders"] >= 1 else 0, kv[1]["orders"], kv[1]["spend"]),
+        reverse=True,
+    )
+    st_quota = min(cap // 2 + 2, cap) if xydc_ranks else cap
+    for q_low, _ in st_ranked:
+        if len(selected) >= st_quota:
+            break
+        _add(q_low)
+
+    # 2. Fill remaining slots with highest-traffic xydc_ranks terms
+    if isinstance(xydc_ranks, dict) and len(selected) < cap:
+        rk_ranked = sorted(
+            xydc_ranks.items(),
+            key=lambda kv: _safe_num((kv[1] or {}).get("total_traffic")) if isinstance(kv[1], dict) else 0.0,
+            reverse=True,
+        )
+        for raw_k, _ in rk_ranked:
+            if len(selected) >= cap:
+                break
+            _add(_clean_kw(raw_k))
+
+    # 3. Backfill from remaining top search terms if still under cap
+    if len(selected) < cap:
+        for q_low, _ in st_ranked:
+            if len(selected) >= cap:
+                break
+            _add(q_low)
+
+    return selected
+
+
+def _load_fresh_xydc_keyword_cache(
+    outdir: Path,
+    db_root: Path | None,
+    country: str,
+    today_ymd: str,
+    max_age_days: int = 7,
+) -> dict[str, dict[str, Any]]:
+    """Read weekly-fresh (<= max_age_days old) keyword market info from existing bundle or portfolio db cache."""
+    ctry = country.strip().upper()
+    try:
+        today_dt = datetime.strptime(today_ymd[:10], "%Y-%m-%d").date()
+    except Exception:
+        today_dt = date.today()
+
+    candidates: list[Path] = [outdir / "xydc_keyword_info.json"]
+    if db_root is not None:
+        candidates.append(db_root / "xydc_keyword_info_cache.json")
+
+    fresh: dict[str, dict[str, Any]] = {}
+    for p in candidates:
+        if not p.exists():
+            continue
+        try:
+            payload = json.loads(p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        p_ctry = str(payload.get("country") or "").strip().upper()
+        if p_ctry and p_ctry != ctry:
+            continue
+        file_dt_str = str(payload.get("fetched_at") or "")[:10]
+        kw_dict = payload.get("keywords") if isinstance(payload.get("keywords"), dict) else {}
+        for kw_k, rec in kw_dict.items():
+            if not isinstance(rec, dict):
+                continue
+            kw_low = str(rec.get("keyword") or kw_k or "").strip().lower()
+            if not kw_low or kw_low in fresh:
+                continue
+            rec_dt_str = str(rec.get("fetched_at") or file_dt_str)[:10]
+            if not rec_dt_str:
+                continue
+            try:
+                rec_dt = datetime.strptime(rec_dt_str, "%Y-%m-%d").date()
+                age = (today_dt - rec_dt).days
+            except Exception:
+                continue
+            if 0 <= age <= max_age_days:
+                fresh[kw_low] = dict(rec)
+    return fresh
+
+
+def _fetch_and_cache_xydc_keyword_info(
+    xydc_mod: Any,
+    xydc_ranks: dict[str, dict] | None,
+    outdir: Path,
+    db_dir: str | None,
+    asin_keys: set[str],
+    country: str,
+    today_ymd: str,
+    max_keywords: int = 12,
+    cache_ttl_days: int = 7,
+) -> dict[str, Any]:
+    """Optionally fetch and weekly-cache keyword market CVR info into `xydc_keyword_info.json` (never raises)."""
+    ctry = country.strip().upper()
+    db_root = _resolve_db_root_dir(db_dir, outdir)
+    cand_kws = _collect_candidate_market_keywords(xydc_ranks, outdir, asin_keys, max_keywords=max_keywords)
+    if not cand_kws:
+        return {}
+
+    fresh_cache = _load_fresh_xydc_keyword_cache(
+        outdir=outdir,
+        db_root=db_root,
+        country=ctry,
+        today_ymd=today_ymd,
+        max_age_days=cache_ttl_days,
+    )
+    missing_kws = [k for k in cand_kws if k not in fresh_cache]
+    merged: dict[str, dict[str, Any]] = dict(fresh_cache)
+    newly_fetched_cnt = 0
+
+    if missing_kws:
+        print(
+            f"[xydc-mcp] Probing market CVR for {len(missing_kws)} candidate keyword(s) "
+            f"({len(cand_kws) - len(missing_kws)} cached <= {cache_ttl_days}d)..."
+        )
+        fetched = xydc_mod.fetch_keyword_market_info(
+            missing_kws,
+            country=ctry,
+            max_keywords=len(missing_kws),
+            anchor_date=today_ymd,
+        )
+        new_kws = fetched.get("keywords") if isinstance(fetched, dict) and isinstance(fetched.get("keywords"), dict) else {}
+        for kw_k, rec in new_kws.items():
+            if isinstance(rec, dict):
+                entry = dict(rec)
+                entry["fetched_at"] = str(fetched.get("fetched_at") or today_ymd)[:10]
+                merged[kw_k] = entry
+                newly_fetched_cnt += 1
+    else:
+        print(f"[xydc-mcp] Reusing weekly cache for all {len(cand_kws)} candidate keywords (0 credits spent).")
+
+    bundle_kws = {k: merged[k] for k in cand_kws if k in merged}
+    if not bundle_kws:
+        print("[xydc-mcp] Optional xydc_keyword_info.json skipped (no keyword market info available).")
+        return {}
+
+    payload = {
+        "fetched_at": today_ymd,
+        "country": ctry,
+        "keywords": bundle_kws,
+    }
+    save(outdir / "xydc_keyword_info.json", payload)
+    print(
+        f"[xydc-mcp] Saved xydc_keyword_info.json ({len(bundle_kws)} keywords; "
+        f"new={newly_fetched_cnt}, cached={len(bundle_kws) - newly_fetched_cnt})."
+    )
+
+    if db_root is not None and merged:
+        try:
+            cache_path = db_root / "xydc_keyword_info_cache.json"
+            # Preserve existing fresh entries from other keywords in the same portfolio/country
+            existing_all = _load_fresh_xydc_keyword_cache(
+                outdir=outdir,
+                db_root=db_root,
+                country=ctry,
+                today_ymd=today_ymd,
+                max_age_days=cache_ttl_days,
+            )
+            existing_all.update(merged)
+            save(
+                cache_path,
+                {
+                    "fetched_at": today_ymd,
+                    "country": ctry,
+                    "keywords": existing_all,
+                },
+            )
+        except Exception:
+            pass
+
+    return payload
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--asin", required=True)
@@ -3268,6 +3859,34 @@ def main() -> int:
     except Exception as exc:
         print(f"Warning: SP static negative fetch degraded gracefully: {exc}", file=sys.stderr)
 
+    # SP Manual / Seller Central & LingXing Change Operation Logs (v2.2.8 Item #10 — non-fatal)
+    sp_change_op_logs_meta: dict[str, Any] = {}
+    try:
+        print(f"[LingXing-MCP] Fetching SP change operation logs (14d) for ASIN {asin}...")
+        change_op_counts, sp_change_op_logs_meta = fetch_sp_change_op_logs(
+            profile_id=profile_id,
+            local_campaigns=local_campaigns,
+            asin_keys=asin_keys,
+            portfolio_id=portfolio_id,
+            outdir=outdir,
+            lookback_days=14,
+            max_pages=10,
+        )
+        counts.update(change_op_counts)
+    except Exception as exc:
+        sp_change_op_logs_meta = {
+            "date_range": "",
+            "pages_fetched": 0,
+            "raw_rows": 0,
+            "kept_rows": 0,
+            "noise_dropped_rows": 0,
+            "cross_scope_dropped_rows": 0,
+            "truncated": False,
+            "scoped_by": "error",
+            "errors": [str(exc)],
+        }
+        print(f"Warning: SP change operation logs fetch degraded gracefully: {exc}", file=sys.stderr)
+
     # Cross-Portfolio Shared SB/SBV/SD Brand Campaigns + Official SB/SD Static Negatives & 7d Placements
     try:
         print(f"[LingXing-MCP] Probing cross-portfolio shared SB/SBV/SD campaigns, static negatives & 7d placements...")
@@ -3356,6 +3975,24 @@ def main() -> int:
                 f"[xydc-mcp] Saved xydc_traffic.json (org_share={st7.get('organic_share_pct', 0):.1f}%, "
                 f"ad_share={st7.get('ad_share_pct', 0):.1f}%, competitors_benchmarked={len(xydc_traffic.get('competitor_traffic_7d') or {})})."
             )
+
+        # Optional weekly-cached keyword market CVR lookup (capped <= 12 keywords, non-fatal)
+        try:
+            kw_info_payload = _fetch_and_cache_xydc_keyword_info(
+                xydc_mod=xydc,
+                xydc_ranks=xydc_ranks,
+                outdir=outdir,
+                db_dir=args.db_dir,
+                asin_keys=asin_keys,
+                country=country,
+                today_ymd=anchor_end or mkt_today,
+                max_keywords=12,
+                cache_ttl_days=7,
+            )
+            if kw_info_payload and isinstance(kw_info_payload.get("keywords"), dict):
+                counts["xydc_keyword_info"] = len(kw_info_payload["keywords"])
+        except Exception as kw_exc:
+            print(f"[xydc-mcp] Optional keyword market info skipped: {kw_exc}", file=sys.stderr)
     except Exception as exc:
         print(f"[xydc-mcp] Optional rank/traffic intelligence skipped: {exc}", file=sys.stderr)
 
@@ -3388,6 +4025,7 @@ def main() -> int:
         "asin_campaign_keys": sorted(asin_keys),
         "counts": counts,
         "static_negatives_meta": static_negatives_meta,
+        "sp_change_op_logs_meta": sp_change_op_logs_meta,
         "note": resolved.get("note"),
     }
     save(outdir / "meta.json", meta)

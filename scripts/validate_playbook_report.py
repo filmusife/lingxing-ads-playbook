@@ -23,7 +23,10 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import v2_policy as v2p
+try:
+    import v2_policy as v2p
+except Exception:
+    v2p = None  # type: ignore[assignment]
 
 
 EXPECTED_BULK_HEADER = [
@@ -98,6 +101,7 @@ PURE_USD_ACTIONS = {
     "Harvest_To_Exact",
     "Converge_Harvest_To_Exact",
     "Harvest_ASIN",
+    "Probe_Conflict_To_Exact",
     "High_Refund_Throttle_Budget",
     "Update_Budget",
     "Lower_Budget",
@@ -134,11 +138,50 @@ NON_USD_ACTIONS = {
 
 PURE_USD_RE = re.compile(r"^\$(\d+(?:\.\d{1,2})?)$")
 POSITIVE_ACTION_RE = re.compile(
-    r"(?:Unpause|Harvest|Boost|Elevate|Raise_Bid|Increase_Bid|Probe_Bid_Recovery|Recover)",
+    r"(?:Unpause|Harvest|Boost|Elevate|Raise_Bid|Increase_Bid|Probe_Bid_Recovery|Probe_Conflict_To_Exact|Recover)",
     re.IGNORECASE,
 )
+_FALLBACK_RESTRICTED_TERMS: tuple[str, ...] = (
+    "weed", "weeds", "marijuana", "cannabis", "thc", "cbd", "bong", "bongs",
+    "kief", "herb weed", "kratom", "psilocybin", "shroom", "shrooms",
+    "tobacco", "cigarette", "vape", "vaping", "joint roller",
+    "blunt grinder", "hash grinder", "hashish", "crack pipe", "meth",
+)
+_DEFAULT_PROHIBITED_TERMS: list[str] = [
+    str(t).strip()
+    for t in (getattr(v2p, "DEFAULT_RESTRICTED_TERMS", None) if v2p is not None else None) or _FALLBACK_RESTRICTED_TERMS
+    if str(t or "").strip()
+]
 PROHIBITED_TERMS_RE = re.compile(
-    r"\b(?:weed|weeds|marijuana|cannabis|thc|cbd|bong|bongs|kief|kratom|hashish|psilocybin|shroom|shrooms|crack\s+pipe|meth)\b",
+    r"\b(?:" + "|".join(re.escape(t).replace(r"\ ", r"\s+") for t in _DEFAULT_PROHIBITED_TERMS) + r")\b",
+    re.IGNORECASE,
+)
+INDIRECT_HALO_BLOCKED_ACTIONS = {
+    "Harvest_To_Exact",
+    "Converge_Harvest_To_Exact",
+    "Harvest_ASIN",
+    "Unpause_Keyword",
+    "Probe_Conflict_To_Exact",
+    "Boost_Ascender_TOS",
+    "Elevate_To_TOS",
+    "Raise_Bid",
+    "Increase_Bid",
+}
+INDIRECT_HALO_WEIGHT_BOOST_ACTIONS = {
+    "Boost_Ascender_TOS",
+    "Elevate_To_TOS",
+    "Raise_Bid",
+    "Increase_Bid",
+}
+CROSS_TYPE_SBV_SOURCE_RE = re.compile(
+    r"(?:(?:源仓|源自|来自|来源|词源|从)[^，。;；\n]{0,24}\b(?:SBV|SB|SD|HSA)\b"
+    r"|\b(?:SBV|SB|SD|HSA)\b[^，。;；\n]{0,18}(?:出单|转化|热词|跑出|收割|移词|搬运|源仓|来源|发现|视频仓|品牌广告)"
+    r"|(?:品牌视频|SBV视频|SB视频)[^，。;；\n]{0,18}(?:出单|转化|收割|移词|搬运|源仓|来源))",
+    re.IGNORECASE,
+)
+CROSS_TYPE_SP_PROOF_RE = re.compile(
+    r"(?:SP[^，。;；\n]{0,16}(?:直接|交叉|印证|验证|出单|转化|广泛|自动|词组|探索|已有|实测)|"
+    r"直接单\s*[>=≥]\s*[1-9]|SP\s*direct|无SP探索仓|纯SBV账户)",
     re.IGNORECASE,
 )
 
@@ -418,6 +461,28 @@ def validate_report_markdown(report_path: Path, legacy_v1: bool = False) -> tupl
     return violations, "\n".join(non_fenced_lines)
 
 
+def _strip_invis(text: Any) -> str:
+    if v2p is not None and hasattr(v2p, "strip_invisible_unicode"):
+        return v2p.strip_invisible_unicode(text)
+    if text is None:
+        return ""
+    return re.sub(r"[\ufffc\u200b\u200c\u200d\ufeff\u2060]+", "", str(text))
+
+
+def _is_non_sp_camp(camp_obj: dict[str, Any] | None, camp_name: str = "") -> bool:
+    if v2p is not None and hasattr(v2p, "is_non_sp_campaign"):
+        return bool(v2p.is_non_sp_campaign(camp_obj, camp_name))
+    c = camp_obj or {}
+    for k in ("sponsored_type", "sponsored", "ad_type", "campaign_type", "ad_format"):
+        sv = str(c.get(k) or "").strip().lower()
+        if sv in ("sb", "sbv", "hsa", "sd", "sponsored_brands", "sponsored_display"):
+            return True
+        if sv in ("sp", "sponsored_products"):
+            return False
+    nm = str(camp_name or c.get("name") or c.get("campaign_name") or "").strip().lower()
+    return bool(re.search(r"(?:^|[-_\s])(?:sb|sbv|sd|hsa)(?:[-_\s]|$)", nm))
+
+
 def _load_custom_restricted_re(rules_path: Path | None) -> re.Pattern[str] | None:
     if not rules_path or not rules_path.exists():
         return None
@@ -427,6 +492,11 @@ def _load_custom_restricted_re(rules_path: Path | None) -> re.Pattern[str] | Non
         return None
     if not isinstance(data, dict):
         return None
+    if v2p is not None and hasattr(v2p, "build_restricted_terms_regex"):
+        try:
+            return v2p.build_restricted_terms_regex(data)
+        except Exception:
+            pass
     terms: list[Any] = []
     for src_d in (
         data.get("params") if isinstance(data.get("params"), dict) else {},
@@ -466,7 +536,7 @@ def _load_enabled_keywords_for_negative_guard(
                     continue
                 camp = str(row.get("campaign") or "").strip()
                 mt = str(row.get("match") or row.get("match_type") or "").strip().lower()
-                txt = v2p.strip_invisible_unicode(row.get("text") or row.get("keyword") or "").strip()
+                txt = _strip_invis(row.get("text") or row.get("keyword") or "").strip()
                 if not camp or not txt:
                     continue
                 by_camp.setdefault(camp.lower(), []).append((mt, txt))
@@ -522,29 +592,59 @@ def validate_goal_card_00(report_path: Path, non_fenced_text: str) -> list[dict[
     return issues
 
 
+def _extract_json_list(path: Path) -> list[dict[str, Any]]:
+    try:
+        raw_obj = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except Exception:
+        return []
+    if isinstance(raw_obj, list):
+        return [r for r in raw_obj if isinstance(r, dict)]
+    if isinstance(raw_obj, dict):
+        data = raw_obj.get("data")
+        if isinstance(data, dict) and isinstance(data.get("list"), list):
+            return [r for r in data["list"] if isinstance(r, dict)]
+        if isinstance(raw_obj.get("list"), list):
+            return [r for r in raw_obj["list"] if isinstance(r, dict)]
+    return []
+
+
 def _load_pure_indirect_halo_terms(
     analysis_dir: Path | None,
     keywords_tsv: Path | None = None,
 ) -> dict[str, str]:
-    """Return {entity_low: evidence_str} for search terms proven to have 0 direct orders
+    """Return {entity_low: evidence_str} for search terms / SP keywords proven to have 0 direct orders
     (pure SP indirect brand halo or SB/SBV cross-SKU halo suspect) across the portfolio."""
     if analysis_dir is None or not analysis_dir.exists():
         return {}
     kw_direct_pos: set[str] = set()
+    kw_ind_by_q: dict[str, int] = {}
+    kw_halo_flag_by_q: dict[str, str] = {}
     kw_p = keywords_tsv if (keywords_tsv and keywords_tsv.exists()) else (analysis_dir / "keywords.tsv")
     if kw_p.exists():
         try:
             with kw_p.open("r", encoding="utf-8", errors="replace", newline="") as fk:
                 for row in csv.DictReader(fk, delimiter="\t"):
-                    kt = v2p.strip_invisible_unicode(row.get("keyword") or row.get("keyword_text") or row.get("text") or "").strip().lower()
+                    kt = _strip_invis(row.get("keyword") or row.get("keyword_text") or row.get("text") or "").strip().lower()
                     if not kt:
+                        continue
+                    camp_k = str(row.get("campaign") or row.get("campaign_name") or "").strip()
+                    if _is_non_sp_camp(None, camp_k):
                         continue
                     try:
                         d_ord = int(float(row.get("direct_ord") or row.get("direct_orders") or 0))
                     except Exception:
                         d_ord = 0
+                    try:
+                        i_ord = int(float(row.get("indirect_ord") or row.get("indirect_orders") or 0))
+                    except Exception:
+                        i_ord = 0
                     if d_ord >= 1:
                         kw_direct_pos.add(kt)
+                    if i_ord >= 1:
+                        kw_ind_by_q[kt] = kw_ind_by_q.get(kt, 0) + i_ord
+                    kflag = str(row.get("attribution_flag") or "").strip().upper()
+                    if kflag in ("PURE_INDIRECT_SP_HALO", "SB_CROSS_SKU_HALO_SUSPECT"):
+                        kw_halo_flag_by_q[kt] = kflag
         except Exception:
             pass
 
@@ -561,7 +661,7 @@ def _load_pure_indirect_halo_terms(
                 if {"direct_ord", "indirect_ord", "attribution_flag"}.issubset(fnames):
                     loaded_from_tsv = True
                     for row in reader:
-                        q = v2p.strip_invisible_unicode(row.get("query") or "").strip().lower()
+                        q = _strip_invis(row.get("query") or "").strip().lower()
                         if not q:
                             continue
                         try:
@@ -581,43 +681,213 @@ def _load_pure_indirect_halo_terms(
     if not loaded_from_tsv:
         raw_st = analysis_dir.parent / "search_terms.json"
         if raw_st.exists():
-            try:
-                raw_obj = json.loads(raw_st.read_text(encoding="utf-8", errors="replace"))
-                rows = raw_obj if isinstance(raw_obj, list) else (
-                    (raw_obj.get("data") or {}).get("list") if isinstance(raw_obj, dict) and isinstance(raw_obj.get("data"), dict)
-                    else (raw_obj.get("list") if isinstance(raw_obj, dict) else [])
-                ) or []
-                for r in rows:
-                    if not isinstance(r, dict):
-                        continue
-                    q = v2p.strip_invisible_unicode(r.get("query") or "").strip().lower()
-                    if not q:
-                        continue
-                    st_t = str(r.get("sponsored_type") or "").strip().lower()
-                    if st_t in ("sb", "sbv", "hsa", "sd"):
-                        continue
-                    try:
-                        d_o = int(float(r.get("direct_orders") or 0))
-                        i_o = int(float(r.get("indirect_orders") or 0))
-                    except Exception:
-                        d_o, i_o = 0, 0
-                    sp_dir_by_q[q] = sp_dir_by_q.get(q, 0) + d_o
-                    sp_ind_by_q[q] = sp_ind_by_q.get(q, 0) + i_o
-            except Exception:
-                pass
+            for r in _extract_json_list(raw_st):
+                q = _strip_invis(r.get("query") or "").strip().lower()
+                if not q:
+                    continue
+                st_t = str(r.get("sponsored_type") or "").strip().lower()
+                if st_t in ("sb", "sbv", "hsa", "sd"):
+                    continue
+                try:
+                    d_o = int(float(r.get("direct_orders") or 0))
+                    i_o = int(float(r.get("indirect_orders") or 0))
+                except Exception:
+                    d_o, i_o = 0, 0
+                sp_dir_by_q[q] = sp_dir_by_q.get(q, 0) + d_o
+                sp_ind_by_q[q] = sp_ind_by_q.get(q, 0) + i_o
 
     blocked: dict[str, str] = {}
-    all_qs = set(sp_dir_by_q.keys()) | set(sp_ind_by_q.keys()) | set(halo_flag_by_q.keys())
+    all_qs = set(sp_dir_by_q.keys()) | set(sp_ind_by_q.keys()) | set(halo_flag_by_q.keys()) | set(kw_ind_by_q.keys()) | set(kw_halo_flag_by_q.keys())
     for q in all_qs:
         if q in kw_direct_pos or sp_dir_by_q.get(q, 0) >= 1:
             continue
-        ind_o = sp_ind_by_q.get(q, 0)
-        af = halo_flag_by_q.get(q, "")
+        ind_o = sp_ind_by_q.get(q, 0) or kw_ind_by_q.get(q, 0)
+        af = halo_flag_by_q.get(q, "") or kw_halo_flag_by_q.get(q, "")
         if ind_o >= 1:
             blocked[q] = f"SP direct_orders=0 / indirect_orders={ind_o}（100%纯间接品牌光环单）"
         elif af == "SB_CROSS_SKU_HALO_SUSPECT":
             blocked[q] = "SB/SBV跨品光环疑似（本品0直接单且客单价/SP交叉核验异常）"
     return blocked
+
+
+def _load_cross_type_sbv_harvest_context(
+    analysis_dir: Path | None,
+    keywords_tsv: Path | None = None,
+) -> dict[str, Any]:
+    """Item #8①: Load SP vs non-SP (SB/SBV/SD) query conversion evidence and active SP discovery status
+    for the `BULK_CROSS_TYPE_SBV_HARVEST` hard gate. Gracefully returns empty evidence when files are absent."""
+    ctx: dict[str, Any] = {
+        "camp_meta": {},
+        "has_active_sp_discovery": None,
+        "non_sp_conv_queries": {},   # q_low -> (orders_max, ad_type_label)
+        "sp_direct_conv_queries": set(),
+        "has_data_source": False,
+    }
+    if analysis_dir is None or not analysis_dir.exists():
+        return ctx
+
+    camp_meta: dict[str, dict[str, Any]] = {}
+    enabled_sp_camps: list[tuple[str, dict[str, Any]]] = []
+    campaigns_tsv = analysis_dir / "campaigns.tsv"
+    if campaigns_tsv.exists():
+        try:
+            with campaigns_tsv.open("r", encoding="utf-8", errors="replace", newline="") as fc:
+                for row in csv.DictReader(fc, delimiter="\t"):
+                    cn = str(row.get("name") or row.get("campaign_name") or row.get("campaign") or "").strip()
+                    if not cn or cn.lower() in ("none", "total", "汇总", "合计"):
+                        continue
+                    meta = {
+                        "name": cn,
+                        "state": str(row.get("state") or "").strip().lower(),
+                        "targeting": str(row.get("type") or row.get("targeting") or row.get("targeting_type") or "").strip().lower(),
+                        "sponsored_type": str(row.get("sponsored") or row.get("sponsored_type") or row.get("ad_type") or "").strip().lower(),
+                    }
+                    camp_meta[cn.lower()] = meta
+                    if meta["state"] == "enabled" and not _is_non_sp_camp(meta, cn):
+                        enabled_sp_camps.append((cn, meta))
+        except Exception:
+            pass
+    ctx["camp_meta"] = camp_meta
+
+    # Scan keywords.tsv for SP direct conversions AND enabled broad/phrase SP discovery campaigns
+    sp_disc_camps_from_kws: set[str] = set()
+    kw_p = keywords_tsv if (keywords_tsv and keywords_tsv.exists()) else (analysis_dir / "keywords.tsv")
+    if kw_p.exists():
+        try:
+            with kw_p.open("r", encoding="utf-8", errors="replace", newline="") as fk:
+                reader = csv.DictReader(fk, delimiter="\t")
+                fnames = set(reader.fieldnames or [])
+                has_kw_split_cols = bool({"direct_ord", "direct_orders"} & fnames)
+                for row in reader:
+                    camp_k = str(row.get("campaign") or row.get("campaign_name") or "").strip()
+                    c_low = camp_k.lower()
+                    if _is_non_sp_camp(camp_meta.get(c_low), camp_k):
+                        continue
+                    st_k = str(row.get("state") or "").strip().lower()
+                    mt_k = str(row.get("match") or row.get("match_type") or "").strip().lower()
+                    if st_k == "enabled" and mt_k in ("broad", "phrase"):
+                        sp_disc_camps_from_kws.add(c_low)
+                    kt = _strip_invis(row.get("keyword") or row.get("keyword_text") or row.get("text") or "").strip().lower()
+                    if not kt:
+                        continue
+                    try:
+                        d_ord = int(float(row.get("direct_ord") or row.get("direct_orders") or 0))
+                    except Exception:
+                        d_ord = 0
+                    try:
+                        tot_ord = int(float(row.get("ord") or row.get("orders") or 0))
+                    except Exception:
+                        tot_ord = 0
+                    if d_ord >= 1 or (not has_kw_split_cols and tot_ord >= 1):
+                        ctx["sp_direct_conv_queries"].add(kt)
+        except Exception:
+            pass
+
+    if enabled_sp_camps:
+        has_disc = False
+        for cn, meta in enabled_sp_camps:
+            c_low = cn.lower()
+            if (
+                meta.get("targeting") == "auto"
+                or c_low in sp_disc_camps_from_kws
+                or any(tok in c_low or tok in cn for tok in ("auto", "自动", "broad", "广泛", "phrase", "词组", "discovery", "探索", "捡漏"))
+            ):
+                has_disc = True
+                break
+        ctx["has_active_sp_discovery"] = has_disc
+
+    # Scan raw search_terms*.json (parent raw bundle dir and analysis_dir)
+    st_json_paths: list[Path] = []
+    seen_resolved: set[Path] = set()
+    for base_d in (analysis_dir.parent, analysis_dir):
+        if not base_d or not base_d.exists():
+            continue
+        try:
+            for p in sorted(base_d.glob("search_terms*.json")):
+                rp = p.resolve()
+                if rp not in seen_resolved and p.is_file():
+                    seen_resolved.add(rp)
+                    st_json_paths.append(p)
+        except Exception:
+            pass
+
+    non_sp_conv: dict[str, tuple[int, str]] = {}
+    if st_json_paths:
+        ctx["has_data_source"] = True
+        for jp in st_json_paths:
+            for r in _extract_json_list(jp):
+                q = _strip_invis(r.get("query") or r.get("search_term") or "").strip().lower()
+                if not q:
+                    continue
+                cn_r = str(r.get("campaign_name") or r.get("campaign") or "").strip()
+                st_t = str(r.get("sponsored_type") or r.get("ad_type") or r.get("campaign_type") or "").strip().lower()
+                meta_r = camp_meta.get(cn_r.lower()) or {"sponsored_type": st_t, "name": cn_r}
+                row_non_sp = st_t in ("sb", "sbv", "hsa", "sd", "sponsored_brands", "sponsored_display") or _is_non_sp_camp(meta_r, cn_r)
+                try:
+                    tot_o = int(float(r.get("orders") or r.get("ord") or r.get("purchases") or 0))
+                except Exception:
+                    tot_o = 0
+                has_split = (r.get("direct_orders") is not None or r.get("indirect_orders") is not None)
+                try:
+                    dir_o = int(float(r.get("direct_orders") or 0))
+                    ind_o = int(float(r.get("indirect_orders") or 0))
+                except Exception:
+                    dir_o, ind_o = 0, 0
+                if row_non_sp:
+                    if tot_o > 0:
+                        lbl = (st_t.upper() if st_t in ("sb", "sbv", "sd", "hsa") else "SB/SBV")
+                        prev_o, prev_l = non_sp_conv.get(q, (0, lbl))
+                        if tot_o >= prev_o:
+                            non_sp_conv[q] = (tot_o, lbl)
+                else:
+                    if (has_split or (dir_o + ind_o) > 0):
+                        if dir_o > 0:
+                            ctx["sp_direct_conv_queries"].add(q)
+                    elif tot_o > 0:
+                        ctx["sp_direct_conv_queries"].add(q)
+
+    # Supplement from search_terms.tsv when available (especially if raw search_terms*.json absent)
+    st_tsv = analysis_dir / "search_terms.tsv"
+    if st_tsv.exists():
+        try:
+            with st_tsv.open("r", encoding="utf-8", errors="replace", newline="") as fs:
+                reader = csv.DictReader(fs, delimiter="\t")
+                fnames = set(reader.fieldnames or [])
+                has_tsv_split = bool({"direct_ord", "direct_orders"} & fnames)
+                for row in reader:
+                    q = _strip_invis(row.get("query") or "").strip().lower()
+                    if not q:
+                        continue
+                    cn_r = str(row.get("campaign") or row.get("campaign_name") or "").strip()
+                    meta_r = camp_meta.get(cn_r.lower())
+                    row_non_sp = _is_non_sp_camp(meta_r, cn_r)
+                    try:
+                        tot_o = int(float(row.get("ord") or row.get("orders") or 0))
+                    except Exception:
+                        tot_o = 0
+                    try:
+                        dir_o = int(float(row.get("direct_ord") or row.get("direct_orders") or 0))
+                        ind_o = int(float(row.get("indirect_ord") or row.get("indirect_orders") or 0))
+                    except Exception:
+                        dir_o, ind_o = 0, 0
+                    if row_non_sp:
+                        if tot_o > 0:
+                            ctx["has_data_source"] = True
+                            st_lbl = str((meta_r or {}).get("sponsored_type") or "").upper() or "SB/SBV"
+                            prev_o, _ = non_sp_conv.get(q, (0, st_lbl))
+                            if tot_o >= prev_o:
+                                non_sp_conv[q] = (tot_o, st_lbl)
+                    else:
+                        if has_tsv_split and (dir_o + ind_o) > 0:
+                            if dir_o > 0:
+                                ctx["sp_direct_conv_queries"].add(q)
+                        elif tot_o > 0 and (not has_tsv_split or dir_o > 0):
+                            ctx["sp_direct_conv_queries"].add(q)
+        except Exception:
+            pass
+
+    ctx["non_sp_conv_queries"] = non_sp_conv
+    return ctx
 
 
 def validate_bulk_tsv(
@@ -650,6 +920,7 @@ def validate_bulk_tsv(
     custom_restricted_re = _load_custom_restricted_re(rules_path)
     enabled_kws_by_camp, enabled_non_exact_kws = _load_enabled_keywords_for_negative_guard(keywords_tsv)
     pure_indirect_halo_map = {} if legacy_v1 else _load_pure_indirect_halo_terms(analysis_dir, keywords_tsv=keywords_tsv)
+    sbv_harvest_ctx = {} if legacy_v1 else _load_cross_type_sbv_harvest_context(analysis_dir, keywords_tsv=keywords_tsv)
     seen_exact_action_keys: dict[tuple[str, str, str, str], int] = {}
     seen_entity_keys: dict[tuple[str, str, str], tuple[int, str]] = {}
     camp_levers: dict[str, dict[str, tuple[int, str]]] = {}
@@ -792,7 +1063,7 @@ def validate_bulk_tsv(
 
         # BUGFIX-1 Hard Quality Gate: Negative_Exact / Negative_Phrase MUST NOT self-block an active enabled keyword
         # in the same campaign via Amazon singular/plural/punctuation close-variant equivalence!
-        if action_type == "Negative_Exact" and enabled_kws_by_camp:
+        if action_type == "Negative_Exact" and enabled_kws_by_camp and v2p is not None:
             same_camp_kws = enabled_kws_by_camp.get(norm_camp, [])
             for kw_mt, kw_txt in same_camp_kws:
                 if v2p.is_exact_close_variant_collision(target_entity, kw_txt):
@@ -806,7 +1077,7 @@ def validate_bulk_tsv(
                         )
                     )
                     break
-        elif action_type == "Negative_Phrase" and (enabled_non_exact_kws or enabled_kws_by_camp):
+        elif action_type == "Negative_Phrase" and (enabled_non_exact_kws or enabled_kws_by_camp) and v2p is not None:
             is_prohib_np = bool(PROHIBITED_TERMS_RE.search(target_entity) or (custom_restricted_re and custom_restricted_re.search(target_entity)))
             if not is_prohib_np:
                 if norm_camp == "all_non_exact":
@@ -836,19 +1107,70 @@ def validate_bulk_tsv(
                             )
                             break
 
-        # Pure-indirect brand-halo / SBV cross-SKU harvest guard (v2.2.7)
-        if pure_indirect_halo_map and action_type in ("Harvest_To_Exact", "Converge_Harvest_To_Exact", "Harvest_ASIN", "Unpause_Keyword"):
-            halo_ev = pure_indirect_halo_map.get(v2p.strip_invisible_unicode(norm_ent).strip())
+        # Pure-indirect brand-halo / SBV cross-SKU guard (v2.2.7 + v2.2.8 weight-boost & Probe_Conflict_To_Exact extension)
+        if pure_indirect_halo_map and action_type in INDIRECT_HALO_BLOCKED_ACTIONS:
+            halo_ev = pure_indirect_halo_map.get(_strip_invis(norm_ent).strip())
             if halo_ev:
+                verb_desc = (
+                    "提高竞价或顶展加权"
+                    if action_type in INDIRECT_HALO_WEIGHT_BOOST_ACTIONS
+                    else "收割、冲突观察或复活进精准仓"
+                )
                 violations.append(
                     make_violation(
                         bulk_path,
                         idx,
                         "BULK_HARVEST_PURE_INDIRECT_HALO",
-                        f"严禁将纯间接品牌光环/跨品疑似词 '{target_entity}' 通过 {action_type} 收割或复活进精准仓 '{campaign}'（底层归因：{halo_ev}）",
+                        f"严禁对纯间接品牌光环/跨品疑似词 '{target_entity}' 执行 {action_type}（{verb_desc}，目标活动 '{campaign}'，底层归因：{halo_ev}）",
                         raw_line,
                     )
                 )
+
+        # Item #8① Hard Gate: Cross-type SB/SBV/SD -> SP Exact harvest without SP direct conversion proof
+        if (not legacy_v1) and action_type in ("Harvest_To_Exact", "Converge_Harvest_To_Exact"):
+            camp_meta_map = sbv_harvest_ctx.get("camp_meta") or {}
+            target_is_non_sp = _is_non_sp_camp(camp_meta_map.get(norm_camp), campaign)
+            if not target_is_non_sp:
+                q_norm_h = _strip_invis(norm_ent).strip()
+                non_sp_conv_map = sbv_harvest_ctx.get("non_sp_conv_queries") or {}
+                sp_dir_set = sbv_harvest_ctx.get("sp_direct_conv_queries") or set()
+                has_sp_disc = sbv_harvest_ctx.get("has_active_sp_discovery")
+                meta_blob = f"{current_value} {reason}"
+                cites_sbv_source = bool(CROSS_TYPE_SBV_SOURCE_RE.search(meta_blob))
+                cites_sp_proof = bool(CROSS_TYPE_SP_PROOF_RE.search(meta_blob))
+
+                sbv_violation_detail = ""
+                if q_norm_h in non_sp_conv_map and q_norm_h not in sp_dir_set:
+                    sbv_ord, sbv_lbl = non_sp_conv_map[q_norm_h]
+                    if has_sp_disc is True:
+                        sbv_violation_detail = (
+                            f"底层 search_terms 数据证实该词仅有 {sbv_lbl} 非SP渠道成交 ({sbv_ord}单, 14天归因) 且 SP 直接转化为 0，"
+                            "且本组合存在启用中的 SP 探索/发现活动，严禁将 SB/SBV/SD 转化直接跨类型收割进 SP 精准仓"
+                        )
+                    elif has_sp_disc is None and not cites_sp_proof:
+                        sbv_violation_detail = (
+                            f"底层 search_terms 数据证实该词仅有 {sbv_lbl} 非SP渠道成交 ({sbv_ord}单, 14天归因) 且 SP 直接转化为 0，"
+                            "且理由未提供 SP 侧直接转化交叉印证，严禁直接跨类型收割进 SP 精准仓"
+                        )
+                    elif cites_sbv_source and not cites_sp_proof:
+                        sbv_violation_detail = (
+                            f"该词仅有 {sbv_lbl} 非SP渠道成交 ({sbv_ord}单) 且 SP 直接转化为 0，理由明确源自 SB/SBV 且缺少 SP 侧直接转化交叉印证"
+                        )
+                elif q_norm_h not in sp_dir_set and cites_sbv_source and not cites_sp_proof:
+                    sbv_violation_detail = (
+                        "批量表理由明确源自 SB/SBV/SD 渠道且未提供 SP 侧直接转化交叉印证，严禁跨广告类型直接搬运至 SP 精准仓"
+                    )
+
+                if sbv_violation_detail:
+                    violations.append(
+                        make_violation(
+                            bulk_path,
+                            idx,
+                            "BULK_CROSS_TYPE_SBV_HARVEST",
+                            f"跨广告类型收割拦截：{action_type} '{target_entity}' → SP活动 '{campaign}'（{sbv_violation_detail}）",
+                            raw_line,
+                        )
+                    )
 
         # Contraband / prohibited term firewall on positive actions (default + custom rules.json restricted_terms)
         if POSITIVE_ACTION_RE.search(action_type):
@@ -985,6 +1307,21 @@ LEGACY_TEMPLATE_KEEP_RE = re.compile(
     r"(?:维持|沿用|保留|保持)(?:原|原有|现有)?分时模板|(?:维持|沿用)(?:原|原有)模板"
 )
 LEGACY_TEMPLATE_NEGATION_RE = re.compile(r"(?:严禁|禁止|不得|不要|不可|不能|切勿|勿|而非|而不是|并非|打破)")
+LEGACY_DAYPART_BOOST_RANGE_RE = re.compile(r"(?<!\d)12:00\s*[-–~至]\s*23:59(?!\d)")
+LEGACY_DAYPART_BOOST_PCT_RE = re.compile(
+    r"(?:\+15%\s*[-–~至]\s*\+?20%"
+    r"|(?:加码|提价|溢价|上调|Boost|Bid\s*Schedule)[^。；;\n]{0,20}\+?15%\s*[-–~至]\s*\+?20%"
+    r"|\+15%\s*[-–~至]\s*\+?20%[^。；;\n]{0,20}(?:加码|提价|溢价|上调|Boost|Bid\s*Schedule)"
+    r"|\bDayparting_Boost\b)",
+    re.IGNORECASE,
+)
+DAYPARTING_BOOST_EXEMPT_RE = re.compile(
+    r"(?:严禁|禁止|不得|不要|不可|不能|切勿|勿|不建议|不再|已取消|取消|已抑制|抑制|已关闭|关闭|"
+    r"已移除|移除|已废除|废除|暂停|不执行|豁免|避免|摒弃|而非|而不是|并非|旧规则|原规则|旧模板|原模板|"
+    r"历史遗留|suppressed|disabled|removed|cancelled)",
+    re.IGNORECASE,
+)
+SENTENCE_DELIM_KEEP_PIPE_RE = re.compile(r"[。；;\n]")
 
 
 def _parse_hour_window_expr(text: str) -> set[int]:
@@ -1063,6 +1400,9 @@ def _load_dayparting_analysis_truth(analysis_dir: Path | None) -> dict[str, Any]
         "actionable_bleed_hours": set(),
         "actionable_boost_hours": set(),
         "actionable_pacing_hours": set(),
+        "boost_suppressed": False,
+        "boost_suppressed_hours": set(),
+        "boost_suppressed_reasons": [],
         "gate_skipped": False,
         "is_legacy_unreconciled": False,
     }
@@ -1082,15 +1422,34 @@ def _load_dayparting_analysis_truth(analysis_dir: Path | None) -> dict[str, Any]
                     truth["is_legacy_unreconciled"] = True
                 if "skip dayparting" in rec_low:
                     truth["gate_skipped"] = True
+                is_boost_suppressed = (
+                    "boost suppressed" in rec_low
+                    or "boost_suppressed" in rec_low
+                    or "expansion frozen" in rec_low
+                    or "抑制分时加码" in rec
+                    or "暂停加码" in rec
+                )
+                if is_boost_suppressed:
+                    truth["boost_suppressed"] = True
+                    truth["boost_suppressed_hours"].update(hrs)
+                    if rec and rec not in truth["boost_suppressed_reasons"]:
+                        truth["boost_suppressed_reasons"].append(rec)
                 if cls == "BLEEDING_OFFPEAK_HOUR":
                     truth["bleed_class_hours"].update(hrs)
                     if "throttle" in rec_low and "skip" not in rec_low and "paused" not in rec_low:
                         truth["actionable_bleed_hours"].update(hrs)
                 elif cls == "PEAK_GOLDEN_HOUR":
                     truth["peak_class_hours"].update(hrs)
-                    if ("neutral hold" in rec_low or "+0%" in rec_low or "pacing" in rec_low) and "skip" not in rec_low:
+                    if is_boost_suppressed or "maintain normal baseline" in rec_low:
+                        pass
+                    elif ("neutral hold" in rec_low or "+0%" in rec_low or "pacing" in rec_low) and "skip" not in rec_low:
                         truth["actionable_pacing_hours"].update(hrs)
-                    elif ("+15%" in rec_low or "boost" in rec_low) and "skip" not in rec_low and "frozen" not in rec_low:
+                    elif (
+                        (bool(re.search(r"\+[1-9]\d*%", rec_low)) or "bid schedule" in rec_low or "boost" in rec_low)
+                        and "skip" not in rec_low
+                        and "frozen" not in rec_low
+                        and "suppressed" not in rec_low
+                    ):
                         truth["actionable_boost_hours"].update(hrs)
                 elif cls == "STEADY_TRANSITION_HOUR":
                     truth["steady_class_hours"].update(hrs)
@@ -1280,8 +1639,14 @@ def validate_dayparting_consistency(
                             )
                         )
 
-        # 3b. Scan non-fenced report lines for unverified "维持原模板" or conflicting multi-hour throttle ranges
-        if expected_bleed_hrs or all_bulk_dp_rows:
+        # 3b. Scan non-fenced report lines for unverified "维持原模板", conflicting throttle ranges,
+        # or Item #1 legacy 12:00-23:59 (+15%~+20%) boost directive when boost is suppressed
+        check_suppressed_boost = bool(
+            dp_truth
+            and not dp_truth["actionable_boost_hours"]
+            and dp_truth["boost_suppressed"]
+        )
+        if expected_bleed_hrs or all_bulk_dp_rows or check_suppressed_boost:
             rep_lines = report_path.read_text(encoding="utf-8", errors="replace").splitlines()
             in_fence = False
             fence_char = ""
@@ -1302,6 +1667,27 @@ def validate_dayparting_consistency(
                     continue
                 if in_fence:
                     continue
+
+                # Item #1: Block hardcoded legacy 12:00-23:59 (+15%~+20%) active boost when dayparting_analysis suppresses boost
+                if check_suppressed_boost and LEGACY_DAYPART_BOOST_RANGE_RE.search(raw_r):
+                    for seg in SENTENCE_DELIM_KEEP_PIPE_RE.split(raw_r):
+                        if not LEGACY_DAYPART_BOOST_RANGE_RE.search(seg):
+                            continue
+                        if not LEGACY_DAYPART_BOOST_PCT_RE.search(seg):
+                            continue
+                        if DAYPARTING_BOOST_EXEMPT_RE.search(seg):
+                            continue
+                        violations.append(
+                            make_violation(
+                                report_path,
+                                idx_r,
+                                "REPORT_DAYPARTING_BOOST_CONFLICT",
+                                "dayparting_analysis.tsv 已抑制分时加码（0 个活跃 Dayparting_Boost 窗口，boost suppressed），"
+                                "但报告正文仍硬性指示 12:00-23:59 (+15%~+20%) 活跃分时加码，表格与正文红线互相冲突",
+                                raw_r,
+                            )
+                        )
+                        break
 
                 # Block uncritical "维持原模板 / 沿用原分时模板" when active dayparting throttle exists
                 if expected_bleed_hrs and LEGACY_TEMPLATE_KEEP_RE.search(raw_r) and not LEGACY_TEMPLATE_NEGATION_RE.search(raw_r):

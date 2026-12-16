@@ -21,7 +21,11 @@
 然后列两张表（适用于任何品类与商品）：
 
 - **IS**：应该花钱并追求 TOS 的 query 家族（本品的核心形态、主功能、目标人群与真实兼容的跨界副功能）
-- **IS NOT**：确凿物理硬冲突或平台违禁词（错品类、不兼容型号、做不到的功能、违禁词）——0 单零冷静期立即否定/暂停；即便偶发出单亦严禁加码、收割或复活，核验确非本品兼容副功能后坚决清理（平台违禁词零豁免无视出单强制暂停；本品真实胜任且稳定盈利的跨界多用途副功能词归入 `MULTI_PURPOSE_PROVEN_HERO` 豁免保护）
+- **IS NOT（三级合规与物理冲突分级防火墙，`v2.2.8`）**：
+  - **Level 0 违禁词（`LEVEL_0_POLICY`，零豁免）**：内置 `v2_policy.DEFAULT_RESTRICTED_TERMS` + `rules.json["restricted_terms"]`，无论出单多少一律零冷静期强制暂停/否定，正向动作恒为 `0`；
+  - **Level 1 跨品类硬异物（`LEVEL_1_HARD_DOMAIN`）**：`GLOBAL_HARD_DOMAIN_CONFLICT_PATS` 或显式标 `hard_negate` 的异类词（如工业角磨机、宠物指甲磨、奶泡器下的同店豆浆机 `nut milk maker`），默认 `strict_domain_conflict_negate=true` 零冷静期否定；
+  - **Level 1 属性物理冲突（`LEVEL_1_ATTR_CONFLICT`）**：材质/规格/形态属性冲突（如 `manual`/`burr`/`plastic free`），默认 `physical_conflict_mode="exact_probe_first"`（可切 `"strict_negate"`）——来自自动/广泛/词组等探索仓且未达证伪门槛（`conflict_probe_min_clicks=3` 起）时，先通过 **`Probe_Conflict_To_Exact`** 隔离移入精准观察测试（避免市场包容度高于主观判断而一刀切误杀）；在精准仓内累积达 `conflict_fail_clicks`（默认 `12`）或 `conflict_fail_spend`（默认 `max($10, 1.2×TCPA)`）0 单，或直接 `direct_acos > 1.8×目标` 时再闭环暂停/否定；
+  - **Level 2 跨界英雄词（`MULTI_PURPOSE_PROVEN_HERO`）**：非违禁且本品真实胜任、直接转化达标（`direct_orders ≥ 2` 或平滑 `CVR_adj ≥ 5%` 且 `spend ≥ 1×TCPA`、直接 ACOS 达标）的跨界多用途副功能词，代码级豁免正则暂停/否定并迁入独立精准仓放大。
 
 **多品类示例参考**：
 - **3C数码配件（如 iPhone 16 磁吸手机壳）**：IS = magnetic case for iphone 16 / slim clear case；IS NOT = iphone 15 / wallet case / screen protector / otterbox。
@@ -38,7 +42,7 @@
 | 品牌 | 单独品牌仓，允许较高 TOS |
 | 功能卖点（静音、大容量、定时） | 出精准，中等 TOS |
 | 相邻能转（标题覆盖但不是小类主粮） | 保留低预算，不扩、不冲 TOS |
-| 错品 / 本品做不到 | 0单零冷静期否定/暂停；偶发出单严禁加码/收割/复活，核验非跨界副功能后清理；平台违禁词无视出单零豁免强停 |
+| 错品 / 本品做不到 | `LEVEL_0_POLICY` 零豁免强停；`LEVEL_1_HARD_DOMAIN` 默认零冷静期否定；`LEVEL_1_ATTR_CONFLICT` 探索仓默认先 `Probe_Conflict_To_Exact` 精准观察，精准仓达证伪门槛再闭环暂停/否定；达标跨界词归 `MULTI_PURPOSE_PROVEN_HERO` 豁免 |
 | 竞品品牌词 | 默认否；个别高转化再单独评估 |
 | ASIN 对比 | 只留价格或功能能赢的竞品页 |
 
@@ -95,17 +99,17 @@
 
 **位置溢价一致性：** 手册里先写总表。后文每个活动的 TOS/PP/ROS「改成」必须与总表同一行完全相同。不允许总表写 80/30/50、详情里又写 120/60/80。
 
-## 4. 活动角色
+## 4. 活动角色（SP 精准仓权威结构定义，`v2.2.8`）
 
-先给每个活动定性，再改：
+**权威结构判定规则（`v2_policy.classify_sp_exact_campaign` / `build_exact_campaign_index`）**：严禁仅凭活动名含 `exact`/`精准` 决定活动角色！统一按真实投放结构判定：① 硬排除非 SP（SB/SBV/SD）、自动仓（`targeting=="auto"`）与纯商品/类目投放仓；② 当启用关键词数 `enabled_kw_count > 0` 时，**严格以 `enabled_exact_count / enabled_kw_count >= 0.80`（`exact_campaign_min_ratio`）为唯一裁决**；③ 仅当 `enabled_kw_count == 0` 时，依次回退暂停词 `≥80%` 精准或无冲突关键词的空新建精准仓名称匹配。先定真实角色，再改参数：
 
-| 角色 | 典型名字 | TOS | 预算 |
+| 角色 | 判定口径 / 典型形态 | TOS | 预算 |
 |---|---|---|---|
-| 核心精准 | 大词 exact 单活动 | 中高，但靠抬基础竞价不靠 250%+ | 保证花得动 |
-| 品牌精准 | 品牌词 | 可偏高 | 中 |
-| 功能精准 | 卖点 exact | 中 | 中 |
-| 收割 exact | “出单词” | 40–70% | 中，稳定赢家要迁走 |
-| 发现广泛 | 手动广泛 | 20–40% | 中，精准仓稳态出单后再二阶段否定防抢量 |
+| 核心精准（专属仓） | SP `≥80%` 启用 EXACT 且 `1~3` 个启用词（不靠名字跳过结构） | 中高，靠抬基础竞价不靠 250%+ | 保证花得动 |
+| 品牌精准 | 品牌词精准结构 | 可偏高 | 中 |
+| 功能精准 | 卖点 exact 精准结构 | 中 | 中 |
+| 收割精准主仓 | 通用 SP `≥80%` EXACT 仓（避开 OOB 仓与单核心词狙击仓） | 40–70% | 受容量/预算点击闸门校验（`5` 点击/词/天） |
+| 发现广泛 | 手动广泛/词组（`<80%` EXACT） | 20–40% | 中，精准仓稳态出单后再二阶段否定防抢量 |
 | 自动紧密 | close match | 10–30% | 小，压 TOS 时同步防 PP 泄洪 |
 | 自动宽泛/拣漏/同类 | loose / substitutes | 0 单或错品就暂停 | 0 |
 | SBV | 视频 | 轻量，不当销量引擎 | 常远小于日预算，该降 |
@@ -123,7 +127,7 @@
 - **加基础竞价**：核心 IS、ACOS 低于目标、TOS 份额很低、日预算没花满
 - **降基础竞价 / 降 TOS**：ACOS 高于目标但仍是 IS
 - **暂停关键词**：词本身相关，但 30 天花费高、点击 ≥25、0 单 → 先暂停 7 天，不立刻否定
-- **否定**：确凿物理硬冲突 `IS NOT` 与违禁词执行**零冷静期立即否定/暂停**（不必死等 20 次点击）；对模糊/边缘非核心弱相关词采用大样本置信门槛（30 天/14 天点击 `≥ max(25, max(15, ⌈3 / CVR_base⌉))` 或花费 `≥ max($20, 2.0 × TCPA)` 且 0 单否定——固定 `25` 点击与 `$20` 仅作为严格下限保护，按 `TCPA` / `CVR_base` 动态缩放，见 §3.3 & §40；未达阈值时先降价/暂停观察）；强相关核心功能词严禁盲目否定
+- **否定与防误否红线（`v2.2.8`）**：`LEVEL_0_POLICY` 违禁词与 `LEVEL_1_HARD_DOMAIN` 错品类异物执行**零冷静期立即否定/暂停**；`LEVEL_1_ATTR_CONFLICT` 属性硬冲突在探索仓默认先 `Probe_Conflict_To_Exact` 移入精准观察（精准仓达 `conflict_fail_clicks=12` / `conflict_fail_spend=max($10, 1.2×TCPA)` 0 单或 `direct_acos > 1.8×目标` 后闭环否定）；对模糊/边缘弱相关词采用动态缩放失败测试门槛（`clicks ≥ max(25, max(15, ⌈3 / CVR_base⌉))` 或 `spend ≥ max($20, 2.0 × TCPA)` 0 单）；**强相关核心功能词（含跳过收割的 `OR ≤ 25` 核心词）严禁因绕过小样本保护而早产否定**，已有活跃精准承接词不滑落进 Branch C-else 否定，`Lower_Bid` 绝不自动升级为 `Negative_Exact`。
 - **ASIN 暂停**：CVR 明显低于搜索广告，且竞品评分数/价格碾压
 - **ASIN 保留**：同形态、我们更便宜或功能差异看得见、CVR 接近搜索水平
 
@@ -166,7 +170,7 @@
 **第 1 天（竞价与迁词）**：未改位置溢价的活动按柔性保本阶梯微调基础竞价（同步更新领星分时基准值 `timing_base_value`）；把收割仓稳定赢家按科学倒推竞价迁入对应精准仓（**第 1 阶段源仓保留 3-5 天软过渡期，暂不立即否定，待精准仓稳定出单后再执行第 2 阶段源仓精准否定**）。
 
 **第 2-3 天（AI 熔断扫描与探底回踩）**：
-- **失血熔断检查（TCPA 缩放 + 归因滞后防护）**：扫描是否有活动出现日预算半天秒空且无转化、7d 花费 `≥ max($15, 2.5×TCPA)` 0 单、极端 3d 花费 `≥ max($15, 3.0×TCPA)` 0 单、7d 有单花费 `≥ max($25, 2.0×TCPA)` 且 ACOS 超目标 2 倍、或实际 CPC 异常暴涨 `≥+40%`（排除良性分时稳态）。若触发，**立即打破观察期，按统一步长上限紧急限价/下调高耗溢价（单期有效降幅 `≤ 30%`）或柔性降基础竞价 `-20%` 止血**！
+- **失血熔断检查（`v2.2.8` TCPA 缩放 + 2d 归因缓冲防护）**：扫描是否有活动/实体出现日预算半天秒空且无转化、7d 花费 `≥ max($12, 1.8×TCPA)` 0 单、极端 3d 花费 `≥ max($12, 2.0×TCPA)` 0 单、7d 有单花费 `≥ max($15, 1.5×TCPA)` 且 `ACOS ≥ 1.6×目标`、低 CPC 高点击 0 单、提价误调失血（调后 `≥ 3d` 0 单或超标）、或实际 CPC 异常暴涨 `≥+30%`（排除良性分时稳态，调后 `< 2d` 保留归因缓冲仅极端超额穿透）。若触发，**立即打破分级冷却，按统一步长上限紧急限价/下调高耗溢价（单期有效降幅 `≤ 30%`）或柔性降基础竞价 `-20%` 止血（锁定活动启用 `CIRCUIT_BREAKER_BLEED` 兜底降溢价/切策略，绝不静默跳过）**！
 - **休克断流检查**：在依次排除 **FBA 断货/低库存、主动暂停/否定、西柚首屏黄金位（`SP #1~#3`）、秒杀/大促后冷却与全类目季节性回落**五类假休克后，若确诊真休克（近 3 天日均曝光较 30 天基线跌 `≥70%` 且近 3 天 0 单），**绝不可死等 7 天，亦严禁机械 `+10%~+15%` 弱探底**，立即按科学倒推公式 `Probe Bid = max(Bid Floor, Current Bid × 1.15, round(Baseline CPC / (1 + Current TOS/100), 2))`（受安全天花板 `≤ max($2.50, Baseline CPC × 1.8)` 约束）一击拉回有效展示池，保护自然销售速度（Sales Velocity）与小类 BSR。
 
 **第 7 天（全域稳态验收与死活动裁决）**：
@@ -191,23 +195,23 @@
   - `当前 基础竞价` vs `上次 基础竞价`
   - `当前 状态` vs `上次 状态`
 
-### 10.3 告别“死等 7 天”：AI 动态理想出入判别与三级熔断机制
-系统设定 **3 - 7 天为基准观察期**，但**绝对不是死规则**。每次分析时，AI 模型自动将「调整后实际运行轨迹」与「预期理想基准」进行多维差分对标：
+### 10.3 告别“死等 7 天”：按杠杆分级冷却与 4+2 通道即时熔断（`v2.2.8`）
+系统实行**按杠杆分级冷却**（`cooldown_days` 默认 **`5` 天**，严格 `<` 区间 `0 <= days_since_exec < cooldown_days` 消除多锁 1 天 bug）：**日预算 `budget = 3` 天（且 `is_campaign_wide_cooldown_field("budget") == False`，不再锁死整组活动）、基础竞价 `bid = 4` 天（仅锁单实体三元组）、位置溢价/竞价策略 `placement/strategy = 5` 天**，并保留 **`min_attribution_hold_days = 2` 天** 最短归因滞后缓冲。每次分析时，模型统一通过 `live_snap`（同时覆盖关键词与 ASIN/自动投放目标）将「调整后实际轨迹」与「预期基准」差分对标：
 
 #### 10.3.1 基准观察期防的是什么？（何时必须管住手）
-- **防 24-48 小时归因滞后**：买家加购考虑与系统订单回补需要时间，前一天的数据往往在后两天回补单量；
+- **防 24-48 小时归因滞后（`min_attribution_hold_days = 2`）**：前 1~2 天订单回补未完成，严禁仅凭 1~2 天 0 单轻判失败；
 - **防小样本泊松分布噪音**：单日 5-10 次点击 0 单属于纯统计学波动（$P > 35\%$），不可轻判死刑；
 - **给算法拍卖稳态时间**：竞价变动后，系统底层胜出率计算需要 48-72 小时收敛。
 - **【正常公差动作】**：指标在正常波动公差内，标记为 `[NORMAL_OBSERVATION]` 保持锁定，严禁日常手痒频繁微调。
 
 #### 10.3.2 为什么必须具备即时熔断？（何时绝不可死等）
-若调整后出现剧烈的“理想出入”，死等 7 天会导致预算被掏空或 Listing 自然权重发生毁灭性猝死。AI 模型一旦检测到以下异常指纹，**强制穿透冷静期锁定，即刻输出紧急纠偏动作**：
+若调整后出现剧烈失血或断流，死等观察期会掏空预算或击穿自然权重。一旦满 `min_attribution_hold_days`（极端 3d 暴冲与 P0 毒词可穿透）并命中以下任一指纹，**强制穿透冷却锁并激活止血兜底（锁定活动触发 `CIRCUIT_BREAKER_BLEED` 时不再静默跳过，依次执行切仅降低 / 阶梯降溢价 / 默认竞价微降或放行词级止血，预算再分配亦放行 `Lower_Budget`）**：
 
-| 熔断类型 | 触发指纹（理想出入特征） | 底层病因 | AI 紧急纠偏决策与动作 |
+| 熔断类型 | 触发指纹（4+2 通道理想出入特征） | 底层病因 | AI 紧急纠偏决策与动作 |
 |---|---|---|---|
-| **1. 失血暴冲熔断 (`CIRCUIT_BREAKER_BLEED`)** | ① 调整后日预算半天秒空且无转化；<br>② 实体级实际 CPC 异常暴涨 `≥+40%` 且投产超标（排除良性分时稳态）；<br>③ 7d 花费 `≥ max($15, 2.5×TCPA)` 0 单、极端 3d 花费 `≥ max($15, 3.0×TCPA)` 0 单、或 7d 花费 `≥ max($25, 2.0×TCPA)` 且 ACOS `≥ 2×目标`。 | 竞价与 TOS 溢价叠加失算，或宽泛匹配误踩超级大词（Top 1K）或发生商品页/站外泄洪。 | **立即打破观察期！**<br>在 `bulk_adjustments.tsv` 输出 `Emergency_Placement_Throttle`（遵守单期有效降幅 `≤ 30%` 步长并附 `planned_path`）或按重度流血柔性档下调基础竞价 `-20%`（严守底价地板），关闭失血阀门。 |
-| **2. 休克断流熔断 (`CIRCUIT_BREAKER_SHOCK`)** | 经排除断货/低库存、主动暂停/否定、西柚 `SP #1~#3` 首屏冷却、秒杀/大促后冷却与全类目回落后：<br>① 近 3 天日均曝光较 30 天基线暴跌 `≥70%`（基线 `≥30~50`）且近 3 天 0 单；<br>② 核心主粮词销售速度停摆、自然排位承压。 | 基础竞价或有效顶展价跌穿当前类目拍卖门槛，广告彻底休克。 | **绝不可死等 7 天，亦严禁机械弱探底！**<br>隔离 `entity_field` 后按倒推公式 `Probe Bid = max(Bid Floor, Current Bid×1.15, round(Baseline CPC/(1+TOS%), 2))`（上限 `max($2.50, Baseline CPC×1.8)`）输出 `Probe_Bid_Recovery` 拉回展示池。 |
-| **3. 毒性错品泄漏熔断 (`CIRCUIT_BREAKER_TOXIC`)** | 报表中迅速涌入确凿的 IS NOT 物理冲突词或出血词根。 | 匹配方式或竞价变动放开了不相关流量。 | **否定操作零冷静期 (Zero-Cooldown Rule)！**<br>无需任何观察期，抓到毒词立即精准否定（Negative Exact）或词组否定（Negative Phrase）。 |
+| **1. 失血暴冲熔断 (`CIRCUIT_BREAKER_BLEED`)** | ① **7d 0 单失血**：`spend_7d ≥ max($12, 1.8×TCPA)` 且 0 单；<br>② **3d 极端 0 单**：`spend_3d ≥ max($12, 2.0×TCPA)` 且 `ord_3d == 0`（不再被 `ord_7d>0` 阻断）；<br>③ **7d 有单严重超标**：`acos_7d ≥ 1.6×目标` 且 `spend_7d ≥ max($15, 1.5×TCPA)`；<br>④ **CPC 暴冲**：实体 `ΔCPC ≥ +30%` 且超标（含台账 `【调后失血暴冲】`）或半天 OOB 0 单；<br>⑤ **低 CPC 高点击 0 单**：`clk_7d ≥ max(15, 0.7×fail_clicks)` 且 0 单、`spend_7d ≥ max($8, 1.0×TCPA)`；<br>⑥ **提价误触快停**：提价满 `≥ 3` 天仍 0 单或 ACOS `≥ 1.5×目标` 达标花费。 | 竞价与 TOS 溢价叠加失算、提价踩雷、或自动/广泛发生商品页/站外泄洪。 | **立即打破观察期！**<br>输出 `Emergency_Placement_Throttle`（单期有效降幅 `≤ 30%` 附 `planned_path`）、锁定活动兜底止血（切仅降低/降溢价/降默认竞价或放行词级重度降价 `-20%`）及预算回收 `Lower_Budget`。 |
+| **2. 休克断流熔断 (`CIRCUIT_BREAKER_SHOCK`)** | 经排除断货/低库存、主动暂停/否定、西柚 `SP #1~#3` 首屏冷却、秒杀/大促后冷却与全类目回落后：<br>① 近 3 天日均曝光较 30 天基线暴跌 `≥70%`（基线 `≥30~50`）且近 3 天 0 单；<br>② 核心主粮词销售速度停摆、自然排位承压。 | 基础竞价或有效顶展价跌穿当前类目拍卖门槛，广告彻底休克。 | **绝不可死等，亦严禁机械弱探底！**<br>隔离 `entity_field` 后按倒推公式 `Probe Bid = max(Bid Floor, Current Bid×1.15, round(Baseline CPC/(1+TOS%), 2))`（上限 `max($2.50, Baseline CPC×1.8)`）输出 `Probe_Bid_Recovery` 拉回展示池。 |
+| **3. 毒性错品泄漏熔断 (`CIRCUIT_BREAKER_TOXIC`)** | 报表中迅速涌入 `LEVEL_0_POLICY` 违禁词、`LEVEL_1_HARD_DOMAIN` 错品类异物或出血词根（P0 穿透 `locked_campaigns` 绝不误清）。 | 匹配方式或竞价变动放开了不相关流量。 | **否定操作零冷静期 (Zero-Cooldown Rule)！**<br>立即 `Pause_Keyword` / `Negative_Exact` / `Negative_Phrase`。 |
 
 ### 10.4 长短双轨制与调后动态差分纠偏引擎 (Dual-Window Framework & Dynamic Delta Engine)
 
@@ -228,18 +232,30 @@
 #### 10.4.3 调后四大差分判定算法（Delta Metrics）
 系统自动计算 $\Delta \text{CPC} = \frac{CPC_{\text{近3天}} - CPC_{\text{30天}}}{CPC_{\text{30天}}}$ 与 $\Delta \text{Imp} = \frac{Imp_{\text{近3天日均}} - Imp_{\text{30天日均}}}{Imp_{\text{30天日均}}}$：
 
-1. **【调后生效·见效保持 (`ADJUSTMENT_EFFECTIVE`)】**：
-   - **条件**：活动处于观察期，$\Delta \text{CPC} \le -15\%$ 且曝光流速稳定（活动级观察 $\Delta \text{Imp} > -60\%$；台账实体级对账 $\Delta \text{Imp} > -70\%$）。
-   - **裁决**：**调整已达预期，严禁二次砍价！** 保持当前参数稳态运行，杜绝过度优化。
+1. **【调后生效·见效保持 (`ADJUSTMENT_EFFECTIVE`) vs 改善不足仍失血 (`PARTIAL_IMPROVEMENT_STILL_BLEEDING`)】**：
+   - **条件**：处于冷却观察期，$\Delta \text{CPC} \le -15\%$ 且曝光流速稳定（活动级 $\Delta \text{Imp} > -60\%$；台账实体级 $\Delta \text{Imp} > -70\%$）**且近 7 天投产健康**（未触发高花费 0 单且 `acos_7d <= eval_target_acos * 1.35`）。
+   - **裁决**：达标者维持稳态严禁二次砍价；若仅 CPC 略降但 7d 仍严重失血超标，改判 `PARTIAL_IMPROVEMENT_STILL_BLEEDING` 允许继续止血，绝不让伪见效屏蔽必要降价。
 2. **【调后休克断流·立即回踩探底 (`CIRCUIT_BREAKER_SHOCK`)】**：
    - **条件**：活动处于观察期，近 3 天日均曝光断崖下跌 $\Delta \text{Imp} \le -70\%$（基线日均曝光 $\ge 30\sim50$、近 3 天 0 单），且已排除断货/低库存、主动暂停/否定、西柚 `SP #1~#3` 首屏冷却与秒杀 10 天冷却。
    - **裁决**：**调价降破大盘门槛导致休克！** 立即打破观察期，按科学倒推公式 `Probe Bid = max(Bid Floor, Current Bid×1.15, round(Baseline CPC/(1+TOS%), 2))`（受安全上限约束）在 `bulk_adjustments.tsv` 输出 `Probe_Bid_Recovery` 拉回展示池。
 3. **【调后持续失血·紧急纠偏 (`CIRCUIT_BREAKER_BLEED`)】**：
-   - **条件**：调整后 7d 花费 `≥ max($15, 2.5×TCPA)` 0 单、极端 3d 花费 `≥ max($15, 3.0×TCPA)` 0 单、或 7d ACOS 仍超出目标 2 倍且花费 `≥ max($25, 2.0×TCPA)`。
-   - **裁决**：上次调整幅度不足或未阻断核心漏水点，打破观察期，按统一步长上限（`≤ 30%` 有效降幅）输出 `Emergency_Placement_Throttle` 阶梯限价。
+   - **条件**：命中 §10.3.2 任一 4+2 失血熔断通道（7d `≥ max($12, 1.8×TCPA)` 0 单、3d `≥ max($12, 2.0×TCPA)` 0 单、7d `ACOS ≥ 1.6×目标` 且花费 `≥ max($15, 1.5×TCPA)`、CPC 暴冲 `≥ +30%`、低 CPC 高点击 0 单、或提价满 3d 失血）。
+   - **裁决**：打破观察期，按统一步长上限输出 `Emergency_Placement_Throttle` / 锁定活动兜底止血 / `Lower_Budget` 或重度降竞价。
 4. **【正常公差监控 (`NORMAL_MONITORING`)】**：
    - **条件**：指标变动在正常统计波动范围内（小样本、归因滞后）。
    - **裁决**：保持 `IN_OBSERVATION` 锁定，静待算法稳态。
+
+### 10.5 手动操作日志首轮补种与真实时间戳校准（`v2.2.8` Item #10：`sp_change_op_logs.json`）
+
+针对「首次接入新广告组合（本地 `prev_snap` 为空）」或「两次分析间隔期间运营在亚马逊 Seller Central / 领星后台手动连续调价（如 4 天内将某词 `$0.76 → $0.66 → $0.64 → $0.62 → $0.56`）」时纯快照差分漏检或时间戳偏晚导致重复砍价的盲区，系统建立全链路人工操作日志闭环：
+1. **独立安全抓取 (`fetch_ads_bundle.py`)**：通过 `ad_operation_log_standard`（`log_type="history"`, `ads_type=["sp"]`, `operate_object=["keyword", "product_target", "auto_target", "campaign", "ad_group"]`, 默认 `14` 天回溯、`max_pages=10`）独立落盘 `sp_change_op_logs.json`（与 `sp_negative_op_logs.json` 零耦合，严格按 `portfolio_id` 或 `campaign_id` 每批 `≤50` 个分段 + 客户端白名单防越界；剔除否定行与 `在预算内 ↔ 超预算` 等系统 OOB 状态噪音；统计写入 `meta.json["sp_change_op_logs_meta"]`，全程非致命降级）。
+2. **分时自动化防误锁过滤与事件解析 (`v2_policy.py`)**：
+   - `is_automated_dayparting_or_rule_op_log(row)` 精准识别领星自动引擎（`module_name` 命中 `RuleEngine`/`TimingTactics`/`timingTask`/`timingTaskNew`/`GrabPosition`/`StepBudget`/`CustomSet` 或含分时/自动规则来源特征），在 `op_log_ignore_dayparting_auto=True`（默认）时自动剔除，**同时保留显式手动编辑 `timing_base_value`/`分时基准`、Seller Central 人工改价（`from_source="亚马逊或其他工具"`）及领星 `WebPage` 人工改价**；此外，针对已开启分时的实体（`is_apply_time == True`），下游跳过非 `timing_base_value` 的普通 `bid` 日志防止小时级分时震荡误锁。
+   - `parse_op_log_change_events` 与 `aggregate_manual_op_log_events` 优先采用站点本地时间 `local_time`（PST）而非北京时间 `created_at`（+16h），兼容列表/字典/箭头/中文日志格式，按实体与字段升序折叠连续改价轨迹（如 `$0.76 → $0.66 → $0.64 → $0.62 → $0.56 (4次手动调价)`）。
+3. **首轮补种、非首轮时间戳校准与防重复幂等 (`analyze_ads_bundle.py`)**：
+   - **首轮无历史快照 / 跨期漏采补种**：实体经 ID 优先 → 精确 `(campaign, match_type, text)` → 无歧义回退解析后，在 `0 <= days_elapsed < lever_cd`（严格 `<`，`budget=3d` 不锁整组活动、`bid/default_bid=4d`、`placement/strategy/state=5d`）内直接注入 `active_cooldowns` 与台账（`source="OP_LOG_STANDARD_MANUAL"`），接入 `§11.7a` 防重复砍价，同时 100% 保留 P0 违禁与 `4+2` 失血熔断（`is_cb_bleed_cd`）穿透权；
+   - **非首轮时间戳校准**：快照差分若命中同期人工日志，则用真实 `latest_changed_at` 校准 `changed_at`/`days_elapsed`/`cooldown_until`（已超冷却期自动解锁，不再因延迟抓数多锁几天）；
+   - **后置漂移告警与可配开关**：当日志 `latest_new_val` 与报表快照当前出价相差 `≥ $0.02` 时标记 `post_snapshot_drift_count` 提示快照滞后；同日重复运行零台账重复；结果汇总于 `summary.txt` 的 `v2_op_log_manual_cooldowns`；可通过 `rules.json` 的 `op_log_cooldown_enabled`（`true`）、`op_log_lookback_days`（`14`，夹紧 `[3, 30]`）与 `op_log_ignore_dayparting_auto`（`true`）灵活配置（旧包缺少 `sp_change_op_logs.json` 时自动静默降级）。
 
 ## 11. 否定关键词全生命周期决策与排名保护模型（4-Tier Negative Lifecycle & Rank Protection Framework）
 
@@ -281,25 +297,29 @@
 | :--- | :--- | :--- | :--- |
 | **同活动自锁误杀 (`SELF_BLOCKING_NEGATIVE`)** | 同活动已生效否定词与同活动 `enabled` 在投词构成单复数/标点近义等价（且非违禁/错品） | **P0 自锁事故**：亚马逊 Exact/Negative Exact 将单复数视为一体，直接把在投核心词曝光锁死归零 | **立即移除否定（`Remove_Negative`）**，并严禁对该断流活动误发 `Probe_Bid_Recovery` 加价回踩。 |
 | **已移词受保护 (`PROMOTED_MIGRATED_PROTECTED`)** | 在广泛仓已否定，但在精准仓处于 `enabled` 正常投放（且有出单） | **正常移词漏斗**：精准仓在高效承接流量，广泛否定用于防内耗 | **保持否定（Keep_Negated_Migrated）**。严禁在广泛仓解否！否则会引发广泛与精准内耗、拉高 CPC、破坏漏斗层级。 |
-| **移词后断流误杀 (`MIGRATED_BUT_PAUSED_IN_EXACT`)** | 在广泛仓已否定，精准仓有此词但处于 `paused` 暂停状态，且前置穿过 `IS NOT`/违禁词免疫防火墙无物理冲突 | **全账户完全断流**：广泛被否 + 精准被停，导致该转化核心词在全账户彻底死亡 | **在精准仓重新开启（`Unpause_Keyword`，基础竞价严格按 11.5 节倒推公式 `Anchor CPC / (1 + Target TOS%)` 测算）**；广泛仓继续保持否定防内耗。严禁在广泛仓解否！命中物理冲突者判 `INTENTIONAL_PAUSE_CONFLICT` 严禁复活。 |
-| **全账户未投放孤儿词 (`TRUE_ORPHAN_NEGATIVE`)** | 在广泛/自动仓被否定，全账户未投放，且同时满足：① 非 `IS NOT`/非物理冲突；② **本品真实直接出单（SP `direct_orders ≥ 1`，严禁纯间接品牌光环单或跨品疑似 SBV 单）**且非极端高亏流血；③ 命中核心品类词根 | **真正误杀的核心资产**：人工误操作否定或移词漏斗遗漏 | **收割进精准仓（`Harvest_To_Exact`，基础竞价按 11.5 节倒推公式精确核算为纯美元数值）**。优先移入 `exact-prove` 精准仓干净承接。 |
-| **品牌光环/跨品间接单拦截 (`SAFE_INDIRECT_HALO_NEGATIVE`)** | 被否定词虽有总订单 `orders ≥ 1`，但 SP 底层归因 `direct_orders == 0, indirect_orders > 0`（100% 买了同店其他 SKU/品类），或 SB/SBV 跨品客单价/SP 交叉验证异常 | **品牌光环归因陷阱**：买家搜其他品类/型号点入本品广告后跳转买了同店别的产品，本品 0 直接转化 | **保持否定（Keep_Negated）**。原否定完全正确，严禁误判为孤儿词收割进本品精准仓，并视情况在泛流仓反向添加跨品类词根词组否定防互抢。 |
-| **物理硬伤与竞品排除 (`SAFE_HARD_NEGATIVE`)** | 包含 IS NOT 物理冲突词（如 `burr`、`cordless`）或竞品品牌 | **永久性结构止血**：规避客诉、差评与退货 | **保持永久否定（Keep_Negated）**。若在精准仓误投放，同步执行 `Pause_Keyword`。 |
+| **移词后断流误杀 (`MIGRATED_BUT_PAUSED_IN_EXACT`)** | 在广泛仓已否定，SP 精准仓有此词处于 `paused` 暂停（排除非 SP 活动），且通过 `IS NOT`/光环防火墙与三层收割校验 | **全账户完全断流**：广泛被否 + 精准被停，导致转化核心词彻底死亡 | **在 SP 精准仓重新开启（`Unpause_Keyword`，优先锚定目标精准仓自身盈利 CPC，见 11.5 节）**；广泛仓保持否定防内耗。命中 `LEVEL_0`/`LEVEL_1_HARD_DOMAIN` 判 `INTENTIONAL_PAUSE_CONFLICT` 严禁复活。 |
+| **全账户未投放孤儿词 (`TRUE_ORPHAN_NEGATIVE`)** | 在 SP 广泛/自动仓被否定，全账户未投放，通过三级合规防火墙 + 本品真实直接出单（SP `direct_orders ≥ 1`）+ 三层收割校验且非极端高亏 | **真正误杀的核心资产**：人工误操作否定或移词漏斗遗漏 | **收割进 SP 精准仓（`Harvest_To_Exact`，受精准仓容量闸门与 11.5 节倒推公式约束）**；原仓保持否定防内耗。 |
+| **品牌光环/跨品间接单拦截 (`SAFE_INDIRECT_HALO_NEGATIVE` / `HIGH_INDIRECT_DOMINATED`)** | SP 纯间接（`direct==0, indirect>0`）、SB/SBV 跨品光环疑似，或在投词/活动处于 **`HIGH_INDIRECT_DOMINATED`**（`orders ≥ 2`、`indirect_share ≥ 50%` 且直接 ACOS `> 1.35×目标` 或 `indirect_aov` 偏离本品价格带）；健康变体互带（`≥35%` 无价差）标 **`MIXED_INDIRECT_WATCH`** | **品牌光环/同店跨品间接单陷阱**：买家点入本品广告却买了同店其他品类 SKU，继续加权会拉低本链接直接 CVR 与相关性权重 | 纯间接维持否定严禁收割/复活；高间接主导词全链路阻断提权（`Elevate_To_TOS`/`Boost_Ascender_TOS`/`Increase_Budget`/加 TOS），改按直接单重算保本竞价，标注 `[间接出单陷阱]` + `indirect_halo_audit.tsv`，输出三步运营建议（不提权重 / 按直接单重算 / 迁至实际出单 ASIN 组合）。 |
+| **物理硬伤与竞品排除 (`SAFE_HARD_NEGATIVE`)** | `LEVEL_0_POLICY` 违禁词、`LEVEL_1_HARD_DOMAIN` 错品类异物或竞品品牌 | **永久性结构止血**：规避违规、差评与退货 | **保持永久否定（Keep_Negated）**；精准仓误投同步 `Pause_Keyword`。（探索仓 `LEVEL_1_ATTR_CONFLICT` 默认先 `Probe_Conflict_To_Exact` 观察，精准仓证伪后再闭环否定。） |
 | **自身 ASIN 自动仓防御 (`SAFE_ASIN_DEFENSE`)** | 自动仓中否定了自身主推 ASIN | **防自我抢量**：避免自动仓吃自身自然流量 | **保持否定（Keep_Negated）**。正常防御架构。 |
 | **低意图边缘监控 (`SOFT_MONITOR`)** | 低意图/低点击/0出单词，处于观察期 | **淡季低频词** | **保持否定/监控（Keep_Negated_Offpeak）**，旺季再行评估。 |
 
-### 11.5 跨活动移词与复活基础竞价动态倒推测算模型（Dynamic Inverted Bid Model）
-很多运营在移词时习惯**“拍脑袋设个 $0.80 或直接沿用原词出价”**，这往往导致灾难性的后果：
-- **致命陷阱（CPC 膨胀与误暂停恶性循环）**：
-  若原广泛仓转化时的实际 CPC 是 $0.75，而目标精准活动（如 `exact-prove`）配置了 **TOS 50% 溢价**。如果运营直接给新词设置基础竞价 $0.85，那么该词在搜索结果顶部的最高出价将变成 $\$0.85 \times (1 + 0.50) = \$1.275$！实际点击 CPC 迅速飙升至 $1.10~$1.30。由于单次点击过贵导致 ACOS 爆表，运营或规则随后直接将该词 **PAUSE 暂停**；而原活动的否定又未解开，导致**核心词全账户断流**。
+**核心搜索词防误否边界护栏（`v2.2.8`）**：
+- **自然位核心词跳过收割绝不滑落进早产否定**：当 `OR ≤ 25` 的强相关核心词（如无独立精准承接仓）跳过 `Harvest_To_Exact` 后，仍完整享有小样本防误否保护（不再因 `not has_proven_organic_rank` 反转而掉入 `Negative_Exact`）；
+- **已有活跃精准承接词（Branch B）不穿透至 Branch C-else 误否**，且 `Lower_Bid` 独立处理绝不自动升级为 `Negative_Exact`；当目标精准仓尚未创建（虚拟名）时显式标注 `[需新建精准承接仓]`。
 
-- **科学解法：动态倒推测算公式 (Dynamic Inverted Bid Formula)**：
-  在将词移入或复活到新广告活动时，必须以**原活动出单 CPC（Anchor Converting CPC）**为锚点，结合目标活动的 **TOS / PP 位置溢价**反推基础竞价：
-  $$\text{建议基础竞价 (Base Bid)} = \text{round}\left(\frac{CPC_{\text{历史出单}}}{1 + \frac{TOS_{\text{目标}}}{100}}, 2\right)$$
-  - **TOS 顶部精准咬合**：经此公式计算后，该词在目标精准仓经过 TOS 溢价加成后的实际顶部出价为：
-    $$\text{有效顶部竞价} = \text{基础竞价} \times \left(1 + \frac{TOS_{\text{目标}}}{100}\right) \approx CPC_{\text{历史出单}}$$
-    既保证了新词在精准活动顶部有充足的竞价竞争力，又将实际点击成本牢牢锚定在历史上证明能赚钱的 CPC 水平，彻底杜绝 CPC 膨胀与二次误暂停！
-  - **零出单探索词折扣机制**：若原活动中该词有点击但尚未出单（如孤儿测试词），基准 CPC 自动打 85% 试错折扣后再行倒推，确保探索成本可控。
+### 11.5 跨活动移词与复活基础竞价动态倒推测算模型（Target-Campaign CPC Priority，`v2.2.8`）
+很多运营在移词或复活暂停词时习惯拍脑袋设价，或错误拿高价源仓（如 SBV 视频 `$0.51`）去覆盖目标 SP 精准仓自身更低的盈利成交价（如历史 18 单、实际 CPC `$0.35`、ACOS `17.7%`），导致 CPC 膨胀与二次误暂停。
+
+- **科学解法：目标精准仓自身盈利 CPC 优先 + 动态倒推公式 (`calc_dynamic_migration_bid`)**：
+  1. **锚点选择四道保护（`prior_target` 优先）**：统一核验目标精准仓历史实绩（跨全部启用 SP 精准仓匹配暂停词，优先直接单最高者）：
+     - **样本与直接归因门槛**：`prior_orders ≥ 2`、`prior_cpc > 0` 且排除纯/高间接单陷阱；
+     - **盈利门槛**：`prior_acos ≤ eval_target_acos × 1.15`（或高样本 `prior_orders ≥ 5` 且 `prior_acos ≤ eval_target_acos × 1.25`）；
+     - **跨类型强制优先 + 同类型取低**：若源仓为非 SP（`orig_is_non_sp == True`，如 SBV/SB），**强制优先**锚定目标 SP 精准仓自身盈利 `prior_cpc`；同为 `SP → SP` 时取 `min(prior_cpc, orig_cpc)`（若 `prior_cpc > orig_cpc` 沿用更低源仓 CPC 并保留历史超价误暂停对账备注）；
+     - **底价与防过时极低价保护**：最终基础竞价受 `eff_floor = max(0.25, bid_floor)`（脆弱/高退款传 `$0.30`）与上限 `$1.20` 约束；若低样本 `prior_orders < 5` 且 `prior_cpc < dest_camp_cpc × 0.55` 则防休克适度抬升至 `min(orig_cpc, dest_camp_cpc × 0.70)`，而高样本 `prior_orders ≥ 5`（如 18 单 `$0.35`）直接信任目标仓实绩；同时在 `§11.7b` 自动重校准历史记忆中偏高 `> $0.03` 的旧 `Unpause_Keyword` 出价。
+  2. **动态倒推公式**：
+     $$\text{建议基础竞价 (Base Bid)} = \max\left(\text{eff\_floor},\ \min\left(1.20,\ \text{round}\left(\frac{CPC_{\text{锚点}}}{1 + \frac{TOS_{\text{目标}}}{100}}, 2\right)\right)\right)$$
+     使加成后的顶部有效出价精准咬合已验证盈利 CPC；零出单探索词自动打 `85%` 试错折扣后再倒推。
 
 ## 12. 搜索词多维广告位指纹诊断与动态调整决策树 (Multi-Dimensional Placement Fingerprint & Dynamic Action Tree)
 
@@ -515,38 +535,41 @@ flowchart LR
 
 在将广泛/自动仓出单词迁移到精准活动时，过去常发生“广泛已否、精准未开或竞价过低导致全账户彻底断流”的悲剧。必须执行以下标准规范：
 
-### 18.1 前置气密性检查 (Pre-Migration Hermeticity Check)
-在向广泛/自动仓写入精准否定（`Negative_Exact`）前，必须穿透核验：
-1. **活动状态**：目标精准活动处于 `state == "enabled"`，且目标广告组处于启用状态；
-2. **关键词有效出价**：目标精准关键词的基础竞价必须按照倒推公式 $\text{Base Bid} = \text{round}\left(\frac{\text{Anchor CPC}}{1 + \frac{\text{Target TOS}}{100}}, 2\right)$ 设定，确保其加成后的顶部出价与原出单成本无缝咬合；
-3. **活动预算充沛度**：目标精准仓日预算未被打满（利用率 $< 90\%$），确保新词进入后能够获得充分竞价机会。
+### 18.1 前置气密性检查、精准仓容量闸门与三层移词业务校验 (`v2.2.8`)
+在执行收割进精准仓或二阶段源仓精准否定前，必须依次穿透三套硬核校验：
+1. **三层收割业务校验 (`v2_policy.evaluate_harvest_three_layer_gate`)**：
+   - **Layer 1（跨广告类型隔离 `L1_CROSS_TYPE_SBV`）**：源仓为 SB/SBV/SD（14d 归因）时，严禁无 SP 直接转化证明硬搬进 SP 精准仓（须同词在 SP 侧有真实直接单且平滑 CVR / ACOS 达标；仅在组合全盘无启用 SP 探索仓时优雅降级跳过）；
+   - **Layer 2（词群/主题仓聚合效率 + 可选市场 CVR `L2_THEME_CLUSTER_SP_INEFFICIENT` / `L2_LOW_MARKET_CVR`）**：由 `build_theme_cluster_efficiency_map` 按 `rules.json["theme_clusters"]` / 主题活动名 / 核心 2-Gram 聚合对比 `sp_exact`、`sp_discovery`、`sb_sbv` 与 `xydc_organic` 效率——若同主题 SP 精准仓实盘样本充足却低 CVR 高 ACOS，或可选周缓存 `xydc_keyword_info.json`（`get_keyword_info` `≤12` 词）/ `rules.json["theme_market_cvr"]` 证实市场 CVR 过低且保本 CPC 低于精准仓竞价成本，阻断单铺 SP 精准（缺西柚或同主题 SP 数据时优雅降级）；
+   - **Layer 3（自然位前 5 已占优免开精准 `L3_TOP_ORGANIC_ALREADY_COVERED`）**：`1 <= OR <= 5` 且 `organic_share >= 65%`、无自然滑坡（`ΔOR > -3`）且非 `LAUNCH` 期，若低价发现仓/SBV 已盈利覆盖或 0 单微耗，拦截高价开 SP 精准防抬 CPC 稀释 AdCVR，并同步净化盲区表与 `§11.7b` 历史继承（配 `harvest_pending_ttl_days = 14` 到期显式销账）。
+2. **新精准仓首日容量与预算结构闸门 (`v2_policy.enforce_harvest_campaign_capacity`)**：
+   - **预算点击容量模型**：每个启用精确词需保证日均 `≥ 5` 次点击（`harvest_min_clicks_per_kw_day = 5`），预算容量 `budget_cap = floor(daily_budget / (est_cpc × 5))`；活动处于 OOB 预算受限时新增上限为 **`0`**；
+   - **按仓龄阶梯限流**：新建/虚拟仓（`age ≤ 3` 天，`harvest_new_camp_days`）总词数硬上限 **`min(budget_cap, 3)`**（`harvest_new_camp_max_kws`）；预热期（`4~14` 天，`harvest_warming_camp_days`）总词数上限 **`min(budget_cap, 5)`**（`harvest_warming_camp_max_kws`）；成熟仓单周期新增上限 **`≤ 5` 词**（`harvest_max_new_per_cycle`）；
+   - **严格优先级排队与溢出队列**：按 `Unpause_Keyword` > 经证实直接出单赢家（按 `eff_ord`/`CVR_adj`/低 ACOS）> 核心词作战表/自然位 > `Converge_Harvest_To_Exact` > `Probe_Conflict_To_Exact` 排序；超额词不丢弃，自动附 `HARVEST_CAPACITY_CAP` 排入 `next_cycle_queue.tsv`（同时在盲区表标注分批入仓批次）。
+3. **二阶段源仓隔离前置气密性检查**：确认目标 SP 精准活动 `state == "enabled"`、基础竞价按 11.5 节锚点正确倒推、且日预算充沛（非 OOB 受限）后再执行源仓隔离。
 
 ### 18.2 全量移词 3-5 天软过渡机制 (3-5 Day Soft Transition Window)
 对所有新移入精准仓的收割词（历史出单 $\ge 5$ 单的核心大词尤须严守）：
 - **禁止动作**：严禁在收割首日立即在原广泛仓执行精准否定；
 - **标准 SOP**：
-  1. 第 0 天（第 1 阶段）：在目标精准仓录入关键词并按科学倒推竞价启动投放，原广泛/自动仓保持不变；
+  1. 第 0 天（第 1 阶段）：在目标 SP 精准仓按容量闸门与 11.5 节倒推竞价启动投放，原广泛/自动仓保持不变；
   2. 第 1-5 天：密切跟踪精准仓是否录得首次展示与成交；
-  3. 精准仓跑出真实成交（`orders >= 1`）且曝光稳态后（第 2 阶段）：再在原广泛/自动仓执行精准否定（`Negative_Exact`），实现核心搜索权重与单量速度的 100% 平滑交接。
+  3. 精准仓跑出真实成交（`orders >= 1`）且曝光稳态后（第 2 阶段）：仅在 `SP → SP` 非精准源仓（按 `≥80%` 精准结构判定）执行精准否定（`Negative_Exact`），实现核心搜索权重与单量速度的 100% 平滑交接。
 
 ---
 
-## 19. 分时调价预算早竭防御、跨时区平权与单一真相源模型 (Dayparting Single-Source & Coastal Alignment)
+## 19. 分时调价预算早竭防御、跨时区平权与单一真相源模型 (`v2.2.8` 校准版)
 
 ### 19.1 预算早竭陷阱 (Budget Exhaustion Trap)
-在日预算偏小（$\le \$30$）或日预算利用率偏高（$\ge 80\%$）的活动中，若在早间高峰窗口盲目加价 `+15%~+20%`，往往导致日预算在中午前被提前打光，使午后与晚间高转化黄金窗口因“预算耗尽 (Out of Budget)”而彻底归零。
+在日预算偏小（$\le \$30$）或日预算利用率偏高（$\ge 80\%$）的活动中，若在早间或全天盲目叠加高幅分时加价，极易导致预算提前打光或 CPC 暴冲，与正文控费/单杠杆红线直接打架。
 
-### 19.2 单一真相源调度逻辑（`reconcile_dayparting_plan`，`dayparting_analysis.tsv` 与 `bulk_adjustments.tsv` 100% 同步）
-所有分时推荐窗口**严禁套用固定写死的“惯例区间”**，必须由脚本按近 30 天逐小时实盘转化（结合当期已定标的 `eval_target_acos` 与 `TCPA`）动态判定 `PEAK_GOLDEN_HOUR` / `BLEEDING_OFFPEAK_HOUR` / `STEADY_TRANSITION_HOUR`，并统一以**明确到 `:59` 的闭区间**（如 `00:00-01:59`，严禁输出易产生“到 1 点结束”歧义的 `[00:00, 01:00]`）同步写入 `dayparting_analysis.tsv`、`bulk_adjustments.tsv` 与 `summary.txt`：
-- **未过 60 单样本门槛（`total_ad_orders_30d < 60`）**：`bulk_adjustments.tsv` 不输出任何 `Dayparting_*` 动作，`dayparting_analysis.tsv` 同步标注 `Skip dayparting`，杜绝表内推荐与批量表打架；
-- **若日预算利用率 $\ge 80\%$（早竭防御激活）**：
-  - `00:00-11:59` 区间内的实测 `PEAK_GOLDEN_HOUR` 降级为 `Dayparting_Budget_Pacing`（**`+0% ~ +5% Neutral Hold`**，严禁早间叠加高溢价）；
-  - `12:00-23:59` 区间内的全部实测 `PEAK_GOLDEN_HOUR`（覆盖午后/晚间/深夜全量高峰，零丢弃任意小时）在未触发扩量冻结时配置 `Dayparting_Boost`（**`+15% ~ +20% Bid Schedule`**）；
-- **若日预算利用率 $< 80\%$（预算充沛）**：
-  - 全天实测 `PEAK_GOLDEN_HOUR` 在未触发扩量冻结时统一配置 `Dayparting_Boost`（**`+15% ~ +20% Bid Schedule`**）；
-- **实测流血窗口 (`BLEEDING_OFFPEAK_HOUR`) 降权**：
-  - 非 `PEAK_DAY` 时统一配置 `Dayparting_Throttle`：常规 **`-25% ~ -30% Bid Throttle`**（触发缩量防线时收缩为 **`-15% ~ -20% Bid Throttle`**）；
-  - **严禁把实盘已转好的过渡时段（`STEADY_TRANSITION_HOUR`，如 `02:00-05:59`）与凌晨真正流血谷底（如 `00:00-01:59`）捆绑限流**，已转好过渡时段必须恢复基准 `100%`。
+### 19.2 单一真相源调度逻辑（`reconcile_dayparting_plan`，废除 `12:00-23:59` 硬加码）
+所有分时推荐窗口**严禁套用固定写死的“惯例区间”**，必须由脚本按近 30 天逐小时实盘转化动态判定，并统一以**明确到 `:59` 的闭区间**（如 `00:00-01:59`）同步写入 `dayparting_analysis.tsv`、`bulk_adjustments.tsv` 与 `summary.txt`：
+- **未过 60 单样本门槛（`total_ad_orders_30d < 60`）**：`bulk_adjustments.tsv` 不输出任何 `Dayparting_*` 动作，`dayparting_analysis.tsv` 同步标注 `Skip dayparting`；
+- **`PEAK_GOLDEN_HOUR` 锚定 `eval_target_acos` 校准与尖峰封顶**：高峰判定接入 `peak_acos_cap = min(eval_target_acos * 1.05, max(12.0, avg_acos * 0.95))`（杜绝亏损小时混入高峰），并按投产效率封顶取 **Top `≤ 6` 小时**（`daypart_boost_max_hours = 6`），杜绝半天 12 小时全标高峰；
+- **废除硬编码 `12:00-23:59 (+15%~+20%)`，实行 `boost_suppressed` 严格抑制门禁**：凡命中以下任一条件，**强制不输出 `Dayparting_Boost`** 并在 `dayparting_analysis.tsv` 标 `Maintain normal baseline (100%, boost suppressed: <原因>)`：① 扩量冻结（`freeze_expansion`）；② 在跑 7d/30d ACOS `> eval_target_acos × 1.05`；③ 退款一级警戒（`refund_lv1`）；④ 阶段处于 `DEFEND` 或缩量保护（`shrinkage_guard`）；⑤ 预算利用率 `≥ 85%`（`daypart_boost_max_budget_util = 0.85`，预算紧绷/OOB 绝不再用分时加价加速打光，早间段仍可保留 `Dayparting_Budget_Pacing` 控节奏）；⑥ `rules.json` 设 `daypart_boost_enabled = false/"OFF"`；
+- **允许加码时的温和幅度与作用域限定**：仅当全部门禁通过时，对实测尖峰小时输出温和 **`+10% ~ +15% Bid Schedule`**（`daypart_boost_pct_min..max`），并在 `reason` 明确限定**仅适用于本期未改其他杠杆且非冷却锁的高投产 SP 活动**（已锁/控费活动维持 `100%`）；
+- **实测流血窗口 (`BLEEDING_OFFPEAK_HOUR`) 降权**：非 `PEAK_DAY` 时配置 `Dayparting_Throttle`：常规 **`-25% ~ -30% Bid Throttle`**（触发缩量防线时收缩为 **`-15% ~ -20% Bid Throttle`**）；严禁把实盘已转好的过渡时段（`STEADY_TRANSITION_HOUR`）捆绑限流，已转好过渡时段必须恢复基准 `100%`。
+- **交付门禁硬拦截**：`validate_playbook_report.py` 同步校验 `REPORT_DAYPARTING_THROTTLE_CONFLICT` 与 `REPORT_DAYPARTING_BOOST_CONFLICT`，一旦 `dayparting_analysis.tsv` 标示 `boost suppressed`，报告正文严禁继续硬写 `12:00-23:59 (+15%~+20%)` 加码。
 
 ### 19.3 跨时区平权机制 (Coastal Time-Zone Offset)
 美国横跨美东（EST）、中部（CST）、山地（MST）与美西（PST）四大时区，东西海岸时差达 3 小时：
@@ -638,7 +661,7 @@ flowchart LR
 
 ### 24.1 多店铺快照命名空间隔离
 当多个店铺使用相同的 Portfolio ID 或在同一环境维护时，历史快照与台账极易发生相互覆盖污染：
-- **命名规范**：统一采用 `{shop_alias}_portfolio_{portfolio_id}` 作为本地快照与台账的文件名前缀（如 `dilu_portfolio_1234567_ledger.json`）；
+- **命名规范**：统一采用 `{shop_alias}_portfolio_{portfolio_id}` 作为本地快照与台账的文件名前缀（如 `shop_a_portfolio_1234567_ledger.json`）；
 - **平滑兼容**：系统自动探测并优先读取带店铺前缀的文件，若不存在则回退至无前缀历史文件，确保无缝迁移升级。
 
 ### 24.2 大盘流量降级重试与多源财务对齐
@@ -752,9 +775,9 @@ flowchart LR
 ### 31.1 核心痛点与数据实证
 在多款单品（如 `US-MODEL-A`、`US-MODEL-B`）中，存在大量历史上为单个单词设立的孤岛活动（如 `coffee grinder electric`、`spice grinder electric` 等 7 个活动），各占用 $15-$50/天日预算，总计冻结超 $200/天预算，且 30 天出单仅 0-2 单，导致预算碎片化与严重的内部自我竞蚀。
 
-### 31.2 自动代码化落地与防循环豁免（v2 修正）
-系统在输出批量调整表（`bulk_adjustments.tsv`）时，自动扫描并识别低效孤岛活动：凡投放词数 $\le 2$ 个、30 天出单 $\le 1$ 单且高耗低效的启用活动（**且强制豁免：上线 `< 21` 天的新建活动、核心词作战表中的专属活动 `*-hero-exact`/`*-exact-prove`、跨品共享品牌活动、以及 `LAUNCH` / `PEAK` / 缩量防线期间**，彻底消除“刚建单词仓又被合并”的死循环）：
-1. 若有出单词，自动输出 `Converge_Harvest_To_Exact` 指令，将词条按历史成交 CPC 倒推基准竞价迁移至核心精准主仓（`*-exact-prove`）；
+### 31.2 自动代码化落地与防循环豁免（v2.2.8 结构化精准仓修正）
+系统在输出批量调整表（`bulk_adjustments.tsv`）时，自动扫描并识别低效孤岛 SP 活动：凡投放词数 $\le 2$ 个、30 天出单 $\le 1$ 单且高耗低效的启用 SP 活动（**且强制豁免：上线 `< 21` 天的新建活动、核心词作战表中的专属精准活动〔`1~3` 词且满足 `≥80%` SP EXACT 结构〕、跨品共享品牌活动、以及 `LAUNCH` / `PEAK` / 缩量防线期间**，彻底消除“刚建单词仓又被合并”的死循环）：
+1. 若有直接出单词（非纯/高间接单）且通过三层收割校验，自动输出 `Converge_Harvest_To_Exact` 指令，按 11.5 节倒推基准竞价迁移至核心 SP 精准主仓（并受 18.1 节精准仓容量闸门约束）；
 2. 自动输出 `Archive_Fragmented_Campaign` 归档指令，彻底归档老活动，释放被锁定的日预算，将权重与预算聚合至主仓。
 
 ---
@@ -817,7 +840,8 @@ flowchart LR
 3. **`get_parent_asin_ad_overview`**：解析父体变体在投覆盖度与 `Organic / SP / SB / SBV` 四渠道流量得分结构及头腰尾词占比；
 4. **`get_asin_keyword_count_trends`**：按日期升序解析近 14 天每日自然收录词数、广告词数及 `OR / SP / SB / SBV / AC` 展位趋势；
 5. **`get_asin_bsr_trends`**：按日期升序解析叶子小类与一级大类近 14 天每日 BSR 排名轨迹；
-6. **`get_asin_info_trends` (`deal_info.json`)**：按日期升序解析近 30 天挂牌价、秒杀价、Coupon 与 Prime 专享折生命周期。
+6. **`get_asin_info_trends` (`deal_info.json`)**：按日期升序解析近 30 天挂牌价、秒杀价、Coupon 与 Prime 专享折生命周期；
+7. **可选周缓存 `get_keyword_info` (`xydc_keyword_info.json`，`≤ 12` 词，1 Credit/词)**：优先复用 `≤ 7` 天本地/组合 `db/xydc_keyword_info_cache.json` 周级缓存，为候选词提供标准化 `market_cvr` (`0~100%`)、月搜索量与参考 CPC 支撑 18.1 节 L2 经济性校验（严禁调用 500 积分的 `generate_category_insight_resource`，失败/无额度时静默降级）。
 
 ### 35.2 词级真实自然/广告流量构成比 (`0~100%`) vs 类目流量获取率
 西柚 `get_asin_keywords` 返回的 `organicTrafficAcquisitionRate` 与 `advertisingTrafficAcquisitionRate` 是相对于该词类目流量上限的获取效率（两者相加可大于 `100%`）。
@@ -826,8 +850,10 @@ flowchart LR
   $$\text{Organic Share} = \frac{\text{organicTrafficScore}}{\text{totalTrafficScore}} \times 100\%, \quad \text{Ad Share} = \frac{\text{advertisingTrafficScore}}{\text{totalTrafficScore}} \times 100\%$$
   确保两者始终处于 `0.0% ~ 100.0%` 且相加恒等于 `100.0%`，而类目获取率单独输出于 `org_acq_rate` / `ad_acq_rate` 列。
 
-### 35.3 Tier 5 自然流量盲区潜力词自动挖掘 (`xydc_blindspot_opportunities.tsv`)
-若某关键词在西柚洞察中已具备优质自然排位（`1 <= OR <= 45`，或 `OR <= 60` 且自然流量得分 `>= 120`），经 `classify_query` 判定属于本品强相关核心词（排除一切 `IS NOT` 物理冲突词、竞品品牌词与泛相邻词），且当前在全广告组合中没有任何启用状态的投放词覆盖，系统自动将其标记为 **`Tier 5: 盲区潜力词` (`【自然盲区·高潜未投】`)**，并按目标精准主仓 TOS 溢价倒推安全起步基础竞价输出至 `xydc_blindspot_opportunities.tsv`。
+### 35.3 Tier 5 自然流量盲区潜力词自动挖掘与自然前 5 净化 (`xydc_blindspot_opportunities.tsv`, `v2.2.8`)
+若某关键词在西柚洞察中已具备优质自然排位（`1 <= OR <= 45`，或 `OR <= 60` 且自然流量得分 `>= 120`），经 `classify_query` 判定属于本品强相关核心词（排除一切 `IS NOT`、竞品品牌词、泛相邻词与间接光环拦截词），且当前全广告组合无启用投放词覆盖——**但必须前置交叉核验 `query_attr_map`、`xydc_map[kw]["sbv_rank"]` 与三层收割门禁**：
+- 若 `1 <= OR <= 5` 且 `organic_share >= 65%` 且低价宽泛/自动/SBV 已盈利覆盖（或 `sbv_rank`/`sp_rank` 已稳定占坑）或被 L1/L2 词群/市场 CVR 门禁拦截，**自动剔除出 `xydc_blindspot_opportunities.tsv`**，在 `rank_synergy.tsv` 中改标 `Tier 1/2: 自然稳占·低价已覆盖`（绝不把已占前 5 的赚钱词硬判为盲区）；
+- 通过净化的真盲区词按目标精准主仓 TOS 倒推安全起步基础竞价输出至 `xydc_blindspot_opportunities.tsv`（即使过滤后为 0 行亦保留合法表头），并同步标注受精准仓容量闸门约束的分批入仓建议。
 
 ---
 
@@ -914,14 +940,14 @@ flowchart LR
 - **锚定分时基准值**：凡 `is_apply_time == True` 且 `timing_base_value > 0` 的关键词或商品投放，状态快照与调价测算一律以 `timing_base_value` 为唯一基准自变量（瞬时抓取的波峰/波谷 `bid` 仅存为 `instant_bid` 参考），确保所有降价建议严格满足 `suggested_bid < timing_base_value`，根除高峰期抓包导致的“降价变涨基准价”与往返跳变假台账（历史分时波峰波谷漂移记录自动归档为 `DAYPARTING_SNAPSHOT_DRIFT_ARCHIVED`）。
 - **词级冷却解耦（零连坐）**：单个关键词或商品投放的竞价/状态变动仅锁定该 `(campaign, match_type, entity)` 三元组自身，严禁将其所属 `campaign` 塞入 `locked_campaigns` 连坐冻结整个活动的位置溢价校准或其他词条止血；同时分时稳态豁免（`DAYPARTING_ACTIVE_STABLE`）必须同时满足 `ord_7d > 0 and acos_7d <= target_acos * 1.35`（修正旧版 3d 归因滞后）且越过最小花费门槛。
 
-### 39.3 历史优化建议三态 100% 闭环继承、多匹配方式隔离与全局合规防火墙（铁律 1 & 34）
+### 39.3 历史优化建议三态 100% 闭环继承、收割 TTL 销账与三级合规防火墙 (`v2.2.8`)
 - **三态闭环继承模型 (`recommendation_inheritance.tsv`)**：
-  1. `EXECUTED_IN_COOLDOWN`：快照差分或台账证实后台控制变量已真实改变，依法进入观察冷却期；
-  2. `INHERITED_PENDING`：上期输出了建议但后台尚未执行，经本期 5 大维度（跨期 `ΔOR`/`ΔSP` 排名、30d/7d/3d 曝光/点击/转化/花费/销额/ACOS/ROAS、活动历史表现与超预算状态、窗口期与归因延迟、全口径保本底线）复核依然成立，附加 `[待执行继承·连续N天]` 100% 保留输出至 `bulk_adjustments.tsv`；
-  3. `SUPERSEDED_BY_DATA`：上期未执行建议因新出单转化、ACOS 达标或自然排名反转而无需再执行，写入 `recommendation_inheritance.tsv` 并在报告 `## 2.2` 显式销账，杜绝假冷却静默吞单。
-- **同活动多匹配键解耦与前置合规防火墙**：
+  1. `EXECUTED_IN_COOLDOWN`：快照差分或台账证实后台控制变量已真实改变，依法进入按杠杆分级观察冷却期（`budget=3d 不锁整组 / bid=4d / placement=5d`）；
+  2. `INHERITED_PENDING`：上期输出了建议但后台尚未执行，经本期 5 大维度与当期最新门禁复核依然成立，附加 `[待执行继承·连续N天]` 保留输出至 `bulk_adjustments.tsv`（历史 `Unpause_Keyword` 出价若较目标仓盈利 CPC 偏高 `> $0.03` 自动重校准）；
+  3. `SUPERSEDED_BY_DATA`：上期未执行建议因新出单转化、ACOS 达标、自然排名反转、**未通过当期三层收割校验 (`CANCELLED_BY_HARVEST_GATE`)**，或非 P0 扩量建议连续未执行满 **`harvest_pending_ttl_days = 14` 天且本期鲜活扫描未再触发 (`EXPIRED_UNEXECUTED_EXPANSION`)** 时，一律显式销账并清除 `pending_recommendation`（同时不再把 SB/SBV 订单无条件计入 SP 收割支撑、收紧 `has_clean_top25_or` 至 `6 <= OR <= 25` 冲刺带），彻底根除 10~18 天僵尸继承并严守 0% 静默蒸发契约。
+- **同活动多匹配键解耦与三级合规防火墙**：
   - 搜索词归因、`entity_memory` 与 `resolve_entity_action_conflicts` 唯一胜出仲裁的主键完整包含 `match_type` / 动作作用域，确保同一活动内对搜索词执行 `Negative_Exact` 绝不覆盖吞没同活动 `broad`/`phrase` 投放词的降价止血指令；
-  - 前置全局违禁词与硬物理冲突防火墙（拦截 `weed|marijuana|cannabis|thc|cbd|bong|kief|kratom` 等），确保任何正向动作（`Unpause` / `Harvest` / `Boost` / `Elevate`）对违禁词输出恒为 `0`。
+  - 前置三级合规防火墙严格隔离 `LEVEL_0_POLICY`（全链零豁免，正向动作恒为 `0`）、`LEVEL_1_HARD_DOMAIN`（错品类异物默认即否）与 `LEVEL_1_ATTR_CONFLICT`（探索仓默认 `Probe_Conflict_To_Exact` 隔离观察，精准仓证伪再闭环否定）。
 
 ### 39.4 单活动全展位 100% 归一化、`OFF AMAZON` 站外差异化审计与 OOB / 人群溢价穿透（铁律 16 & 17）
 - **单活动内部归一化与 `OFF AMAZON` 站外审计**：`real_placement_performance.tsv` 各展位 `spend_share_pct` 严格按该活动总花费归一化（单活动各展位占比之和 `= 100%`）；纳入 `OFF AMAZON`（站外）展位审计——单活动站外花费占比 `>= 20%`（或花费 `>= max($15, 1×TCPA)`）且 `ACOS > target_acos * 1.25` 时输出站外止血标记与策略/竞价收紧动作，单活动站外 `orders >= 2` 且 `ACOS <= target_acos * 1.15` 时显式保护。
