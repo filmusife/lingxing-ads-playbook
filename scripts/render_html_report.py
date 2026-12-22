@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-lingxing-ads-playbook Offline Single-File HTML Report Renderer (v2.2.5)
+lingxing-ads-playbook Offline Single-File HTML Report Renderer (v2.3.1)
 Pure Python 3 standard library (zero third-party dependencies, zero external CDN).
 
 Usage:
@@ -9,6 +9,7 @@ Usage:
         [--bulk-tsv <bulk.tsv>]
         [--action-plan-tsv <plan.tsv>]
         [--macro-json <macro.json>]
+        [--watch-tsv <conflict_converting_watch.tsv>]
         [--output <report.html>]
 """
 
@@ -52,6 +53,7 @@ ACTION_LABELS: Dict[str, Tuple[str, str]] = {
     "Throttle_Cannibalization_Bid": ("防内耗降价", "pill-orange"),
     "Anti_Drift_Base_Bid_Throttle": ("防漂移联动降价", "pill-orange"),
     "Compensated_Base_Bid_Floor": ("降溢价托底补价", "pill-amber"),
+    "Compensated_Strategy_Base_Bid_Floor": ("切仅降低托底补价", "pill-amber"),
     "Boost_Ascender_TOS": ("临界突破提权", "pill-green"),
     "Elevate_To_TOS": ("潜质词提权顶展", "pill-green"),
     "Increase_Bid": ("温和提价扩量", "pill-green"),
@@ -87,6 +89,7 @@ BID_ACTION_TYPES = {
     "Throttle_Cannibalization_Bid",
     "Anti_Drift_Base_Bid_Throttle",
     "Compensated_Base_Bid_Floor",
+    "Compensated_Strategy_Base_Bid_Floor",
     "Boost_Ascender_TOS",
     "Elevate_To_TOS",
     "Increase_Bid",
@@ -103,6 +106,7 @@ UPWARD_BID_TYPES = {
     "Raise_Bid",
     "Probe_Bid_Recovery",
     "Compensated_Base_Bid_Floor",
+    "Compensated_Strategy_Base_Bid_Floor",
 }
 
 DOWNWARD_BID_TYPES = {
@@ -161,6 +165,21 @@ STAGE_META = {
     "CLEARANCE": ("CLEARANCE 清仓去化", "badge-stage-CLEARANCE"),
 }
 
+WATCH_DISPOSITION_META: Dict[str, Tuple[str, str]] = {
+    "TAG_WATCH_KEEP_IN_SOURCE": ("保留原仓观察", "pill-amber"),
+    "PROBED_TO_EXACT": ("已转精准观察", "pill-teal"),
+    "DEFERRED_TO_EXACT_PROBE_WATCH": ("顺延精准观察", "pill-amber"),
+    "WATCH_INDIRECT_VARIANT_HALO": ("间接变体观察", "pill-teal"),
+}
+
+WATCH_ATTRIBUTION_META: Dict[str, Tuple[str, str]] = {
+    "PURE_INDIRECT_SP_HALO": ("纯间接光环", "pill-amber"),
+    "SB_CROSS_SKU_HALO_SUSPECT": ("跨品光环疑似", "pill-amber"),
+    "HIGH_INDIRECT_DOMINATED": ("高间接主导", "pill-orange"),
+    "MIXED_INDIRECT_WATCH": ("混合变体观察", "pill-teal"),
+    "DIRECT_VERIFIED": ("直接转化", "pill-green"),
+}
+
 
 # =============================================================================
 # 2. Utility & Auto-Discovery Helpers
@@ -190,7 +209,8 @@ def discover_companions(
     action_plan_tsv: Optional[str],
     macro_json: Optional[str],
     output: Optional[str],
-) -> Tuple[Optional[Path], Optional[Path], Optional[Path], Path]:
+    watch_tsv: Optional[str] = None,
+) -> Tuple[Optional[Path], Optional[Path], Optional[Path], Path, Optional[Path]]:
     parent = report_path.parent
     name = report_path.name
     m = re.match(r"^(.+?)-ads-playbook(?:-(\d{8}-\d{6}))?\.md$", name, re.I)
@@ -218,8 +238,25 @@ def discover_companions(
     b_path = _find(bulk_tsv, "bulk-adjustments", ".tsv")
     a_path = _find(action_plan_tsv, "action-plan-details", ".tsv")
     m_path = _find(macro_json, "macro-scorecard", ".json")
+    w_path = _find(watch_tsv, "conflict-converting-watch", ".tsv")
+    if w_path is None and not watch_tsv:
+        fallback_watch: List[Path] = []
+        if ts:
+            fallback_watch.append(parent / f"{prefix}-conflict_converting_watch-{ts}.tsv")
+        fallback_watch.append(parent / "conflict_converting_watch.tsv")
+        if b_path is not None:
+            fallback_watch.append(b_path.parent / "conflict_converting_watch.tsv")
+        fallback_watch.append(parent.parent / "work" / "lx-ads" / "analysis" / "conflict_converting_watch.tsv")
+        for cand_w in fallback_watch:
+            if cand_w.exists():
+                w_path = cand_w
+                break
+        if w_path is None and ts:
+            globs_w = sorted(parent.glob(f"*conflict_converting_watch*{ts}*.tsv"))
+            if globs_w:
+                w_path = globs_w[-1]
     out_path = Path(output) if output else report_path.with_suffix(".html")
-    return b_path, a_path, m_path, out_path
+    return b_path, a_path, m_path, out_path, w_path
 
 
 def load_tsv(path: Optional[Path]) -> List[Dict[str, str]]:
@@ -365,7 +402,7 @@ def fuse_bulk_and_plan(
 
         m_inh = re.search(r"\[待执行继承·连续(\d+)天\]", reason)
         inherit_days = int(m_inh.group(1)) if m_inh else 0
-        m_exc = re.search(r"\[例外\s*(E[1-5])[^\]]*\]", reason)
+        m_exc = re.search(r"\[例外\s*(E[1-5][a-z]?)[^\]]*\]", reason)
         exc_code = m_exc.group(1) if m_exc else ""
 
         fused.append({
@@ -675,6 +712,7 @@ def parse_campaign_block(index: int, name: str, block_md: str, wh_title: str) ->
         "notes_md": "\n".join(notes_lines).strip(),
         "actions": [],
         "hold_entities": [],
+        "watch_rows": [],
     }
 
 
@@ -925,6 +963,7 @@ def parse_campaign_params(
 def parse_section_5(
     sec5_body: str,
     fused_actions: List[Dict[str, Any]],
+    watch_rows: Optional[List[Dict[str, str]]] = None,
 ) -> Dict[str, Any]:
     """Parse Section 5 into warehouse groups, structured campaign cards, trailing subsections, and global actions."""
     h3_matches = list(re.finditer(r"^###\s+(.+)$", sec5_body, re.M))
@@ -964,11 +1003,13 @@ def parse_section_5(
     else:
         _process_h3_block("5.1 全部广告活动", sec5_body)
 
-    # Index campaigns by exact name
+    # Index campaigns by exact name (and case-insensitive fallback for read-only watch rows)
     camp_by_name: Dict[str, Dict[str, Any]] = {c["name"]: c for c in all_camps}
+    camp_by_low: Dict[str, Dict[str, Any]] = {c["name"].lower(): c for c in all_camps}
 
     global_ngrams: List[Dict[str, Any]] = []
     global_other: List[Dict[str, Any]] = []
+    global_watch_rows: List[Dict[str, str]] = []
 
     for act in fused_actions:
         cname = act["campaign"]
@@ -978,6 +1019,16 @@ def parse_section_5(
             camp_by_name[cname]["actions"].append(act)
         else:
             global_other.append(act)
+
+    for wr in (watch_rows or []):
+        wc = (wr.get("campaign") or "").strip()
+        if not wc and not (wr.get("query") or "").strip():
+            continue
+        target_c = camp_by_name.get(wc) or camp_by_low.get(wc.lower())
+        if target_c is not None:
+            target_c["watch_rows"].append(wr)
+        else:
+            global_watch_rows.append(wr)
 
     # Fuse markdown entity metadata into each campaign's actions & build hold list
     prio_rank = {"P0": 0, "P1": 1, "P2": 2}
@@ -1113,6 +1164,7 @@ def parse_section_5(
         "trailing_subs": trailing_subs,
         "global_ngrams": global_ngrams,
         "global_other": global_other,
+        "global_watch_rows": global_watch_rows,
     }
 
 
@@ -1122,7 +1174,7 @@ def parse_section_5(
 
 def clean_display_reason(reason: str) -> str:
     s = reason.strip()
-    s = re.sub(r"^(?:\[例外\s*E[1-5][^\]]*\]\s*)+", "", s)
+    s = re.sub(r"^(?:\[例外\s*E[1-5][a-z]?[^\]]*\]\s*)+", "", s)
     s = re.sub(r"^(?:\[待执行继承·连续\d+天\]\s*)+", "", s)
     return s.strip()
 
@@ -1184,11 +1236,19 @@ def extract_action_metrics(act: Dict[str, Any], target_acos: float) -> str:
             row1_chips.append(f'<span class="m-chip" title="{esc(xy_tip)}">{esc(xy_short)}</span>')
 
     row2_chips: List[str] = []
-    # 30d spend & orders / clicks
+    # 30d spend & orders / clicks (v2.3.1: capture both '3点击1单'/'1点击1订单' without losing order count)
     m_30s = re.search(r"30[d天][^$]{0,8}\$([\d,]+\.\d+|\d+)", perf_src)
-    m_30o = re.search(r"(?:出单\s*|/\s*|,\s*|\s)(\d+)\s*单", perf_src)
+    m_30o = re.search(r"(?:(?<=点击)\s*|(?:出单\s*|/\s*|[,，]\s*|\s))(\d+)\s*订?单", perf_src)
     m_clk = re.search(r"(\d+)\s*点(?:击)?", perf_src)
-    if m_30s and m_30o:
+    rendered_zero_in_chip = False
+    if m_30s and m_clk and m_30o:
+        zero_chip_cls = " acos-bad" if m_30o.group(1) == "0" else ""
+        if m_30o.group(1) == "0":
+            rendered_zero_in_chip = True
+        row2_chips.append(
+            f'<span class="m-chip{zero_chip_cls}">30d ${m_30s.group(1)} · {m_clk.group(1)}点{m_30o.group(1)}单</span>'
+        )
+    elif m_30s and m_30o:
         row2_chips.append(f'<span class="m-chip">30d ${m_30s.group(1)} · {m_30o.group(1)}单</span>')
     elif m_30s and m_clk:
         row2_chips.append(f'<span class="m-chip">30d ${m_30s.group(1)} · {m_clk.group(1)}点</span>')
@@ -1196,8 +1256,8 @@ def extract_action_metrics(act: Dict[str, Any], target_acos: float) -> str:
         row2_chips.append(f'<span class="m-chip">30d ${m_30s.group(1)}</span>')
     else:
         # e.g. "30d表现: 6单, ACOS=11.3%, 7d=2单" or "日预算 $25.00 (14d 花费 $237.1, 14单)"
-        m_win_sp = re.search(r"(14|7|30)d\s*花费\s*\$([\d,]+\.\d+|\d+)(?:[,，\s]*(\d+)\s*单)?", perf_src)
-        m_30_perf_o = re.search(r"30d表现[：:\s]*(\d+)\s*单", perf_src)
+        m_win_sp = re.search(r"(14|7|30)d\s*花费\s*\$([\d,]+\.\d+|\d+)(?:[,，\s]*(\d+)\s*订?单)?", perf_src)
+        m_30_perf_o = re.search(r"30d表现[：:\s]*(\d+)\s*订?单", perf_src)
         if m_win_sp:
             od_s = f" · {m_win_sp.group(3)}单" if m_win_sp.group(3) else ""
             row2_chips.append(
@@ -1205,7 +1265,7 @@ def extract_action_metrics(act: Dict[str, Any], target_acos: float) -> str:
             )
         elif m_30_perf_o:
             row2_chips.append(f'<span class="m-chip">30d {m_30_perf_o.group(1)}单</span>')
-            m_7o = re.search(r"7d\s*[=：:]\s*(\d+)\s*单", perf_src)
+            m_7o = re.search(r"7d\s*[=：:]\s*(\d+)\s*订?单", perf_src)
             if m_7o:
                 row2_chips.append(f'<span class="m-chip">7d {m_7o.group(1)}单</span>')
 
@@ -1216,7 +1276,7 @@ def extract_action_metrics(act: Dict[str, Any], target_acos: float) -> str:
         av = parse_float(m_ac.group(1))
         cls = acos_class(av, target_acos, False)
         row2_chips.append(f'<span class="m-chip {cls}">ACOS {m_ac.group(1)}%</span>')
-    elif zero_ord and (m_30s or m_clk):
+    elif zero_ord and (m_30s or m_clk) and not rendered_zero_in_chip:
         row2_chips.append('<span class="m-chip acos-bad">0单</span>')
 
     # CVR / CVR_adj
@@ -1520,11 +1580,127 @@ def render_action_row(act: Dict[str, Any], camp: Optional[Dict[str, Any]], targe
 # 7. Campaign Card & Section 5 HTML Builders
 # =============================================================================
 
+def _parse_watch_acos(val: Any) -> Optional[float]:
+    s = "" if val is None else str(val).strip()
+    if not s or "--" in s or "0单" in s or "0订单" in s:
+        return None
+    fv = parse_float(s)
+    return fv if (fv is not None and 0.0 <= fv < 900.0) else None
+
+
+def render_conflict_watch_drawer(watch_rows: List[Dict[str, str]], target_acos: float) -> str:
+    """v2.3.1: Render a read-only collapsible watch drawer for converting mismatch search terms.
+    Intentionally contains ZERO actionable checkboxes so mutation tracking stays 100% pure."""
+    if not watch_rows:
+        return ""
+    tr_htmls: List[str] = []
+    cnt_indirect = 0
+    cnt_direct = 0
+    for wr in watch_rows:
+        q = (wr.get("query") or "").strip()
+        bucket = (wr.get("bucket") or "").strip()
+        comp_lvl = (wr.get("compliance_level") or "").strip()
+        clk_v = parse_float(wr.get("clicks"))
+        ord_v = parse_float(wr.get("orders"))
+        sp_v = parse_float(wr.get("spend"))
+        dir_o = parse_float(wr.get("direct_orders"))
+        ind_o = parse_float(wr.get("indirect_orders"))
+        tot_acos_v = _parse_watch_acos(wr.get("total_acos"))
+        dir_acos_v = _parse_watch_acos(wr.get("direct_acos"))
+        cvr_v = parse_float(wr.get("cvr"))
+        attr_raw = (wr.get("attribution_status") or "").strip().upper()
+        disp_raw = (wr.get("watch_disposition") or "").strip().upper()
+        tgt_exact = (wr.get("target_exact_campaign") or "").strip()
+        reason_w = (wr.get("reason") or "").strip()
+
+        if disp_raw == "WATCH_INDIRECT_VARIANT_HALO" or attr_raw in ("PURE_INDIRECT_SP_HALO", "SB_CROSS_SKU_HALO_SUSPECT"):
+            cnt_indirect += 1
+        else:
+            cnt_direct += 1
+
+        clk_s = f"{int(clk_v)}点" if clk_v is not None else "--"
+        ord_s = f"{int(ord_v)}单" if ord_v is not None else "--"
+        sp_s = fmt_usd(sp_v)
+        metrics_parts = [f'<span class="m-chip">{clk_s} · {ord_s} · {sp_s}</span>']
+        if tot_acos_v is not None:
+            acls = acos_class(tot_acos_v, target_acos, False)
+            metrics_parts.append(f'<span class="m-chip {acls}">总ACOS {tot_acos_v:.1f}%</span>')
+        if dir_acos_v is not None and (dir_o is None or dir_o > 0) and (tot_acos_v is None or abs(dir_acos_v - tot_acos_v) >= 0.2):
+            dcls = acos_class(dir_acos_v, target_acos, False)
+            metrics_parts.append(f'<span class="m-chip {dcls}">直ACOS {dir_acos_v:.1f}%</span>')
+        if cvr_v is not None and cvr_v > 0:
+            metrics_parts.append(f'<span class="m-chip">CVR {cvr_v:.1f}%</span>')
+
+        d_cnt = int(dir_o) if dir_o is not None else 0
+        i_cnt = int(ind_o) if ind_o is not None else 0
+        attr_lbl, attr_cls = WATCH_ATTRIBUTION_META.get(
+            attr_raw,
+            ("纯间接光环", "pill-amber") if (d_cnt == 0 and i_cnt > 0) else (
+                ("直接转化", "pill-green") if d_cnt > 0 else (attr_raw or "待核验", "pill-slate")
+            ),
+        )
+        attr_html = (
+            f'<div class="metric-row"><span class="badge {attr_cls}">{esc(attr_lbl)}</span></div>'
+            f'<div class="mono" style="font-size:11px;color:var(--text-muted,#64748B);">直 {d_cnt}单 / 间 {i_cnt}单</div>'
+        )
+
+        disp_lbl, disp_cls = WATCH_DISPOSITION_META.get(disp_raw, (disp_raw or "保留观察", "pill-amber"))
+        tgt_sub = (
+            f'<div style="font-size:11px;color:var(--text-muted,#64748B);margin-top:3px;">→ <span class="mono">{esc(tgt_exact)}</span></div>'
+            if tgt_exact and tgt_exact not in ("--", "NONE", "N/A")
+            else ""
+        )
+        disp_html = f'<span class="badge {disp_cls}">{esc(disp_lbl)}</span>{tgt_sub}'
+
+        meta_tags = [x for x in (comp_lvl, bucket) if x and x != "--"]
+        meta_sub = (
+            f'<div style="font-size:10.5px;color:var(--text-muted,#64748B);margin-top:3px;" class="mono">{esc(" · ".join(meta_tags))}</div>'
+            if meta_tags
+            else ""
+        )
+        copy_q_btn = (
+            f'<button type="button" class="btn-copy-mini" data-copy="{esc(q)}" '
+            f'data-copy-label="观察词" onclick="copyFromBtn(this)">📋</button>'
+            if q
+            else ""
+        )
+
+        tr_htmls.append(
+            f'<tr class="watch-row">'
+            f'<td><div class="entity-head"><span class="mono"><b>{esc(q)}</b></span>{copy_q_btn}</div>{meta_sub}</td>'
+            f'<td><div class="metric-row">{"".join(metrics_parts)}</div></td>'
+            f'<td>{attr_html}</td>'
+            f'<td>{disp_html}</td>'
+            f'<td>{enhance_inline_html(esc(reason_w or "--"))}</td>'
+            f'</tr>'
+        )
+
+    sub_pills: List[str] = []
+    if cnt_direct:
+        sub_pills.append(f'<span class="badge pill-amber">直接带单观察 ×{cnt_direct}</span>')
+    if cnt_indirect:
+        sub_pills.append(f'<span class="badge pill-teal">间接变体观察 ×{cnt_indirect}</span>')
+    pills_html = f'<span style="display:inline-flex;gap:5px;flex-wrap:wrap;">{"".join(sub_pills)}</span>' if sub_pills else ""
+
+    return (
+        f'<details class="watch-box">'
+        f'<summary>'
+        f'<span>👁 冲突带单观察池 ({len(watch_rows)}) — 只读观察，不触发批量修改（点击展开明细）</span>'
+        f'{pills_html}'
+        f'</summary>'
+        f'<div class="watch-table-wrap"><table class="watch-table">'
+        f'<thead><tr><th>搜索词 (Query)</th><th>30d 实绩 (点击 / 单量 / 花费 / ACOS)</th>'
+        f'<th>直 / 间接归因</th><th>观察处置</th><th>观察理由</th></tr></thead>'
+        f'<tbody>{"".join(tr_htmls)}</tbody></table></div></details>'
+    )
+
+
 def render_campaign_card(camp: Dict[str, Any], target_acos: float) -> str:
     p = camp["params"]
     cid = camp["id"]
     cname = camp["name"]
     status = camp["status"]
+    watch_rows = camp.get("watch_rows") or []
     collapsed_cls = " is-collapsed" if status == "hold" else ""
 
     # Header action summary badges
@@ -1536,6 +1712,8 @@ def render_campaign_card(camp: Dict[str, Any], target_acos: float) -> str:
 
     if not camp["has_change"]:
         badges.append('<span class="badge pill-slate">🔒 今日保持不动</span>')
+        if watch_rows:
+            badges.append(f'<span class="badge pill-teal" title="数据优先保护：带单冲突词仅观察不执行批量否定">👁 冲突观察 ×{len(watch_rows)}</span>')
         # Add concise 30d/7d snippet in hold bar
         if p["windows"]:
             w0 = p["windows"][0]
@@ -1575,6 +1753,8 @@ def render_campaign_card(camp: Dict[str, Any], target_acos: float) -> str:
             badges.append(f'<span class="badge pill-blue">🌱 收割 ×{cnt_harv}</span>')
         if cnt_probe_conflict:
             badges.append(f'<span class="badge pill-amber">🧪 冲突观察 ×{cnt_probe_conflict}</span>')
+        if watch_rows:
+            badges.append(f'<span class="badge pill-teal" title="数据优先保护：带单冲突词仅观察不执行批量否定">👁 冲突观察 ×{len(watch_rows)}</span>')
         badges.append(f'<span class="camp-prog-badge" data-camp-prog="{cid}">0/{len(camp["actions"])}</span>')
 
     # --- 4-Cell Parameter Dashboard ---
@@ -1707,6 +1887,9 @@ def render_campaign_card(camp: Dict[str, Any], target_acos: float) -> str:
             f'<tbody>{"".join(h_rows)}</tbody></table></div></details>'
         )
 
+    # Read-Only Conflict Converting Watch Drawer (v2.3.1, zero checkboxes)
+    watch_html = render_conflict_watch_drawer(watch_rows, target_acos)
+
     # Extra Notes Footer
     notes_html = ""
     if camp["notes_md"]:
@@ -1716,6 +1899,7 @@ def render_campaign_card(camp: Dict[str, Any], target_acos: float) -> str:
     ent_words = " ".join(
         [a["target_entity"] for a in camp["actions"]]
         + [h["entity"] for h in camp["hold_entities"]]
+        + [(wr.get("query") or "") for wr in watch_rows]
     )
     search_attr = esc(f"{cname} {camp['conclusion']} {ent_words}".lower())
     tags_attr = esc(" ".join(camp["filter_tags"]))
@@ -1734,7 +1918,7 @@ def render_campaign_card(camp: Dict[str, Any], target_acos: float) -> str:
         f'</div>'
         f'<div class="camp-body">'
         f'<div class="param-grid">{box1}{box2}{box3}{box4}</div>'
-        f'{timing_banner}{action_table_html}{hold_html}{notes_html}'
+        f'{timing_banner}{action_table_html}{watch_html}{hold_html}{notes_html}'
         f'</div></article>'
     )
 
@@ -1976,7 +2160,7 @@ def enhance_inline_html(html_str: str) -> str:
             chunk,
         )
         chunk = re.sub(
-            r"\b(DEFEND|OOB|E[1-5]|MIXED_INDIRECT_WATCH)\b",
+            r"\b(DEFEND|OOB|E[1-5][a-z]?|MIXED_INDIRECT_WATCH|CONFLICT_CONVERTING_WATCH|CONFLICT_INDIRECT_WATCH)\b",
             r'<span class="inline-tag pill-amber">\1</span>',
             chunk,
         )
@@ -2469,6 +2653,19 @@ def render_sidebar(sections: List[Dict[str, Any]], sec5: Dict[str, Any]) -> str:
     """
 
 
+WATCH_EXTRA_CSS = """
+.pill-teal{background:#F0FDFA;color:#0F766E;border:1px solid #99F6E4}
+.watch-box{border:1px solid #FDE68A;border-left:4px solid #0D9488;border-radius:10px;background:#FFFDF5;overflow:hidden}
+.watch-box summary{padding:8px 12px;font-size:12.5px;font-weight:700;color:#0F766E;cursor:pointer;user-select:none;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.watch-box summary:hover{background:#F0FDFA}
+.watch-table-wrap{border-top:1px solid #FDE68A;overflow-x:auto;background:#fff}
+.watch-table{width:100%;border-collapse:collapse;font-size:12px}
+.watch-table th{background:#F0FDFA;color:#0F766E;padding:6px 9px;text-align:left;border-bottom:1px solid #CCFBF1;white-space:nowrap}
+.watch-table td{padding:7px 9px;border-bottom:1px solid #F1F5F9;vertical-align:top;color:var(--text-secondary,#334155)}
+.watch-table tbody tr:last-child td{border-bottom:none}
+"""
+
+
 def load_template_css_and_js() -> Tuple[str, str]:
     """Read shared CSS from sibling references/report-template.html if available, else fallback."""
     tpl = Path(__file__).resolve().parent.parent / "references" / "report-template.html"
@@ -2476,8 +2673,8 @@ def load_template_css_and_js() -> Tuple[str, str]:
         txt = tpl.read_text(encoding="utf-8")
         m_css = re.search(r"<style>(.*?)</style>", txt, re.S)
         if m_css:
-            return m_css.group(1), INLINE_JS
-    return FALLBACK_CSS, INLINE_JS
+            return m_css.group(1) + "\n" + WATCH_EXTRA_CSS, INLINE_JS
+    return FALLBACK_CSS + "\n" + WATCH_EXTRA_CSS, INLINE_JS
 
 
 INLINE_JS = r"""
@@ -2839,13 +3036,14 @@ def build_html(
     bulk_rows: List[Dict[str, str]],
     plan_rows: List[Dict[str, str]],
     macro: Dict[str, Any],
+    watch_rows: Optional[List[Dict[str, str]]] = None,
 ) -> str:
     preamble, sections = split_markdown_sections(md_text)
     meta = extract_report_meta(preamble, md_text, macro, report_path)
     fused_actions = fuse_bulk_and_plan(bulk_rows, plan_rows)
 
     sec5_raw = next((s["body"] for s in sections if s["num"] == 5), "")
-    sec5 = parse_section_5(sec5_raw, fused_actions)
+    sec5 = parse_section_5(sec5_raw, fused_actions, watch_rows=watch_rows)
     css, js = load_template_css_and_js()
 
     stage_lbl, stage_cls = STAGE_META.get(meta["stage_mode"], (meta["stage_mode"], "badge-stage-GROWTH"))
@@ -2955,6 +3153,7 @@ def main() -> int:
     ap.add_argument("--bulk-tsv", default=None, help="Optional path to *-bulk-adjustments-*.tsv")
     ap.add_argument("--action-plan-tsv", default=None, help="Optional path to *-action-plan-details-*.tsv")
     ap.add_argument("--macro-json", default=None, help="Optional path to *-macro-scorecard-*.json")
+    ap.add_argument("--watch-tsv", default=None, help="Optional path to conflict_converting_watch.tsv / *-conflict-converting-watch-*.tsv")
     ap.add_argument("--output", default=None, help="Optional output .html path (default: same path with .html)")
     args = ap.parse_args()
 
@@ -2963,21 +3162,22 @@ def main() -> int:
         print(f"[ERROR] Report not found: {report_path}", file=sys.stderr)
         return 1
 
-    b_path, a_path, m_path, out_path = discover_companions(
-        report_path, args.bulk_tsv, args.action_plan_tsv, args.macro_json, args.output
+    b_path, a_path, m_path, out_path, w_path = discover_companions(
+        report_path, args.bulk_tsv, args.action_plan_tsv, args.macro_json, args.output, args.watch_tsv
     )
     md_text = report_path.read_text(encoding="utf-8-sig")
     bulk_rows = load_tsv(b_path)
     plan_rows = load_tsv(a_path)
     macro = load_json(m_path)
+    watch_rows = load_tsv(w_path)
 
-    html_doc = build_html(report_path, md_text, bulk_rows, plan_rows, macro)
+    html_doc = build_html(report_path, md_text, bulk_rows, plan_rows, macro, watch_rows=watch_rows)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(html_doc, encoding="utf-8")
 
     print(
         f"[OK] Rendered HTML cockpit: {out_path} "
-        f"(bulk={len(bulk_rows)}, plan={len(plan_rows)}, macro={'YES' if macro else 'NO'}, size={len(html_doc):,} bytes)"
+        f"(bulk={len(bulk_rows)}, plan={len(plan_rows)}, watch={len(watch_rows)}, macro={'YES' if macro else 'NO'}, size={len(html_doc):,} bytes)"
     )
     return 0
 

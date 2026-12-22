@@ -1070,6 +1070,9 @@ def _pick_nested(obj: dict[str, Any], keys: tuple[str, ...]) -> Any:
         "bidRange",
         "ppcBid",
         "aba",
+        "price",
+        "priceInfo",
+        "priceDistribution",
         "summary",
         "overview",
         "data",
@@ -1205,12 +1208,47 @@ def _parse_keyword_info_response(res: dict[str, Any], fallback_kw: str | None = 
                 ),
             )
         )
+        avg_price_raw = _pick_nested(
+            item,
+            (
+                "avgPrice",
+                "avg_price",
+                "medianPrice",
+                "median_price",
+                "averagePrice",
+                "average_price",
+                "meanPrice",
+                "marketPrice",
+                "market_price",
+                "sellingPrice",
+                "selling_price",
+            ),
+        )
+        avg_price_val = _parse_optional_pos_float(avg_price_raw)
+        if avg_price_val is None:
+            for p_sub_k in ("price", "priceInfo", "priceDistribution"):
+                p_sub = item.get(p_sub_k)
+                if isinstance(p_sub, dict):
+                    for pk in ("avgPrice", "avg_price", "medianPrice", "median_price", "avg", "median", "mid", "display", "value"):
+                        cand_p = _parse_optional_pos_float(p_sub.get(pk))
+                        if cand_p is not None:
+                            avg_price_val = cand_p
+                            break
+                elif p_sub_k == "price":
+                    cand_p = _parse_optional_pos_float(p_sub)
+                    if cand_p is not None:
+                        avg_price_val = cand_p
+                if avg_price_val is not None:
+                    break
+        if avg_price_val is not None:
+            avg_price_val = round(avg_price_val, 2)
         parsed[kw_low] = {
             "keyword": kw_low,
             "market_cvr": market_cvr,
             "search_volume": search_vol,
             "monthly_searches": search_vol,
             "cpc": cpc_val,
+            "avg_price": avg_price_val,
             "click_concentration": click_conc,
             "aba_rank": aba_rank,
             "source": "xydc_get_keyword_info",
@@ -1243,6 +1281,7 @@ def fetch_keyword_market_info(
             "search_volume": int | None,
             "monthly_searches": int | None,
             "cpc": float | None,
+            "avg_price": float | None,
             "click_concentration": float | None,
             "aba_rank": int | None,
             "source": "xydc_get_keyword_info",

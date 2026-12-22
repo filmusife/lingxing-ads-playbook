@@ -1,22 +1,31 @@
 {
-  "schema_version": "1.0.0",
-  "snapshot_date": "2026-12-13",
-  "pst_cutoff_date": "2026-12-11",
-  "skill_version_audited": "v2.2.2",
+  "schema_version": "1.1.0",
+  "snapshot_date": "2026-12-21",
+  "pst_cutoff_date": "2026-12-20",
+  "skill_version_audited": "v2.3.1",
   "baseline_provenance": {
-    "prior_snapshot_existed": false,
+    "prior_snapshot_existed": true,
+    "prior_snapshot_path": "~/.gemini/config/skills/lingxing-ads-playbook/references/mcp_capability_snapshot.json",
+    "prior_snapshot_sha256": "2261552505f31442cea83a6200b3a392f5ecc0c79d7c21c8b78666cfe674f46e",
+    "prior_snapshot_date": "2026-12-13",
     "constructed_from": [
-      "C:\\Users\\Administrator\\.gemini\\config\\skills\\lingxing-ads-playbook\\references\\tool-params.md",
-      "<WORKSPACE_DIR>/_calibration/20261205-211600/work/mcp_capability_audit.json",
-      "<WORKSPACE_DIR>/_calibration/20261208-114000/work/live_schemas_20261208.json"
+      "~/.gemini/config/skills/lingxing-ads-playbook/references/mcp_capability_snapshot.json",
+      "~/.gemini/config/skills/lingxing-ads-playbook/references/tool-params.md",
+      "<WORKSPACE_DIR>/_calibration/20261221-181756/work/mcp/live_schemas_20261221.json",
+      "<WORKSPACE_DIR>/_calibration/20261221-181756/work/mcp/live_probes_20261221.json",
+      "<WORKSPACE_DIR>/_calibration/20261221-181756/work/mcp/live_probes_extra_20261221.json"
     ]
   },
   "diff_summary": {
     "breaking_count": 0,
-    "valuable_count": 10,
+    "valuable_new_count": 5,
+    "valuable_baseline_carried_count": 10,
     "neutral_group_count": 4,
-    "doc_telemetry_hygiene_count": 5,
-    "polluted_recent_reports_count": 0
+    "q2_archived_negatives_root_causes_count": 5,
+    "q1_14d_placement_supported": true,
+    "polluted_recent_reports_count": 0,
+    "xydc_schema_changes_count": 0,
+    "xydc_billed_credits_used": 0
   },
   "lingxing_mcp": {
     "meta_tools": [
@@ -26,11 +35,12 @@
       "search"
     ],
     "meta_tools_sha256": "8771b07ab5ab71e27683428e276459029c3cc35d3d0b79007bc96a4791b002e1",
-    "published_tool_count": 1273,
-    "published_read_count": 972,
-    "published_write_count": 301,
-    "published_delta_vs_20261205": 166,
-    "published_catalog_ids_sha256": "68efef58dea6847c71711765707432e857030dda4fc6a6a032c06c34b2dc10ba",
+    "published_tool_count": 1657,
+    "published_read_count": 1204,
+    "published_write_count": 453,
+    "published_delta_vs_20261213": 384,
+    "published_removed_vs_20261213": 0,
+    "published_catalog_ids_sha256": "a7b6190146dc28e9454b47057e0bf0c844e8e97b16bf767dce0b24334555c958",
     "active_tools_count": 27,
     "active_tools": {
       "ad_auth_shops": {
@@ -378,7 +388,8 @@
           }
         },
         "input_schema_sha256": "0b3bee7624054d3db3c51b417ca89ec54ef7bbddf06482c599ee8e276d19f79d",
-        "verified_live_keys_note": "Returns placement/predicate/predicate_name (no placement_name, no spend_rate); acos/cvr/ctr are percentage strings (e.g. '22.83'=22.83%)"
+        "verified_live_keys_note": "Returns placement/predicate/predicate_name (no placement_name, no spend_rate); acos/cvr/ctr are percentage strings (e.g. '22.83'=22.83%)",
+        "verified_20261221_14d_window": "Arbitrary 14d windows verified live (2026-12-07..2026-12-20: 73 rows, $11,174.33; 2026-11-23..2026-12-06: 73 rows, $7,191.92; includes OFF AMAZON & 74 unchanged keys; code=1)."
       },
       "get_sb_campaign_placement_report": {
         "tool_id": "get_sb_campaign_placement_report",
@@ -447,7 +458,8 @@
           }
         },
         "input_schema_sha256": "93e3ff422fed69fa9bb3adbbadc96a33fcb089ef8183510036d48a7b63dfb8fc",
-        "verified_live_keys_note": "Returns spends, bn_orders, bn_orders_percentage, bn_sales, dpv, video_5second_views, vtr, vctr; code=1 success"
+        "verified_live_keys_note": "Returns spends, bn_orders, bn_orders_percentage, bn_sales, dpv, video_5second_views, vtr, vctr; code=1 success",
+        "verified_20261221_14d_window": "14d window verified live (2026-12-07..2026-12-20: 53 rows, $18,089.00, 3,761 orders; 91 unchanged keys incl. bn_* / dpv / vtr / vctr; code=1)."
       },
       "ad_campaign_group_report": {
         "tool_id": "ad_campaign_group_report",
@@ -2166,13 +2178,13 @@
       },
       "ad_sp_negative_keyword_profile_list": {
         "tool_id": "ad_sp_negative_keyword_profile_list",
-        "display_name": "SP 否定关键词-查询列表",
+        "display_name": "SP 否定关键词-查询店铺列表",
         "tool_type": "read",
         "additional_properties": false,
         "required": [
           "profile_id"
         ],
-        "property_count": 6,
+        "property_count": 8,
         "properties": {
           "accurate": {
             "type": "string",
@@ -2184,6 +2196,12 @@
           },
           "keyword": {
             "type": "string"
+          },
+          "length": {
+            "type": "integer",
+            "maximum": 200,
+            "minimum": 1,
+            "default": 100
           },
           "match_type": {
             "type": "string",
@@ -2200,6 +2218,11 @@
               "ad_group"
             ]
           },
+          "page": {
+            "type": "integer",
+            "minimum": 1,
+            "default": 1
+          },
           "profile_id": {
             "type": "string"
           },
@@ -2207,21 +2230,18 @@
             "type": "string"
           }
         },
-        "input_schema_sha256": "18865a64deb6a0ba449e9d794ec11e065b9bcfc4d854b1a4101dae0374acc9cc",
-        "has_pagination": false,
-        "has_campaign_filter": false,
-        "has_portfolio_filter": false,
-        "note_20261213": "displayName normalized (-查询店铺列表 -> -查询列表); inputSchema unchanged vs 2026-12-08"
+        "input_schema_sha256": "dd1e9cca43e229e9b8ba0daae7b1a662a4515a62986eecff46d369cd61c6045a",
+        "verified_20261221_pagination": "page (min=1, default=1) + length (1..200, default=100) added upstream; state supports 'enabled', 'archived', 'enabled_archived', or omit for all states; SP profile_list enforces per-minute rate limit code=99104 ('请求太频繁')."
       },
       "ad_sp_negative_target_profile_list": {
         "tool_id": "ad_sp_negative_target_profile_list",
-        "display_name": "SP 否定投放-查询列表",
+        "display_name": "SP 否定投放-查询店铺列表",
         "tool_type": "read",
         "additional_properties": false,
         "required": [
           "profile_id"
         ],
-        "property_count": 12,
+        "property_count": 14,
         "properties": {
           "accurate": {
             "type": "string",
@@ -2238,6 +2258,12 @@
           "campaign_id": {
             "type": "array",
             "items_type": "string"
+          },
+          "length": {
+            "type": "integer",
+            "maximum": 200,
+            "minimum": 1,
+            "default": 100
           },
           "negativeDateType": {
             "type": "string"
@@ -2257,6 +2283,11 @@
               "asinSameAs",
               "asinBrandSameAs"
             ]
+          },
+          "page": {
+            "type": "integer",
+            "minimum": 1,
+            "default": 1
           },
           "portfolio_id": {
             "type": "array",
@@ -2278,15 +2309,12 @@
             "type": "string"
           }
         },
-        "input_schema_sha256": "c2c3fd81b97195be35e63cbf70d520637015fe217b857a459e4bbcf6dbe5e9e7",
-        "has_pagination": false,
-        "has_campaign_filter": true,
-        "has_portfolio_filter": true,
-        "note_20261213": "displayName normalized (-查询店铺列表 -> -查询列表); inputSchema unchanged vs 2026-12-08"
+        "input_schema_sha256": "fd1186cb328c6fcb7e12735344c27bcc017db386edaf8fa81618052f2a62764c",
+        "verified_20261221_pagination": "page (min=1, default=1) + length (1..200, default=100) added upstream; state supports 'enabled', 'archived', 'enabled_archived', or omit for all states; SP profile_list enforces per-minute rate limit code=99104 ('请求太频繁')."
       },
       "ad_sb_negative_keyword_profile_list": {
         "tool_id": "ad_sb_negative_keyword_profile_list",
-        "display_name": "SB 否定关键词-查询列表",
+        "display_name": "SB 否定关键词-查询店铺列表",
         "tool_type": "read",
         "additional_properties": false,
         "required": [
@@ -2295,7 +2323,7 @@
           "campaign_id",
           "profile_id"
         ],
-        "property_count": 7,
+        "property_count": 9,
         "properties": {
           "accurate": {
             "type": "string",
@@ -2316,8 +2344,19 @@
           "keyword": {
             "type": "string"
           },
+          "length": {
+            "type": "integer",
+            "maximum": 200,
+            "minimum": 1,
+            "default": 100
+          },
           "match_type": {
             "type": "string"
+          },
+          "page": {
+            "type": "integer",
+            "minimum": 1,
+            "default": 1
           },
           "profile_id": {
             "type": "string"
@@ -2326,15 +2365,12 @@
             "type": "string"
           }
         },
-        "input_schema_sha256": "6ef05d78e1c5aa15e65cdf874fa77969ecd5dcfc615d3cbd99c7436055df7c04",
-        "has_pagination": false,
-        "has_campaign_filter": true,
-        "has_portfolio_filter": false,
-        "note_20261213": "displayName normalized (-查询店铺列表 -> -查询列表); inputSchema unchanged vs 2026-12-08"
+        "input_schema_sha256": "c1d32d10d8f8a74a886b991c006ac26d293f0388b95772714a210395ead6c3ee",
+        "verified_20261221_pagination": "page (min=1, default=1) + length (1..200, default=100) added upstream; state supports 'enabled', 'archived', 'enabled_archived', or omit for all states; SP profile_list enforces per-minute rate limit code=99104 ('请求太频繁')."
       },
       "ad_sb_negative_target_profile_list": {
         "tool_id": "ad_sb_negative_target_profile_list",
-        "display_name": "SB 否定商品-查询列表",
+        "display_name": "SB 否定商品-查询店铺列表",
         "tool_type": "read",
         "additional_properties": false,
         "required": [
@@ -2342,7 +2378,7 @@
           "campaign_id",
           "profile_id"
         ],
-        "property_count": 6,
+        "property_count": 8,
         "properties": {
           "ad_group_id": {
             "type": "array",
@@ -2352,8 +2388,19 @@
             "type": "array",
             "items_type": "string"
           },
+          "length": {
+            "type": "integer",
+            "maximum": 200,
+            "minimum": 1,
+            "default": 100
+          },
           "negative_type": {
             "type": "string"
+          },
+          "page": {
+            "type": "integer",
+            "minimum": 1,
+            "default": 1
           },
           "profile_id": {
             "type": "string"
@@ -2365,28 +2412,36 @@
             "type": "string"
           }
         },
-        "input_schema_sha256": "4ac9e9efbd10062f7ef2bc6753c27c41ffe7b76b444859c342237c9faa5f7d1e",
-        "has_pagination": false,
-        "has_campaign_filter": true,
-        "has_portfolio_filter": false,
-        "note_20261213": "displayName normalized (-查询店铺列表 -> -查询列表); inputSchema unchanged vs 2026-12-08"
+        "input_schema_sha256": "dd4ab7d582f46c07e0018467ce956e85979b922c4596310b46df0dd71c686aea",
+        "verified_20261221_pagination": "page (min=1, default=1) + length (1..200, default=100) added upstream; state supports 'enabled', 'archived', 'enabled_archived', or omit for all states; SP profile_list enforces per-minute rate limit code=99104 ('请求太频繁')."
       },
       "ad_sd_negative_target_profile_list": {
         "tool_id": "ad_sd_negative_target_profile_list",
-        "display_name": "SD 否定投放-查询列表",
+        "display_name": "SD 否定投放-查询店铺列表",
         "tool_type": "read",
         "additional_properties": false,
         "required": [
           "campaign_id",
           "profile_id"
         ],
-        "property_count": 5,
+        "property_count": 7,
         "properties": {
           "campaign_id": {
             "type": "string"
           },
+          "length": {
+            "type": "integer",
+            "maximum": 200,
+            "minimum": 1,
+            "default": 100
+          },
           "negative_type": {
             "type": "string"
+          },
+          "page": {
+            "type": "integer",
+            "minimum": 1,
+            "default": 1
           },
           "profile_id": {
             "type": "string"
@@ -2398,11 +2453,8 @@
             "type": "string"
           }
         },
-        "input_schema_sha256": "61e2c063901aeaa2b18cfd1a8a8ca6a15f0c2a2c29fcc3984cdab6168972bf28",
-        "has_pagination": false,
-        "has_campaign_filter": true,
-        "has_portfolio_filter": false,
-        "note_20261213": "displayName normalized (-查询店铺列表 -> -查询列表); inputSchema unchanged vs 2026-12-08"
+        "input_schema_sha256": "bdcd4be82afefe0f85d165cd4512c85cca81ee27fbc81a71766871032cad7ecd",
+        "verified_20261221_pagination": "page (min=1, default=1) + length (1..200, default=100) added upstream; state supports 'enabled', 'archived', 'enabled_archived', or omit for all states; SP profile_list enforces per-minute rate limit code=99104 ('请求太频繁')."
       }
     },
     "deprecated_tools_count": 7,
@@ -2687,7 +2739,7 @@
           }
         },
         "input_schema_sha256": "49014b701e06b8a207f7006f8a2423cfa7a6061653de89dd8e39d6725150ff8d",
-        "verified_units": "curReturnGoodsVolumeRatio & mainReturnReason.reasonRation (sic) are DECIMAL ratios; ncxCount/ncxRate/pcxHealth/returnBadge were SCHEMA_ONLY on US-MODEL-A"
+        "verified_units": "curReturnGoodsVolumeRatio & mainReturnReason.reasonRation (sic) are DECIMAL ratios; ncxCount/ncxRate/pcxHealth/returnBadge were SCHEMA_ONLY on US-MODEL-C"
       },
       "sales_aplus_content_list": {
         "tool_id": "sales_aplus_content_list",
@@ -2819,7 +2871,7 @@
         },
         "input_schema_sha256": "4c146fea4336cc6fa44fb3449c42234567769d8895e5f9f9d4a33268ab199644",
         "probe_status": "PROBE_EMPTY_0_ROWS",
-        "probe_note": "Returned 0/0 rows on US-MODEL-A; connectivity and inputSchema verified, non-empty response fields/units unverified until non-empty sample."
+        "probe_note": "Returned 0/0 rows on US-MODEL-C; connectivity and inputSchema verified, non-empty response fields/units unverified until non-empty sample."
       },
       "query_erp_follow_sale_monitor": {
         "tool_id": "query_erp_follow_sale_monitor",
@@ -2896,7 +2948,7 @@
         },
         "input_schema_sha256": "04ef5dfd1bd0b487eb00840350234e27ff88f69ffc17e4a100ba52cfd77992b6",
         "probe_status": "PROBE_EMPTY_0_ROWS",
-        "probe_note": "Returned 0/0 rows on US-MODEL-A; connectivity and inputSchema verified, non-empty response fields/units unverified until non-empty sample."
+        "probe_note": "Returned 0/0 rows on US-MODEL-C; connectivity and inputSchema verified, non-empty response fields/units unverified until non-empty sample."
       },
       "fba_fee_diff_listing_list": {
         "tool_id": "fba_fee_diff_listing_list",
@@ -3169,7 +3221,432 @@
           }
         },
         "input_schema_sha256": "8f3a3744cf71b780b20344884506f9ec0be29bbe467fb53fa7cb5a91d938aa29",
-        "verified_units": "Returns per-order cost exception text (e.g. '头程成本 = 0', 316 rows/30d on US-MODEL-A)"
+        "verified_units": "Returns per-order cost exception text (e.g. '头程成本 = 0', 316 rows/30d on US-MODEL-C)"
+      },
+      "sales_stats_stockout_daily_history": {
+        "tool_id": "sales_stats_stockout_daily_history",
+        "display_name": "ASIN360-查询商品历史断货",
+        "tool_type": "read",
+        "additional_properties": false,
+        "required": [
+          "beginDate",
+          "endDate",
+          "storeId"
+        ],
+        "property_count": 5,
+        "properties": {
+          "asin": {
+            "type": "string"
+          },
+          "beginDate": {
+            "type": "string"
+          },
+          "endDate": {
+            "type": "string"
+          },
+          "msku": {
+            "type": "string"
+          },
+          "storeId": {
+            "type": "string"
+          }
+        },
+        "input_schema_sha256": "b07ea5537a938bcda3a9ec34cc5363d40c08928cd0ec3385ea8a18f1653d72d7",
+        "verified_units": "data.chartList[] daily {'date':'YYYY-MM-DD','volume':int} historical available stock trajectory (28d verified on B0SAMPLE01, code=1); solves CONF_STOCKOUT historical detection."
+      },
+      "asin360_return_reason_distribution": {
+        "tool_id": "asin360_return_reason_distribution",
+        "display_name": "ASIN360-查询退货原因分布",
+        "tool_type": "read",
+        "additional_properties": false,
+        "required": [
+          "date_end",
+          "date_start",
+          "date_type",
+          "sids",
+          "summary_field"
+        ],
+        "property_count": 23,
+        "properties": {
+          "ad_cost_type": {
+            "type": "string",
+            "enum": [
+              ""
+            ],
+            "default": ""
+          },
+          "asin": {
+            "type": "string"
+          },
+          "attr_value_ids": {
+            "type": "array",
+            "enum": [
+              []
+            ]
+          },
+          "category_id": {
+            "type": "string",
+            "enum": [
+              "-1"
+            ],
+            "default": "-1"
+          },
+          "currency_code": {
+            "type": "string"
+          },
+          "date_end": {
+            "type": "string"
+          },
+          "date_start": {
+            "type": "string"
+          },
+          "date_summary_type": {
+            "type": "string",
+            "enum": [
+              "0",
+              "1",
+              "2",
+              "3"
+            ]
+          },
+          "date_type": {
+            "type": "string",
+            "enum": [
+              "return",
+              "purchase"
+            ]
+          },
+          "developer": {
+            "type": "array",
+            "items_type": "string"
+          },
+          "listing_tag_id": {
+            "type": "string",
+            "enum": [
+              "-1"
+            ],
+            "default": "-1"
+          },
+          "msku": {
+            "type": "string"
+          },
+          "order_types": {
+            "type": "array",
+            "items_type": "string",
+            "items_enum": [
+              "0",
+              "1"
+            ]
+          },
+          "parent_asin": {
+            "type": "string"
+          },
+          "principal_uids": {
+            "type": "array",
+            "items_type": "string"
+          },
+          "product_states": {
+            "type": "array",
+            "items_type": "string",
+            "items_enum": [
+              "0",
+              "1",
+              "2"
+            ]
+          },
+          "purchase_status": {
+            "type": "integer",
+            "enum": [
+              0,
+              1
+            ]
+          },
+          "seller_type": {
+            "type": "integer",
+            "enum": [
+              1
+            ]
+          },
+          "sids": {
+            "type": "string"
+          },
+          "sku": {
+            "type": "string"
+          },
+          "spu": {
+            "type": "string"
+          },
+          "summary_field": {
+            "type": "string",
+            "enum": [
+              "asin",
+              "parent_asin",
+              "msku",
+              "sku",
+              "spu"
+            ]
+          },
+          "turn_on_summary": {
+            "type": "string",
+            "enum": [
+              "0",
+              "1"
+            ]
+          }
+        },
+        "input_schema_sha256": "de61435b20285b15cbeeb535d4de861790b4da6eb26ce8e49fd132026dfa6543",
+        "verified_units": "data.total=14 reasons, data.return_reason_volume[] {'reason':str,'quantity':int,'ratio':float decimal} (verified on B0SAMPLE01, code=1)."
+      },
+      "fba_month_storage_fee_total": {
+        "tool_id": "fba_month_storage_fee_total",
+        "display_name": "月仓储费-按计费月及商品查询合计",
+        "tool_type": "read",
+        "additional_properties": false,
+        "required": [
+          "bid",
+          "cid",
+          "currency_type",
+          "end_date",
+          "length",
+          "mids",
+          "offset",
+          "principal_uid",
+          "search_field",
+          "search_value",
+          "sids",
+          "sort_field",
+          "sort_type",
+          "start_date"
+        ],
+        "property_count": 14,
+        "properties": {
+          "bid": {
+            "type": "string"
+          },
+          "cid": {
+            "type": "string"
+          },
+          "currency_type": {
+            "type": "integer",
+            "enum": [
+              0,
+              1,
+              2
+            ]
+          },
+          "end_date": {
+            "type": "string"
+          },
+          "length": {
+            "type": "integer",
+            "enum": [
+              20,
+              50,
+              100,
+              200
+            ],
+            "maximum": 200
+          },
+          "mids": {
+            "type": "string"
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "principal_uid": {
+            "type": "array",
+            "items_type": "integer"
+          },
+          "search_field": {
+            "type": "string",
+            "enum": [
+              "asin",
+              "fnsku",
+              "msku",
+              "product_name",
+              "local_name",
+              "local_sku"
+            ]
+          },
+          "search_value": {
+            "type": "array",
+            "items_type": "string"
+          },
+          "sids": {
+            "type": "string"
+          },
+          "sort_field": {
+            "type": "string",
+            "enum": [
+              "estimated_monthly_storage_fee",
+              "month_of_charge"
+            ]
+          },
+          "sort_type": {
+            "type": "string",
+            "enum": [
+              "desc",
+              "asc"
+            ]
+          },
+          "start_date": {
+            "type": "string"
+          }
+        },
+        "input_schema_sha256": "76b8dc5823e6b61348b5fba7bc760b478277e66b5e36ebe3f35b4f7baf302040",
+        "verified_units": "total_sum.estimated_monthly_storage_fee USD string ('7932.08'), average_quantity_on_hand, average_quantity_pending_removal, estimated_total_item_volume (verified on B0SAMPLE01, code=1)."
+      },
+      "get_sb_ad_placement_hour_data": {
+        "tool_id": "get_sb_ad_placement_hour_data",
+        "display_name": "SB广告位小时数据",
+        "tool_type": "read",
+        "additional_properties": false,
+        "required": [
+          "report_date"
+        ],
+        "property_count": 3,
+        "properties": {
+          "campaign_id": {
+            "type": "integer"
+          },
+          "campaign_ids": {
+            "type": "array",
+            "items_type": "integer"
+          },
+          "report_date": {
+            "type": "string"
+          }
+        },
+        "input_schema_sha256": "cd759a89911d42bddcdc2b1c36403d194179da8d001557e7020dc64c0ad17b1c",
+        "verified_units": "37 hourly x placement rows on SB campaign <SAMPLE_CAMPAIGN_ID> (2026-12-20, code=1); ctr/cvr/acos are decimal floats, cost/sales/cpc are USD floats."
+      },
+      "get_sp_campaign_amazon_placement_report": {
+        "tool_id": "get_sp_campaign_amazon_placement_report",
+        "display_name": "SP广告活动层级的广告位报告-企业购",
+        "tool_type": "read",
+        "additional_properties": false,
+        "required": [
+          "length",
+          "page",
+          "profile_id",
+          "report_date"
+        ],
+        "property_count": 15,
+        "properties": {
+          "asin": {
+            "type": "array",
+            "items_type": "string"
+          },
+          "bidding_type": {
+            "type": "string"
+          },
+          "campaign_tag_uuid": {
+            "type": "array",
+            "items_type": "string"
+          },
+          "cid": {
+            "type": "array",
+            "items_type": "string"
+          },
+          "length": {
+            "type": "integer",
+            "maximum": 200
+          },
+          "name": {
+            "type": "string"
+          },
+          "page": {
+            "type": "integer"
+          },
+          "parent_asin": {
+            "type": "array",
+            "items_type": "string"
+          },
+          "placement": {
+            "type": "string"
+          },
+          "portfolio_id": {
+            "type": "array",
+            "items_type": "string"
+          },
+          "profile_id": {
+            "type": "string"
+          },
+          "report_date": {
+            "type": "string"
+          },
+          "search_type": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "target_type": {
+            "type": "array",
+            "items_type": "string"
+          }
+        },
+        "input_schema_sha256": "0b3bee7624054d3db3c51b417ca89ec54ef7bbddf06482c599ee8e276d19f79d",
+        "verified_units": "57 B2B placement rows on US-MODEL-B 14d (code=1); acos/cvr/ctr are percentage strings matching get_sp_campaign_placement_report."
+      },
+      "asin360_product_detail": {
+        "tool_id": "asin360_product_detail",
+        "display_name": "ASIN360-查询当前商品详情",
+        "tool_type": "read",
+        "additional_properties": false,
+        "required": [
+          "sids",
+          "summary_field",
+          "turn_on_summary"
+        ],
+        "property_count": 10,
+        "properties": {
+          "asin": {
+            "type": "string"
+          },
+          "currency_code": {
+            "type": "string"
+          },
+          "msku": {
+            "type": "string"
+          },
+          "parent_asin": {
+            "type": "string"
+          },
+          "principal_uids": {
+            "type": "string"
+          },
+          "sids": {
+            "type": "array",
+            "items_type": "integer"
+          },
+          "sku": {
+            "type": "string"
+          },
+          "spu": {
+            "type": "string"
+          },
+          "summary_field": {
+            "type": "string",
+            "enum": [
+              "asin",
+              "parent_asin",
+              "msku",
+              "sku",
+              "spu"
+            ]
+          },
+          "turn_on_summary": {
+            "type": "string",
+            "enum": [
+              "0",
+              "1"
+            ]
+          }
+        },
+        "input_schema_sha256": "2c822c902288fa03e695277b7db847eabe9751000f9942144076ca4a9affd6c4",
+        "verified_units": "Single-ASIN snapshot with reserved_customerorders, afn_inbound_shipped_quantity, price_list[] (verified on B0SAMPLE01, code=1); prerequisite for asin360_* suite."
       }
     },
     "excluded_empty_probes": {
@@ -3233,7 +3710,290 @@
         },
         "input_schema_sha256": "b9fd217d97e0e97ca110db850c4c833a5dbd667ca545e85fda239c03ac167993",
         "probe_status": "PROBE_EMPTY_0_ROWS",
-        "excluded_reason": "Returned 0/0 on US-MODEL-A and not included in VAL-01..10; removed from candidate_valuable_tools per G1 review [M1]."
+        "excluded_reason": "Returned 0/0 on US-MODEL-C and not included in VAL-01..10; removed from candidate_valuable_tools per G1 review [M1]."
+      },
+      "asin360_stock_age_distribution": {
+        "tool_id": "asin360_stock_age_distribution",
+        "display_name": "ASIN360-查询商品库龄分布",
+        "tool_type": "read",
+        "additional_properties": false,
+        "required": [
+          "sids",
+          "summary_field"
+        ],
+        "property_count": 23,
+        "properties": {
+          "ad_cost_type": {
+            "type": "string",
+            "enum": [
+              ""
+            ],
+            "default": ""
+          },
+          "asin": {
+            "type": "string"
+          },
+          "attr_value_ids": {
+            "type": "array",
+            "enum": [
+              []
+            ]
+          },
+          "category_id": {
+            "type": "string",
+            "enum": [
+              "-1"
+            ],
+            "default": "-1"
+          },
+          "currency_code": {
+            "type": "string"
+          },
+          "date_end": {
+            "type": "string"
+          },
+          "date_start": {
+            "type": "string"
+          },
+          "date_summary_type": {
+            "type": "string",
+            "enum": [
+              "0",
+              "1",
+              "2",
+              "3"
+            ]
+          },
+          "date_type": {
+            "type": "string"
+          },
+          "developer": {
+            "type": "array",
+            "items_type": "string"
+          },
+          "listing_tag_id": {
+            "type": "string",
+            "enum": [
+              "-1"
+            ],
+            "default": "-1"
+          },
+          "msku": {
+            "type": "string"
+          },
+          "order_types": {
+            "type": "array",
+            "items_type": "string",
+            "items_enum": [
+              "0",
+              "1"
+            ]
+          },
+          "parent_asin": {
+            "type": "string"
+          },
+          "principal_uids": {
+            "type": "array",
+            "items_type": "string"
+          },
+          "product_states": {
+            "type": "array",
+            "items_type": "string",
+            "items_enum": [
+              "0",
+              "1",
+              "2"
+            ]
+          },
+          "purchase_status": {
+            "type": "integer",
+            "enum": [
+              0,
+              1
+            ]
+          },
+          "seller_type": {
+            "type": "integer",
+            "enum": [
+              1
+            ]
+          },
+          "sids": {
+            "type": "string"
+          },
+          "sku": {
+            "type": "string"
+          },
+          "spu": {
+            "type": "string"
+          },
+          "summary_field": {
+            "type": "string",
+            "enum": [
+              "asin",
+              "parent_asin",
+              "msku",
+              "sku",
+              "spu"
+            ]
+          },
+          "turn_on_summary": {
+            "type": "string",
+            "enum": [
+              "0",
+              "1"
+            ]
+          }
+        },
+        "input_schema_sha256": "3ce72a67dec7ad21eb888953fc727c0fe49d007a646e5608be99afd566368b98",
+        "probe_status": "PROBE_ERROR",
+        "excluded_reason": "Returned code=0, msg='查询异常', data=null on B0SAMPLE01; excluded pending upstream stabilization."
+      },
+      "asin360_keyword_rank_curve": {
+        "tool_id": "asin360_keyword_rank_curve",
+        "display_name": "ASIN360-查询关键词排名曲线",
+        "tool_type": "read",
+        "additional_properties": false,
+        "required": [
+          "asin",
+          "date_end",
+          "date_start",
+          "keyword",
+          "sid",
+          "type"
+        ],
+        "property_count": 6,
+        "properties": {
+          "asin": {
+            "type": "string"
+          },
+          "date_end": {
+            "type": "string"
+          },
+          "date_start": {
+            "type": "string"
+          },
+          "keyword": {
+            "type": "string"
+          },
+          "sid": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "3",
+              "0",
+              "1",
+              "2"
+            ]
+          }
+        },
+        "input_schema_sha256": "ec9d2dca031f8b94845e26e8efd72de4a018401507cdbaac1a345ba8c25b5f50",
+        "probe_status": "PROBE_EMPTY_REQUIRES_BINDING",
+        "excluded_reason": "Returned code=1, list=[], keyword_delete=['coffee grinder'] on B0SAMPLE01; requires LingXing keyword-tracking subscription per ASIN."
+      },
+      "fba_long_storage_fee_list": {
+        "tool_id": "fba_long_storage_fee_list",
+        "display_name": "长期仓储费-查询明细",
+        "tool_type": "read",
+        "additional_properties": false,
+        "required": [
+          "bid",
+          "cid",
+          "currency_type",
+          "end_date",
+          "length",
+          "mids",
+          "offset",
+          "search_field",
+          "search_field_time",
+          "sids",
+          "sort_field",
+          "sort_type",
+          "start_date"
+        ],
+        "property_count": 14,
+        "properties": {
+          "bid": {
+            "type": "string"
+          },
+          "cid": {
+            "type": "string"
+          },
+          "currency_type": {
+            "type": "integer",
+            "enum": [
+              1,
+              2
+            ]
+          },
+          "end_date": {
+            "type": "string"
+          },
+          "length": {
+            "type": "integer",
+            "enum": [
+              20,
+              50,
+              100,
+              200
+            ],
+            "maximum": 200
+          },
+          "mids": {
+            "type": "string"
+          },
+          "offset": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "search_field": {
+            "type": "string",
+            "enum": [
+              "asin",
+              "sku",
+              "fnsku",
+              "product_name",
+              "local_name",
+              "local_sku"
+            ]
+          },
+          "search_field_time": {
+            "type": "string",
+            "enum": [
+              "snapshot_date"
+            ]
+          },
+          "search_value": {
+            "type": "string"
+          },
+          "sids": {
+            "type": "string"
+          },
+          "sort_field": {
+            "type": "string",
+            "enum": [
+              "snapshot_date",
+              "asin",
+              "fnsku",
+              "sku"
+            ]
+          },
+          "sort_type": {
+            "type": "string",
+            "enum": [
+              "desc",
+              "asc"
+            ]
+          },
+          "start_date": {
+            "type": "string"
+          }
+        },
+        "input_schema_sha256": "ecd18c47bb4e2f6d8efe45d9ccd14b1ed2a45ab5e82f972d30f1d3dda3c95208",
+        "probe_status": "PROBE_EMPTY_0_ROWS",
+        "excluded_reason": "Returned code=1, total=0, list=[] on healthy B0SAMPLE01 (no long-term storage surcharge); retain as schema-verified but excluded from active candidate list until tested on >180d SKU."
       }
     }
   },
@@ -3247,7 +4007,7 @@
     "total_tools": 62,
     "instructions_md_sha256": "751394013abfaeb2db847c9847ce5740345d2ed26e0b2bde2787a8d8516fcc48",
     "all_tools_schema_sha256": "03ed6c85d302d2e54da42f0e957df4047fe95c57824e4a59a1b507c74e4ce6d8",
-    "active_tools_count": 7,
+    "active_tools_count": 8,
     "active_tools": {
       "get_account_credit_quota": {
         "tool_name": "get_account_credit_quota",
@@ -3459,6 +4219,31 @@
           "ES",
           "JP"
         ]
+      },
+      "get_keyword_info": {
+        "tool_name": "get_keyword_info",
+        "required": [
+          "country",
+          "keywords"
+        ],
+        "properties": {
+          "country": {
+            "type": "string"
+          },
+          "intent_summary": {
+            "type": "string"
+          },
+          "keywords": {
+            "type": "array"
+          },
+          "user_task": {
+            "type": "string"
+          }
+        },
+        "input_schema_sha256": "afe0c303e92a07c52633eb83697573e4de06775c8d887b37907e61a6bd12c3a8",
+        "description_sha256": "38e57af2e0ecb206477ab42d6c31d22326b0858812e3d94c7c55f6e17e5dcaca",
+        "verified_credit_cost": "1 Credit (1 keyword); weekly cache",
+        "v231_status": "ACTIVE_OPTIONAL_WEEKLY_CACHE (called by xydc_client.py / fetch_ads_bundle.py <=12 core terms)"
       }
     },
     "candidate_valuable_tools": {
@@ -3543,30 +4328,6 @@
         "input_schema_sha256": "0594061161e47683424f9f2ed007dd5bff7c8e6f8254166fe486401b14ccc7df",
         "description_sha256": "48488b18b42ff911ef2abf5b1b51c450f90955053c648bc5abb6b59ab7551a96",
         "verified_credit_cost": "1 Credit (1 keyword x 8 weeks); weekly cache"
-      },
-      "get_keyword_info": {
-        "tool_name": "get_keyword_info",
-        "required": [
-          "country",
-          "keywords"
-        ],
-        "properties": {
-          "country": {
-            "type": "string"
-          },
-          "intent_summary": {
-            "type": "string"
-          },
-          "keywords": {
-            "type": "array"
-          },
-          "user_task": {
-            "type": "string"
-          }
-        },
-        "input_schema_sha256": "afe0c303e92a07c52633eb83697573e4de06775c8d887b37907e61a6bd12c3a8",
-        "description_sha256": "38e57af2e0ecb206477ab42d6c31d22326b0858812e3d94c7c55f6e17e5dcaca",
-        "verified_credit_cost": "1 Credit (1 keyword); weekly cache"
       },
       "get_asin_info": {
         "tool_name": "get_asin_info",
@@ -3712,38 +4473,30 @@
       "search_market_insight_categories": "5490a012f56d3396427f54cb184cc6b851110a126da3b201c50448d758f331ec",
       "search_products": "9900cddf068fcd18361e6db4e6bcbf0f9114940e018d71c6e5f3ce93499d7eb0",
       "translate_keywords": "420fcb74a723bb015814fdc139d246c7d49687bff9a07cefeb54e3e2f49b8692"
-    }
+    },
+    "diff_vs_20261213": "NO_CHANGE (62/62 tools, primary == backup == live == 2026-12-13 baseline, instructions.md SHA-256 identical)",
+    "v231_optional_active_cached_tools": [
+      "get_keyword_info"
+    ]
   },
   "live_probe_verification": {
-    "target_portfolio": "US-MODEL-A",
-    "target_asin": "B0SAMPLE01",
-    "target_sid": "1132",
-    "target_profile_id": "3085553189920032",
-    "lingxing_probes_run": 23,
-    "lingxing_probes_ok": 23,
-    "xydc_probes_run": 6,
-    "xydc_probes_ok": 6,
-    "xydc_billed_cost_credits": 12,
-    "xydc_budget_limit_credits": 50,
-    "disk_audit_scope": "22 unique portfolios (US-MODEL-B duplicate excluded, campaign_id=None summary rows excluded)",
-    "disk_audit_counts_22_unique": {
-      "keywords": 10966,
-      "targets": 7291,
-      "search_terms": 32584,
-      "is_ad_group_apply_time": 194,
-      "theme_recommends": 310,
-      "targeting_mark": 1280,
-      "st_negatives": 775,
-      "kw_negatives": 198,
-      "targets_is_apply_grab": 0,
-      "search_terms_search_impression_share": 0,
-      "search_terms_search_impression_rank": 0
-    }
+    "target_portfolios": [
+      "US-MODEL-B (B0SAMPLE01, sid=<SID>, pid=<PROFILE_ID>, pf=<PORTFOLIO_ID_1>)",
+      "US-MODEL-C (B0SAMPLE02, sid=<SID>, pid=<PROFILE_ID>, pf=<PORTFOLIO_ID_2>)",
+      "US-MODEL-D (sid=<SID>, pid=<PROFILE_ID>, pf=<PORTFOLIO_ID_3>)",
+      "US-MODEL-K (SHOP-B-US)"
+    ],
+    "lingxing_q2_static_neg_probes": 38,
+    "lingxing_q1_placement_14d_probes": 5,
+    "lingxing_new_valuable_probes": 9,
+    "lingxing_new_valuable_ok_with_data": 6,
+    "lingxing_new_valuable_empty_or_error": 3,
+    "xydc_paid_probes_run": 0,
+    "xydc_free_quota_checks_run": 2,
+    "xydc_billed_cost_credits": 0,
+    "xydc_budget_limit_credits": 300,
+    "generate_category_insight_resource_calls": 0
   },
   "security_check": "PASS_ZERO_SECRETS_OR_TOKENS_INCLUDED",
-  "promoted_in_skill_version": "2.2.3",
-  "g1_review_cleanups_applied": [
-    "[M1] Tagged 3 empty-set probes (sales_aplus_operation_log, query_erp_follow_sale_monitor, customer_review_asin_board) as PROBE_EMPTY_0_ROWS and removed customer_review_asin_board from lingxing_mcp.candidate_valuable_tools.",
-    "[M2] Updated cross-portfolio disk verification counts to strictly deduplicated 22 unique portfolios excluding campaign_id=None summary rows (keywords=10,966; targets=7,291; search_terms=32,584)."
-  ]
+  "proposed_for_skill_promotion": true
 }

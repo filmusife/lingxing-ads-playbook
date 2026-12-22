@@ -6,9 +6,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -130,14 +132,17 @@ _SPEC_DEDUP_ID_FIELDS = {
     "targets_14d": "target_id",
     "targets_7d": "target_id",
     "targets_3d": "target_id",
+    "targets_post_deal": "target_id",
     "keywords": "keyword_id",
     "keywords_14d": "keyword_id",
     "keywords_7d": "keyword_id",
     "keywords_3d": "keyword_id",
+    "keywords_post_deal": "keyword_id",
     "campaigns": "campaign_id",
     "campaigns_14d": "campaign_id",
     "campaigns_7d": "campaign_id",
     "campaigns_3d": "campaign_id",
+    "campaigns_post_deal": "campaign_id",
 }
 
 
@@ -194,17 +199,30 @@ def listing_lookup(sid: Any, asin: str) -> list[dict]:
     return lx.rows(last) if last else []
 
 
-def infer_shop_hint_from_portfolio(portfolio: str | None) -> str | None:
-    """Infer shop alias hint encoded in portfolio naming conventions (e.g., DL2507US -> dilu, -Q- / QF -> quafe, GD -> gdor)."""
+def infer_shop_hint_from_portfolio(
+    portfolio: str | None,
+    candidate_aliases: list[str] | None = None,
+) -> str | None:
+    """Infer shop alias hint via optional LINGXING_SHOP_HINTS_JSON env mapping or live candidate shop aliases."""
     if not portfolio:
         return None
     p = portfolio.strip().upper()
-    if re.search(r"(?:^|[-_])DL\d*", p) or "DILU" in p:
-        return "dilu"
-    if re.search(r"(?:^|[-_])(?:QF\d*|Q)(?:[-_]|$)", p) or "QUAFE" in p:
-        return "quafe"
-    if re.search(r"(?:^|[-_])GD\d*", p) or "GDOR" in p:
-        return "gdor"
+    raw_map = os.environ.get("LINGXING_SHOP_HINTS_JSON", "").strip()
+    if raw_map:
+        try:
+            hint_map = json.loads(raw_map)
+            if isinstance(hint_map, dict):
+                for token, alias in hint_map.items():
+                    tok = str(token or "").strip().upper()
+                    if tok and (re.search(rf"(?:^|[-_]){re.escape(tok)}\d*(?:[-_]|$)", p) or tok in p):
+                        return str(alias or "").strip().lower() or None
+        except Exception:
+            pass
+    if candidate_aliases:
+        for alias in candidate_aliases:
+            a_clean = str(alias or "").strip()
+            if len(a_clean) >= 3 and a_clean.upper() in p:
+                return a_clean.lower()
     return None
 
 
@@ -359,8 +377,8 @@ def resolve_shop(
                         "resolved_portfolio_id": pf_id,
                         "note": f"multi-shop ASIN {shared_shop_aliases}; matched portfolio owner {s_row.get('alias')}",
                     }
-            # Disambiguate 2: Portfolio name hint (DL -> dilu, QF/-Q- -> quafe, GD -> gdor)
-            hint = infer_shop_hint_from_portfolio(portfolio)
+            # Disambiguate 2: Portfolio name hint (optional LINGXING_SHOP_HINTS_JSON or live candidate alias match)
+            hint = infer_shop_hint_from_portfolio(portfolio, [str(h[0].get("alias") or "") for h in hits])
             if hint:
                 hint_hits = [h for h in hits if hint in str(h[0].get("alias") or "").lower()]
                 if len(hint_hits) == 1:
@@ -407,7 +425,7 @@ def resolve_shop(
     # Fallback when listing not in erp_listing (e.g. archived/cross-shop brand ads) but portfolio owner exists
     if portfolio:
         win = window or report_window(30)
-        hint = infer_shop_hint_from_portfolio(portfolio)
+        hint = infer_shop_hint_from_portfolio(portfolio, [str(r.get("alias") or "") for r in candidates])
         ordered = sorted(
             candidates,
             key=lambda r: (0 if (hint and hint in str(r.get("alias") or "").lower()) else 1),
@@ -534,13 +552,20 @@ def build_report_specs(
         for key, fname, tool, params, pages, req in specs
     ]
 
-    # Real SP Campaign Placement Reports (30d macro + 7d fresh)
+    # Real SP Campaign Placement Reports (30d macro + optional 14d + 7d fresh; MCP_SYNC-1 / N16)
     out.append(FetchSpec(
         key="placement_report",
         filename="placement_report.json",
         fetch=lambda: _fetch_sp_placement_rows(pid, w30, portfolio_id),
         required=False,
     ))
+    if w14:
+        out.append(FetchSpec(
+            key="placement_report_14d",
+            filename="placement_report_14d.json",
+            fetch=lambda _w14=w14: _fetch_sp_placement_rows(pid, _w14, portfolio_id),
+            required=False,
+        ))
     out.append(FetchSpec(
         key="placement_report_7d",
         filename="placement_report_7d.json",
@@ -613,6 +638,32 @@ def _fetch_operate_logs(sid: str, sku: str | None, asin: str, start_date: str, e
         except Exception:
             pass
     return combined
+
+
+def _fetch_stockout_daily_history(sid: str, asin: str, start_date: str, end_date: str) -> dict[str, Any]:
+    """MCP_SYNC-1 (VAL-12 / N18): Optional read-only ASIN360 historical daily stockout curve (`sales_stats_stockout_daily_history`).
+    Strictly telemetry-only (never alters hard_volume_confounders or bulk recommendations)."""
+    params: dict[str, Any] = {
+        "storeId": str(sid),
+        "beginDate": str(start_date)[:10],
+        "endDate": str(end_date)[:10],
+        "asin": str(asin).strip().upper(),
+    }
+    res = lx.action("sales_stats_stockout_daily_history", params)
+    err = lx.extract_api_error(res)
+    data_obj = res.get("data") if isinstance(res, dict) and isinstance(res.get("data"), dict) else {}
+    chart_list = data_obj.get("chartList") if isinstance(data_obj.get("chartList"), list) else []
+    report_list = data_obj.get("reportList") if isinstance(data_obj.get("reportList"), list) else []
+    return {
+        "tool_id": "sales_stats_stockout_daily_history",
+        "store_id": str(sid),
+        "asin": str(asin).strip().upper(),
+        "begin_date": str(start_date)[:10],
+        "end_date": str(end_date)[:10],
+        "api_error": err,
+        "chartList": chart_list,
+        "reportList": report_list,
+    }
 
 
 def build_advanced_specs(sid: str, sku: str | None, asin: str, window: str) -> list[FetchSpec]:
@@ -701,6 +752,13 @@ def build_advanced_specs(sid: str, sku: str | None, asin: str, window: str) -> l
         filename="operate_logs.json",
         fetch=lambda: _fetch_operate_logs(sid, sku, asin, start_date, end_date),
     ))
+    # MCP_SYNC-1 (VAL-12 / N18): Optional read-only ASIN360 historical daily stockout trajectory (non-fatal)
+    specs.append(FetchSpec(
+        key="stockout_daily_history",
+        filename="stockout_daily_history.json",
+        fetch=lambda: _fetch_stockout_daily_history(sid, asin, start_date, end_date),
+        required=False,
+    ))
     return specs
 
 
@@ -761,6 +819,256 @@ def _select_store_profit_row(prof_data: Any, sid: str) -> dict:
     return prof_data[0] if isinstance(prof_data[0], dict) else {}
 
 
+def _parse_iso_date_str(raw: Any) -> date | None:
+    s = str(raw or "").strip()[:10]
+    if len(s) != 10 or s[4] != "-" or s[7] != "-":
+        return None
+    try:
+        return datetime.strptime(s, "%Y-%m-%d").date()
+    except Exception:
+        return None
+
+
+def _parse_local_datetime_str(raw: Any, end_of_day_if_date_only: bool = False) -> datetime | None:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    s_clean = s.replace("T", " ").rstrip("Z").strip()
+    if len(s_clean) >= 19:
+        try:
+            return datetime.strptime(s_clean[:19], "%Y-%m-%d %H:%M:%S")
+        except Exception:
+            pass
+    d = _parse_iso_date_str(s_clean)
+    if d is None:
+        return None
+    if end_of_day_if_date_only:
+        return datetime(d.year, d.month, d.day, 23, 59, 59)
+    return datetime(d.year, d.month, d.day, 0, 0, 0)
+
+
+_PROMO_CANCELED_STATUSES = {"CANCELED", "CANCELLED", "SUPPRESSED", "已取消", "取消"}
+_PROMO_ENDED_STATUSES = {"ENDED", "COMPLETE", "COMPLETED", "EXPIRED", "FINISHED", "已结束", "结束"}
+
+
+def _extract_promo_record_bounds(rec: dict[str, Any]) -> tuple[str, str, str, str, str]:
+    """Extract (start_date, end_date, start_full, end_full, status_upper) from sec_kill or promotional_listing record."""
+    if not isinstance(rec, dict):
+        return "", "", "", "", ""
+    raw_start = (
+        rec.get("promotionStartTime")
+        or rec.get("startTime")
+        or rec.get("start_time")
+        or rec.get("startDate")
+        or rec.get("start_date")
+        or ""
+    )
+    raw_end = (
+        rec.get("promotionEndTime")
+        or rec.get("endTime")
+        or rec.get("end_time")
+        or rec.get("endDate")
+        or rec.get("end_date")
+        or ""
+    )
+    start_full = str(raw_start).strip()
+    end_full = str(raw_end).strip()
+    start_d = start_full[:10] if _parse_iso_date_str(start_full) else ""
+    end_d = end_full[:10] if _parse_iso_date_str(end_full) else ""
+    st_tokens = [
+        str(rec.get(k) or "").strip().upper()
+        for k in ("originStatus", "statusText", "originStatusText", "status")
+        if rec.get(k) is not None and str(rec.get(k)).strip() != ""
+    ]
+    st_val = ""
+    for tok in st_tokens:
+        if tok in _PROMO_CANCELED_STATUSES:
+            st_val = tok
+            break
+    if not st_val:
+        for tok in st_tokens:
+            if tok in _PROMO_ENDED_STATUSES:
+                st_val = tok
+                break
+    if not st_val and st_tokens:
+        st_val = st_tokens[0]
+    return start_d, end_d, start_full, end_full, st_val
+
+
+def resolve_post_deal_window(
+    deal_info: dict[str, Any] | None,
+    macro_window: str,
+    *,
+    max_post_deal_days: int = 21,
+    explicit_deal_end_date: str | None = None,
+) -> dict[str, Any]:
+    """Resolve clean post-deal independent window [deal_end + 1d .. macro_end (T-1)] when a Deal/Promo ended
+    inside the macro 30d window, preventing deal+post-deal averaging distortion."""
+    bounds = split_window(macro_window)
+    base_meta: dict[str, Any] = {
+        "eligible_for_slice_fetch": False,
+        "deal_end_date": None,
+        "post_deal_start": None,
+        "post_deal_end": None,
+        "post_deal_window": None,
+        "post_deal_days": 0,
+        "max_post_deal_days": int(max_post_deal_days),
+        "sample_maturity": "NONE",
+        "source": "none",
+    }
+    if not bounds:
+        return base_meta
+
+    macro_start_dt = _parse_iso_date_str(bounds[0])
+    macro_end_dt = _parse_iso_date_str(bounds[1])
+    if not macro_start_dt or not macro_end_dt:
+        return base_meta
+
+    di = deal_info if isinstance(deal_info, dict) else {}
+    exp_dt = _parse_iso_date_str(explicit_deal_end_date)
+    if exp_dt is not None:
+        deal_end_dt = exp_dt
+        src_lbl = "explicit_cli"
+    else:
+        # Do not slice a post-deal window while the deal is still actively running past T-0
+        if di.get("is_active_deal"):
+            return base_meta
+        deal_end_dt = _parse_iso_date_str(di.get("last_deal_date"))
+        src_lbl = "deal_info_last_deal_date"
+        if deal_end_dt is None:
+            sched_dt = _parse_iso_date_str(di.get("scheduled_deal_end_date"))
+            if sched_dt is not None and sched_dt <= macro_end_dt:
+                deal_end_dt = sched_dt
+                src_lbl = "deal_info_scheduled_end"
+
+    if deal_end_dt is None:
+        return base_meta
+
+    base_meta["deal_end_date"] = deal_end_dt.isoformat()
+    base_meta["source"] = src_lbl
+
+    if deal_end_dt >= macro_end_dt:
+        base_meta["sample_maturity"] = "DAY_0_JUST_ENDED"
+        return base_meta
+
+    post_start_dt = deal_end_dt + timedelta(days=1)
+    post_days = (macro_end_dt - post_start_dt).days + 1
+    if post_days < 1:
+        return base_meta
+
+    base_meta["post_deal_start"] = post_start_dt.isoformat()
+    base_meta["post_deal_end"] = macro_end_dt.isoformat()
+    base_meta["post_deal_days"] = post_days
+    if post_days <= 2:
+        maturity = "EARLY_1_2D"
+    elif post_days <= 6:
+        maturity = "PARTIAL_3_6D"
+    else:
+        maturity = "MATURE_7D_PLUS"
+    base_meta["sample_maturity"] = maturity
+
+    # Only fetch independent post-deal reports if the 30d window actually overlaps the deal
+    # (post_start_dt > macro_start_dt) and post_days is within configured max_post_deal_days.
+    if post_start_dt > macro_start_dt and 1 <= post_days <= max(1, int(max_post_deal_days)):
+        base_meta["eligible_for_slice_fetch"] = True
+        base_meta["post_deal_window"] = f"{post_start_dt.isoformat()} - {macro_end_dt.isoformat()}"
+    return base_meta
+
+
+def build_post_deal_specs(
+    profile_id: str,
+    sid: str,
+    asin: str,
+    post_deal_window: str,
+    post_deal_days: int,
+    *,
+    sku: str | None = None,
+    portfolio_id: str | None = None,
+) -> list[FetchSpec]:
+    """Build optional non-fatal FetchSpecs for the independent post-deal clean window."""
+    bounds = split_window(post_deal_window)
+    if not bounds:
+        return []
+    pd_start, pd_end = bounds
+    pid = str(profile_id)
+
+    def paginated(tool_id: str, params: dict, max_pages: int = 20) -> Callable[[], list[dict]]:
+        return lambda: lx.paginate(tool_id, params, max_pages=max_pages)
+
+    sku_extra = {"sku": [sku]} if sku else {}
+    camp_extra = dict(sku_extra)
+    if portfolio_id:
+        camp_extra["portfolio_id"] = str(portfolio_id)
+
+    kw_extra: dict[str, Any] = {}
+    if portfolio_id:
+        kw_extra["portfolio_id"] = [str(portfolio_id)]
+
+    st_extra: dict[str, Any] = {"length": 100, "with_translation": 1, **({"sku": sku} if sku else {})}
+    if portfolio_id:
+        st_extra["portfolio_id"] = [str(portfolio_id)]
+
+    tg_extra: dict[str, Any] = {"with_ring": 0, "length": "100"}
+    if portfolio_id:
+        tg_extra["portfolio_id"] = [str(portfolio_id)]
+
+    out: list[FetchSpec] = [
+        FetchSpec(
+            key="campaigns_post_deal",
+            filename="campaign_report_post_deal.json",
+            fetch=paginated("ad_campaign_report", base_report_params(pid, post_deal_window, camp_extra), 20),
+            required=False,
+        ),
+        FetchSpec(
+            key="keywords_post_deal",
+            filename="keywords_post_deal.json",
+            fetch=paginated("ad_campaign_keyword_report", base_report_params(pid, post_deal_window, kw_extra), 20),
+            required=False,
+        ),
+        FetchSpec(
+            key="search_terms_post_deal",
+            filename="search_terms_post_deal.json",
+            fetch=paginated("ad_campaign_search_term_report", base_report_params(pid, post_deal_window, st_extra), 30),
+            required=False,
+        ),
+        FetchSpec(
+            key="targets_post_deal",
+            filename="targets_post_deal.json",
+            fetch=paginated("ad_campaign_targeting_report", base_report_params(pid, post_deal_window, tg_extra), 20),
+            required=False,
+        ),
+        FetchSpec(
+            key="placement_report_post_deal",
+            filename="placement_report_post_deal.json",
+            fetch=lambda: _fetch_sp_placement_rows(pid, post_deal_window, portfolio_id),
+            required=False,
+        ),
+    ]
+
+    # Fetch post-deal order profit only when >= 3 complete post-deal days exist to avoid 1-2d settlement lag noise
+    if int(post_deal_days) >= 3 and asin:
+        out.append(FetchSpec(
+            key="order_profit_post_deal",
+            filename="order_profit_post_deal.json",
+            fetch=lambda: lx.rows(lx.action("query_order_profit_list", {
+                "start_date": pd_start,
+                "end_date": pd_end,
+                "currency_type": "USD",
+                "summary_field": "asin",
+                "turn_on_summary": "0",
+                "sort_type": "desc",
+                "length": "20",
+                "offset": "0",
+                "source_service": "mcp",
+                "external_service_mark": 1,
+                "search_field": "asin",
+                "search_value": [asin],
+            })),
+            required=False,
+        ))
+    return out
+
+
 def probe_deal_and_promotions(
     asin: str,
     country: str,
@@ -769,20 +1077,51 @@ def probe_deal_and_promotions(
     window: str,
     outdir: Path,
     days: int = 30,
+    *,
+    listing: dict[str, Any] | None = None,
+    explicit_deal_end_date: str | None = None,
+    deal_ended_flag: bool = False,
+    now_utc: datetime | None = None,
 ) -> dict:
-    """Probe Deal / Lightning Deal / Promotion & Price markers across xydc-mcp and LingXing-MCP."""
+    """Probe Deal / Lightning Deal / Promotion & Price markers across xydc-mcp and LingXing-MCP.
+
+    v2.3.0: Extends LingXing promotion queries through marketplace T-0 (`mkt_today`), parses full
+    `promotionEndTime` + `originStatus` from both `sec_kill_records` and `promotional_listing_records`,
+    cross-checks T-0 live `listing.json` price reversion vs last deal price, and supports explicit
+    `--deal-end-date` / `--deal-ended` flags so ended / ending-today Deals immediately exit PEAK_DAY inertia.
+    """
     bounds = split_window(window)
     start_date, end_date = bounds if bounds else ("", "")
+    mkt_now_dt = v2p.marketplace_local_datetime(country=country, now_utc=now_utc)
+    mkt_today = mkt_now_dt.date().isoformat()
+    mkt_now_str = mkt_now_dt.strftime("%Y-%m-%d %H:%M:%S")
+    mkt_now_naive = mkt_now_dt.replace(tzinfo=None)
+    exp_end_dt = _parse_iso_date_str(explicit_deal_end_date)
+    exp_end_iso = exp_end_dt.isoformat() if exp_end_dt else None
 
     deal_info: dict[str, Any] = {
         "asin": asin,
         "country": country,
         "anchor_date": end_date,
+        "marketplace_today": mkt_today,
+        "marketplace_now": mkt_now_str,
         "has_deal_history": False,
         "is_active_deal": False,
+        "is_active_deal_in_report_window": False,
+        "is_deal_ending_or_just_ended": False,
         "is_deal_transition": False,
         "days_since_last_deal": None,
         "last_deal_date": None,
+        "scheduled_deal_end_time": None,
+        "scheduled_deal_end_date": None,
+        "deal_ended_at_t1": False,
+        "deal_ending_today_t0": False,
+        "live_price_reverted_t0": False,
+        "live_price_t0": None,
+        "last_deal_price": None,
+        "explicit_deal_end_date": exp_end_iso,
+        "explicit_deal_ended_flag": bool(deal_ended_flag),
+        "deal_end_detection_reason": "",
         "deal_days": [],
         "coupon_days": [],
         "prime_days": [],
@@ -826,11 +1165,16 @@ def probe_deal_and_promotions(
     except Exception as exc:
         print(f"[xydc-mcp] Optional deal trend probe skipped: {exc}", file=sys.stderr)
 
-    # 2. Probe LingXing sales_detail_sec_kill & sales_detail_prime_discount
+    # 2. Probe LingXing sales_detail_sec_kill, sales_detail_prime_discount & sales_promotional_listing_detail
+    # Extend query endTime through marketplace T-0 (`mkt_today`) so deals ending today or transitioned to ENDED on T-0 are captured!
+    api_promo_continuing_past_t0 = False
+    api_status_ended_on_t1 = False
+    deal_ended_earlier_today_t0 = False
     if sid and msku and start_date and end_date:
         try:
+            promo_query_end_date = max(end_date, mkt_today)
             start_time = f"{start_date} 00:00:00"
-            end_time = f"{end_date} 23:59:59"
+            end_time = f"{promo_query_end_date} 23:59:59"
 
             sk_res = lx.action("sales_detail_sec_kill", {
                 "storeId": str(sid),
@@ -850,21 +1194,6 @@ def probe_deal_and_promotions(
                     if records and isinstance(records, list):
                         deal_info["sec_kill_records"] = records
                         deal_info["has_deal_history"] = True
-                        for sk in records:
-                            if not isinstance(sk, dict):
-                                continue
-                            p_start = str(sk.get("promotionStartTime") or "")[:10]
-                            p_end = str(sk.get("promotionEndTime") or "")[:10]
-                            st_val = str(sk.get("originStatus") or sk.get("status") or "").upper()
-                            if p_start and p_end and p_start <= end_date <= p_end and st_val not in ("CANCELED", "CANCELLED", "SUPPRESSED"):
-                                deal_info["is_active_deal"] = True
-                                deal_info["is_deal_transition"] = False
-                                deal_info["days_since_last_deal"] = 0
-                                deal_info["active_deal_window"] = f"{p_start} ~ {p_end}"
-                                deal_info["last_deal_date"] = end_date
-                            elif p_end and p_end < end_date:
-                                if not deal_info.get("last_deal_date") or str(deal_info["last_deal_date"])[:10] < p_end:
-                                    deal_info["last_deal_date"] = p_end
 
             # MCP-4 (A-06): sales_detail_prime_discount in LingXing actually returns Coupons (优惠券);
             # preserve prime_discount_records key for backward compatibility and also populate coupon_records.
@@ -896,7 +1225,7 @@ def probe_deal_and_promotions(
                     "storeId": str(sid),
                     "sellerSku": str(msku),
                     "startTime": str(start_date)[:10],
-                    "endTime": str(end_date)[:10],
+                    "endTime": str(promo_query_end_date)[:10],
                     "sortField": "startTime",
                     "sortType": "desc",
                     "pageNum": 1,
@@ -920,6 +1249,106 @@ def probe_deal_and_promotions(
         except Exception as exc:
             print(f"[LingXing-MCP] Optional sec_kill probe skipped: {exc}", file=sys.stderr)
 
+    # Parse full promotionStartTime / promotionEndTime / originStatus from BOTH sec_kill_records & promotional_listing_records
+    all_api_promo_recs = list(deal_info["sec_kill_records"]) + list(deal_info["promotional_listing_records"])
+    best_sched_end_full = ""
+    best_sched_end_date = ""
+    for rec in all_api_promo_recs:
+        p_start, p_end, _p_start_full, p_end_full, st_val = _extract_promo_record_bounds(rec)
+        if not p_start or not p_end or st_val in _PROMO_CANCELED_STATUSES:
+            continue
+        p_end_dt_local = _parse_local_datetime_str(p_end_full or p_end, end_of_day_if_date_only=True)
+        overlaps_t1 = bool(end_date and p_start <= end_date <= p_end)
+        overlaps_t0 = bool(p_start <= mkt_today <= p_end)
+
+        if overlaps_t1 or overlaps_t0:
+            if not best_sched_end_date or p_end > best_sched_end_date or (p_end == best_sched_end_date and p_end_full > best_sched_end_full):
+                best_sched_end_date = p_end
+                best_sched_end_full = p_end_full or f"{p_end} 23:59:59"
+
+        if overlaps_t1:
+            deal_info["is_active_deal"] = True
+            deal_info["is_deal_transition"] = False
+            deal_info["days_since_last_deal"] = 0
+            deal_info["active_deal_window"] = f"{p_start} ~ {p_end}"
+            deal_info["last_deal_date"] = end_date
+            if st_val in _PROMO_ENDED_STATUSES:
+                api_status_ended_on_t1 = True
+            elif p_end_dt_local is not None and p_end_dt_local <= mkt_now_naive:
+                if p_end <= end_date:
+                    deal_info["deal_ended_at_t1"] = True
+                else:
+                    deal_ended_earlier_today_t0 = True
+            elif p_end == mkt_today:
+                deal_info["deal_ending_today_t0"] = True
+            elif p_end > mkt_today:
+                api_promo_continuing_past_t0 = True
+        elif overlaps_t0:
+            if st_val in _PROMO_ENDED_STATUSES or (p_end_dt_local is not None and p_end_dt_local <= mkt_now_naive):
+                deal_ended_earlier_today_t0 = True
+            elif p_end == mkt_today:
+                deal_info["deal_ending_today_t0"] = True
+            elif p_end > mkt_today:
+                api_promo_continuing_past_t0 = True
+        elif p_end and end_date and p_end < end_date:
+            if not deal_info.get("last_deal_date") or str(deal_info["last_deal_date"])[:10] < p_end:
+                deal_info["last_deal_date"] = p_end
+            if not best_sched_end_date or p_end > best_sched_end_date:
+                best_sched_end_date = p_end
+                best_sched_end_full = p_end_full or f"{p_end} 23:59:59"
+
+    if best_sched_end_full:
+        deal_info["scheduled_deal_end_time"] = best_sched_end_full
+    if best_sched_end_date:
+        deal_info["scheduled_deal_end_date"] = best_sched_end_date
+
+    # 2b. Cross-check live T-0 listing.json price reversion against last T-1 deal price
+    listing_obj = listing
+    if listing_obj is None:
+        lst_file = outdir / "listing.json"
+        if lst_file.exists():
+            try:
+                raw_lst = json.loads(lst_file.read_text(encoding="utf-8"))
+                if isinstance(raw_lst, dict):
+                    listing_obj = raw_lst
+            except Exception:
+                listing_obj = None
+    live_price_t0 = (
+        _safe_num(listing_obj.get("listing_price") or listing_obj.get("landed_price") or listing_obj.get("price"))
+        if isinstance(listing_obj, dict)
+        else 0.0
+    )
+    if live_price_t0 > 0:
+        deal_info["live_price_t0"] = round(live_price_t0, 2)
+
+    last_deal_price = 0.0
+    last_d_iso = str(deal_info.get("last_deal_date") or "")[:10]
+    for src_days, price_key in ((deal_info.get("deal_days") or [], "deal_price"), (deal_info.get("prime_days") or [], "prime_price")):
+        for entry in reversed(src_days):
+            if not isinstance(entry, dict):
+                continue
+            ed = str(entry.get("date") or "")[:10]
+            if last_d_iso and ed != last_d_iso:
+                continue
+            pv = _safe_num(entry.get(price_key) or entry.get("display_price"))
+            if pv > 0:
+                last_deal_price = pv
+                break
+        if last_deal_price > 0:
+            break
+    if last_deal_price > 0:
+        deal_info["last_deal_price"] = round(last_deal_price, 2)
+
+    if (
+        end_date
+        and last_d_iso == end_date
+        and live_price_t0 > 0
+        and last_deal_price > 0
+        and live_price_t0 >= last_deal_price * 1.03
+        and not api_promo_continuing_past_t0
+    ):
+        deal_info["live_price_reverted_t0"] = True
+
     # 3. Read store-matched accounting financial discounts
     try:
         prof_file = outdir / "order_profit.json"
@@ -939,8 +1368,83 @@ def probe_deal_and_promotions(
     except Exception:
         pass
 
-    # Summary badge & description (ACTIVE_DEAL vs DEAL_TRANSITION vs COUPON_OR_PROMOTION)
-    if deal_info["is_active_deal"]:
+    # 4. Evaluate T-0 Deal-End exit triggers & explicit overrides
+    was_active_in_report = bool(deal_info["is_active_deal"])
+    deal_info["is_active_deal_in_report_window"] = was_active_in_report
+    exit_reasons: list[str] = []
+
+    api_deal_ended_at_t1 = bool(deal_info["deal_ended_at_t1"])
+    api_deal_ending_today_t0 = bool(deal_info["deal_ending_today_t0"])
+
+    if deal_ended_flag:
+        exit_reasons.append("显式声明 --deal-ended（大促已结束或今日结束）")
+    if exp_end_iso:
+        deal_info["has_deal_history"] = True
+        if exp_end_iso <= mkt_today:
+            if not end_date or exp_end_iso <= end_date:
+                deal_info["last_deal_date"] = exp_end_iso
+                end_dt_obj = _parse_iso_date_str(end_date)
+                if end_dt_obj and exp_end_dt:
+                    d_diff = max(0, (end_dt_obj - exp_end_dt).days)
+                    deal_info["days_since_last_deal"] = d_diff
+                    if d_diff == 0:
+                        deal_info["deal_ended_at_t1"] = True
+                        exit_reasons.append(f"显式指定 --deal-end-date {exp_end_iso}（已于 T-1 结束）")
+                    else:
+                        deal_info["is_active_deal"] = False
+                        deal_info["is_deal_transition"] = (1 <= d_diff <= 10)
+            else:
+                deal_info["deal_ending_today_t0"] = True
+                deal_info["scheduled_deal_end_date"] = deal_info.get("scheduled_deal_end_date") or exp_end_iso
+                if not deal_info.get("last_deal_date"):
+                    deal_info["last_deal_date"] = end_date or exp_end_iso
+                exit_reasons.append(f"显式指定 --deal-end-date {exp_end_iso}（将于今日 T-0 结束）")
+
+    if not api_promo_continuing_past_t0:
+        if api_status_ended_on_t1:
+            exit_reasons.append("领星促销状态已变更为 ENDED/已结束")
+        if api_deal_ended_at_t1:
+            exit_reasons.append(
+                f"促销结束时间 ({deal_info.get('scheduled_deal_end_time') or end_date}) 已早于站点当前时间 {mkt_now_str}"
+            )
+        if deal_ended_earlier_today_t0:
+            exit_reasons.append(
+                f"促销已于站点今日 ({deal_info.get('scheduled_deal_end_time') or mkt_today}) 提前结束"
+            )
+        if api_deal_ending_today_t0:
+            exit_reasons.append(
+                f"促销将于站点今日 T-0 ({deal_info.get('scheduled_deal_end_time') or mkt_today}) 结束"
+            )
+        if deal_info["live_price_reverted_t0"]:
+            exit_reasons.append(
+                f"T-0 实时售价已回调至 ${live_price_t0:.2f}（较 T-1 促销价 ${last_deal_price:.2f} 回升 +{(live_price_t0 - last_deal_price) / last_deal_price * 100.0:.1f}%）"
+            )
+
+    if exit_reasons and (was_active_in_report or deal_ended_flag or deal_info["deal_ending_today_t0"] or deal_info["deal_ended_at_t1"]):
+        deal_info["is_active_deal"] = False
+        deal_info["is_deal_ending_or_just_ended"] = True
+        deal_info["is_deal_transition"] = True
+        if deal_info.get("days_since_last_deal") is None:
+            deal_info["days_since_last_deal"] = 0
+        # Deduplicate preserving order
+        uniq_rsn = list(dict.fromkeys(exit_reasons))
+        deal_info["deal_end_detection_reason"] = "；".join(uniq_rsn)
+
+    # Summary badge & description (DEAL_JUST_ENDED / DEAL_ENDING_TODAY / ACTIVE_DEAL / DEAL_TRANSITION / COUPON_OR_PROMOTION)
+    if deal_info["is_deal_ending_or_just_ended"]:
+        ending_only_t0 = (
+            deal_info["deal_ending_today_t0"]
+            and not deal_info["deal_ended_at_t1"]
+            and not deal_ended_earlier_today_t0
+            and not deal_info["live_price_reverted_t0"]
+            and not api_status_ended_on_t1
+        )
+        deal_info["summary_badge"] = "DEAL_ENDING_TODAY" if ending_only_t0 else "DEAL_JUST_ENDED"
+        deal_info["summary_desc"] = (
+            f"检测到 T-1 活跃促销已结束或将于今日 T-0 ({mkt_today}) 结束（{deal_info['deal_end_detection_reason']}）；"
+            "已自动退出 PEAK_DAY 惯性（停止放宽 ACOS ×1.2 及暂缓非 P0 否定）并切入大促后过渡分析态"
+        )
+    elif deal_info["is_active_deal"]:
         deal_info["summary_badge"] = "ACTIVE_DEAL"
         act_w = deal_info.get("active_deal_window") or f"截至 {deal_info.get('last_deal_date') or end_date}"
         deal_info["summary_desc"] = f"商品当前（{act_w}）正处于活跃秒杀/Prime大促进行期，转化与曝光处于促销放大状态"
@@ -1109,11 +1613,13 @@ def _normalize_st_neg_match_type(raw_mt: str, label: str = "", is_asin: bool = F
 _TOOL_SCHEMA_CACHE: dict[str, dict[str, Any]] = {}
 _TOOL_SCHEMA_LOCK = threading.Lock()
 
-# Baseline live schemas verified 2026-12-08 (used ONLY as offline/error fallback when lx.search cannot be queried).
+# Baseline live schemas verified 2026-12-21 (VAL-11: page + length 1..200; used as offline/error fallback when lx.search cannot be queried).
 _DEFAULT_NEG_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     "ad_sp_negative_keyword_profile_list": {
         "properties": {
             "profile_id": "string",
+            "page": "integer",
+            "length": "integer",
             "negative_level": "array",
             "match_type": "string",
             "state": "string",
@@ -1126,6 +1632,8 @@ _DEFAULT_NEG_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     "ad_sp_negative_target_profile_list": {
         "properties": {
             "profile_id": "string",
+            "page": "integer",
+            "length": "integer",
             "portfolio_id": "array",
             "campaign_id": "array",
             "ad_group_id": "array",
@@ -1144,6 +1652,8 @@ _DEFAULT_NEG_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     "ad_sb_negative_keyword_profile_list": {
         "properties": {
             "profile_id": "string",
+            "page": "integer",
+            "length": "integer",
             "campaign_id": "array",
             "ad_group_id": "array",
             "accurate": "string",
@@ -1157,6 +1667,8 @@ _DEFAULT_NEG_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     "ad_sb_negative_target_profile_list": {
         "properties": {
             "profile_id": "string",
+            "page": "integer",
+            "length": "integer",
             "campaign_id": "array",
             "ad_group_id": "array",
             "negative_type": "string",
@@ -1169,6 +1681,8 @@ _DEFAULT_NEG_TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
     "ad_sd_negative_target_profile_list": {
         "properties": {
             "profile_id": "string",
+            "page": "integer",
+            "length": "integer",
             "campaign_id": "string",
             "negative_type": "string",
             "state": "string",
@@ -1336,10 +1850,11 @@ def _call_negative_list_adaptive(
     raw_params: dict[str, Any],
     schema_info: dict[str, Any],
     max_pages: int = 20,
-    page_size: int = 100,
+    page_size: int = 200,
+    page_delay_sec: float = 0.25,
 ) -> dict[str, Any]:
-    """Execute a static negative profile list call using strict schema filtering and automatic pagination
-    whenever the live schema exposes `page`/`pageNum`/`offset`."""
+    """Execute a static negative profile list call using strict schema filtering and automatic `page`/`length=200` pagination
+    (VAL-11) whenever the live schema exposes `page`/`pageNum`/`offset`, with polite pacing and rate-limit error safety."""
     base_strict = _build_strict_schema_params(tool_id, raw_params, schema_info)
     if base_strict is None:
         return {
@@ -1352,7 +1867,17 @@ def _call_negative_list_adaptive(
         }
 
     if not schema_info.get("has_pagination"):
-        res = lx.action(tool_id, base_strict)
+        try:
+            res = lx.action(tool_id, base_strict)
+        except Exception as exc:
+            return {
+                "rows": [],
+                "records_filtered": None,
+                "truncated": False,
+                "calls_made": 1,
+                "api_error": str(exc)[:240],
+                "skipped_missing_required": False,
+            }
         err = lx.extract_api_error(res)
         if err:
             return {
@@ -1375,7 +1900,7 @@ def _call_negative_list_adaptive(
             "skipped_missing_required": False,
         }
 
-    # Forward-compatible full pagination once LingXing opens `page`/`pageNum`/`offset` + `length`/`page_size`/`limit`
+    # VAL-11 full pagination via `page`/`pageNum`/`offset` + `length=200`
     page_key = schema_info.get("page_key") or "page"
     size_key = schema_info.get("size_key")
     is_offset_mode = (page_key == "offset")
@@ -1383,9 +1908,11 @@ def _call_negative_list_adaptive(
     rec_f_best: int | None = None
     calls_made = 0
     last_err: str | None = None
-    eff_page_size = max(1, int(page_size))
+    eff_page_size = max(1, min(int(page_size), 200)) if size_key == "length" else max(1, int(page_size))
 
     for idx in range(max_pages):
+        if idx > 0 and page_delay_sec > 0:
+            time.sleep(page_delay_sec)
         p_raw = dict(raw_params)
         p_raw[page_key] = len(collected) if is_offset_mode else (idx + 1)
         if size_key:
@@ -1393,7 +1920,12 @@ def _call_negative_list_adaptive(
         strict_p = _build_strict_schema_params(tool_id, p_raw, schema_info)
         if strict_p is None:
             break
-        res = lx.action(tool_id, strict_p)
+        try:
+            res = lx.action(tool_id, strict_p)
+        except Exception as exc:
+            calls_made += 1
+            last_err = str(exc)[:240]
+            break
         calls_made += 1
         err = lx.extract_api_error(res)
         if err:
@@ -1589,6 +2121,85 @@ def _finalize_static_negatives_meta(tools_meta: dict[str, dict[str, Any]]) -> di
     }
 
 
+def _collect_pending_remove_negative_terms(db_dir: str | None, outdir: Path) -> list[str]:
+    """BUGFIX-29: Collect pending `Remove_Negative` keyword texts from `db/entity_memory/*.json` so reverse-lookup
+    probes prioritize verifying their live `enabled`/`archived` status even if absent from Top-40 `keywords.json`."""
+    db_root = _resolve_db_root_dir(db_dir, outdir)
+    if db_root is None:
+        return []
+    mem_dir = db_root / "entity_memory"
+    if not mem_dir.exists():
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for mf in sorted(mem_dir.glob("*.json")):
+        try:
+            payload = json.loads(mf.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        ents = payload.get("entities") if isinstance(payload, dict) else None
+        if not isinstance(ents, dict):
+            continue
+        for ent in ents.values():
+            if not isinstance(ent, dict):
+                continue
+            pend = ent.get("pending_recommendation") if isinstance(ent.get("pending_recommendation"), dict) else None
+            is_pend_rn = bool(pend and str(pend.get("action_type") or "") == "Remove_Negative")
+            if not is_pend_rn:
+                continue
+            mt = str(ent.get("match_type") or "").strip().lower()
+            if "target" in mt or "asin" in mt:
+                continue
+            txt = re.sub(r"\s+", " ", v2p.strip_invisible_unicode(str(ent.get("entity") or ""))).strip().lower()
+            if txt and len(txt) >= 2 and not re.fullmatch(r"b0[0-9a-z]{8}", txt) and txt not in seen:
+                seen.add(txt)
+                out.append(txt)
+    return out
+
+
+def _merge_save_archived_negatives(outdir: Path, new_records: list[dict[str, Any]], *, merge_existing: bool = True) -> int:
+    """Persist read-only `archived_negatives.json` (deduplicated across SP/SB/SD static negative fetches)."""
+    arch_path = outdir / "archived_negatives.json"
+    merged: list[dict[str, Any]] = []
+    seen_ids: set[tuple[str, str]] = set()
+    seen_tups: set[tuple[str, str, str, str, str, str]] = set()
+
+    def _add(rec: dict[str, Any]) -> None:
+        if not isinstance(rec, dict):
+            return
+        prod = str(rec.get("ad_product") or "SP").upper()
+        nid = str(rec.get("negative_id") or rec.get("keyword_id") or rec.get("target_id") or "").strip()
+        cid_s = str(rec.get("campaign_id") or rec.get("campaign_name") or "").strip().lower()
+        scope_lvl = str(rec.get("scope_level") or "campaign").strip().lower()
+        ag_s = str(rec.get("ad_group_id") or "0").strip() if scope_lvl == "ad_group" else "0"
+        mt = str(rec.get("match_type") or rec.get("negative_match_type") or "").strip().lower()
+        txt = str(rec.get("negative_text") or rec.get("keyword_text") or rec.get("target_text") or rec.get("exp_value") or "").strip().lower()
+        if not txt and not nid:
+            return
+        tup = (prod, cid_s, scope_lvl, ag_s, mt, txt)
+        if nid and (prod, nid) in seen_ids:
+            return
+        if tup in seen_tups:
+            return
+        if nid:
+            seen_ids.add((prod, nid))
+        seen_tups.add(tup)
+        merged.append(rec)
+
+    if merge_existing and arch_path.exists():
+        try:
+            prev_rows = json.loads(arch_path.read_text(encoding="utf-8"))
+            if isinstance(prev_rows, list):
+                for pr in prev_rows:
+                    _add(pr)
+        except Exception:
+            pass
+    for nr in new_records:
+        _add(nr)
+    save(arch_path, merged)
+    return len(merged)
+
+
 def fetch_sp_static_negatives(
     sid: str,
     profile_id: str,
@@ -1601,6 +2212,7 @@ def fetch_sp_static_negatives(
     local_keywords: list[dict] | None = None,
     static_neg_meta_out: dict[str, Any] | None = None,
     max_kw_probes: int = 40,
+    db_dir: str | None = None,
 ) -> dict[str, int]:
     """Sync SP static negative keywords & targets via newly launched LingXing read APIs
     (`ad_sp_negative_keyword_profile_list` & `ad_sp_negative_target_profile_list`) with adaptive
@@ -1654,10 +2266,30 @@ def fetch_sp_static_negatives(
 
     neg_keywords: list[dict] = []
     neg_targets: list[dict] = []
+    archived_negatives: list[dict] = []
     kw_index_by_id: dict[str, int] = {}
     kw_index_by_tuple: dict[str, int] = {}
     tg_index_by_id: dict[str, int] = {}
     tg_index_by_tuple: dict[str, int] = {}
+    arch_seen_ids: set[str] = set()
+    arch_seen_tuples: set[str] = set()
+
+    def _upsert_archived(rec: dict[str, Any]) -> None:
+        nid = str(rec.get("negative_id") or rec.get("keyword_id") or rec.get("target_id") or "").strip()
+        cid_s = str(rec.get("campaign_id") or rec.get("campaign_name") or "").strip().lower()
+        scope_lvl = str(rec.get("scope_level") or "campaign").strip().lower()
+        ag_s = str(rec.get("ad_group_id") or "0").strip() if scope_lvl == "ad_group" else "0"
+        mt = str(rec.get("match_type") or "").strip().lower()
+        q_low = str(rec.get("negative_text") or rec.get("keyword_text") or rec.get("target_text") or rec.get("exp_value") or "").strip().lower()
+        tup_k = f"{cid_s}:{scope_lvl}:{ag_s}:{mt}:{q_low}"
+        if nid and nid in arch_seen_ids:
+            return
+        if tup_k in arch_seen_tuples:
+            return
+        if nid:
+            arch_seen_ids.add(nid)
+        arch_seen_tuples.add(tup_k)
+        archived_negatives.append(rec)
 
     def _upsert_kw(rec: dict[str, Any]) -> None:
         kid = str(rec.get("keyword_id") or rec.get("negative_id") or "").strip()
@@ -1754,8 +2386,9 @@ def fetch_sp_static_negatives(
             if not isinstance(r, dict):
                 continue
             st_s = str(r.get("state") or "enabled").strip().lower()
-            if st_s in ("archived", "deleted", "paused", "removed", "0"):
+            if st_s in ("paused", "0"):
                 continue
+            is_archived_st = st_s in ("archived", "deleted", "removed")
             cid_s = str(r.get("campaign_id") or "").strip()
             cname = str(r.get("campaign_name") or "").strip()
             c_pf = str(r.get("portfolio_id") or "").strip()
@@ -1764,7 +2397,6 @@ def fetch_sp_static_negatives(
             kw_txt = v2p.strip_invisible_unicode(str(r.get("keyword_text") or "")).strip()
             if not kw_txt:
                 continue
-            matched += 1
             kid = str(r.get("keyword_id") or "").strip()
             scope_lvl, raw_lvl_lbl, ag_clean = _normalize_negative_level_and_ag(
                 r.get("negative_level"), r.get("ad_group_id")
@@ -1800,11 +2432,16 @@ def fetch_sp_static_negatives(
                 "orders": int(_safe_num(r.get("orders"))),
                 "clicks": int(_safe_num(r.get("clicks"))),
             }
-            _upsert_kw(rec)
+            if is_archived_st:
+                _upsert_archived(rec)
+                kw_meta["archived_rows"] = kw_meta.get("archived_rows", 0) + 1
+            else:
+                matched += 1
+                _upsert_kw(rec)
         return matched
 
     if pid_str:
-        # Forward-compatible Branch A: schema supports campaign_id or portfolio_id directly
+        # Forward-compatible Branch A: schema supports campaign_id or portfolio_id directly (omit state -> enabled+archived in 1 call)
         if kw_schema.get("has_campaign_filter") and sp_camp_by_id:
             target_sp_cids = sorted(
                 sp_camp_by_id.keys(),
@@ -1814,11 +2451,14 @@ def fetch_sp_static_negatives(
                 ),
             )[:40]
             for cid in target_sp_cids:
+                if kw_meta["calls_made"] > 0:
+                    time.sleep(0.25)
                 kw_meta["called"] = True
                 res_k = _call_negative_list_adaptive(
                     kw_tool,
-                    {"profile_id": pid_str, "campaign_id": [cid], "state": "enabled"},
+                    {"profile_id": pid_str, "campaign_id": [cid]},
                     kw_schema,
+                    page_size=200,
                 )
                 kw_meta["calls_made"] += res_k["calls_made"]
                 if res_k["api_error"]:
@@ -1837,8 +2477,9 @@ def fetch_sp_static_negatives(
             kw_meta["called"] = True
             res_k = _call_negative_list_adaptive(
                 kw_tool,
-                {"profile_id": pid_str, "portfolio_id": [str(portfolio_id).strip()], "state": "enabled"},
+                {"profile_id": pid_str, "portfolio_id": [str(portfolio_id).strip()]},
                 kw_schema,
+                page_size=200,
             )
             kw_meta["calls_made"] += res_k["calls_made"]
             if res_k["api_error"]:
@@ -1854,13 +2495,15 @@ def fetch_sp_static_negatives(
                     kw_meta["truncated"] = True
                     kw_meta["truncated_queries"] += 1
         else:
-            # Current 2026-12-08 Schema Branch B:
-            # Step 1: Campaign-level pull (negative_level=["campaign"], state="enabled")
+            # Current 2026-12-21 VAL-11 Schema Branch B:
+            # Step 1: Campaign-level pull (negative_level=["campaign"], omit state to capture enabled+archived in 1 pass, length=200)
             kw_meta["called"] = True
             res_cl = _call_negative_list_adaptive(
                 kw_tool,
-                {"profile_id": pid_str, "negative_level": ["campaign"], "state": "enabled"},
+                {"profile_id": pid_str, "negative_level": ["campaign"]},
                 kw_schema,
+                max_pages=6,
+                page_size=200,
             )
             kw_meta["calls_made"] += res_cl["calls_made"]
             api_down = False
@@ -1956,6 +2599,12 @@ def fetch_sp_static_negatives(
                     planned_probes.append(key_p)
                     return True
 
+                # BUGFIX-29: Highest priority — probe any pending `Remove_Negative` terms from db/entity_memory
+                # so archived ground truth lands in `archived_negatives.json` even when absent from Top-40 keywords.json!
+                pending_rn_terms = _collect_pending_remove_negative_terms(db_dir, outdir)
+                for rn_q in pending_rn_terms:
+                    _enqueue_probe(rn_q, "1", None, cap=initial_cap)
+
                 # Allocate initial_cap across primary enabled keywords (~65%), close-variant probes, then overflow primary keywords
                 primary_cap = max(1, int(initial_cap * 0.65)) if initial_cap >= 4 else initial_cap
                 for item in ordered_kws[:primary_cap]:
@@ -1978,20 +2627,25 @@ def fetch_sp_static_negatives(
 
                 def _exec_kw_probe(q_txt: str, acc_v: str, mt_f: str | None) -> bool:
                     nonlocal probes_done
+                    # BUGFIX-29 (N14): Polite pacing between reverse-lookup probes to prevent code=99104 storms
+                    if probes_done > 0:
+                        time.sleep(0.25)
+                    # BUGFIX-29 (VAL-11): Omit `state` to fetch both enabled and archived in 1 call (0 extra calls)
                     p_args: dict[str, Any] = {
                         "profile_id": pid_str,
-                        "state": "enabled",
                         "keyword": q_txt,
                         "accurate": acc_v,
                     }
                     if mt_f:
                         p_args["match_type"] = mt_f
-                    res_p = _call_negative_list_adaptive(kw_tool, p_args, kw_schema)
+                    res_p = _call_negative_list_adaptive(kw_tool, p_args, kw_schema, max_pages=4, page_size=200)
                     probes_done += 1
                     kw_meta["calls_made"] += res_p["calls_made"]
                     kw_meta["probes_executed"] += 1
                     if res_p["api_error"]:
                         kw_meta["api_errors"].append(f"kw={q_txt}:{res_p['api_error']}")
+                        if "99104" in str(res_p["api_error"]) or "请求太频繁" in str(res_p["api_error"]):
+                            time.sleep(1.0)
                         return False
                     rf_p = res_p["records_filtered"]
                     if rf_p is not None:
@@ -2052,8 +2706,9 @@ def fetch_sp_static_negatives(
             if not isinstance(r, dict):
                 continue
             st_s = str(r.get("state") or "enabled").strip().lower()
-            if st_s in ("archived", "deleted", "paused", "removed", "0"):
+            if st_s in ("paused", "0"):
                 continue
+            is_archived_st = st_s in ("archived", "deleted", "removed")
             cid_s = str(r.get("campaign_id") or "").strip()
             cname = str(r.get("campaign_name") or "").strip()
             c_pf = str(r.get("portfolio_id") or "").strip()
@@ -2062,7 +2717,6 @@ def fetch_sp_static_negatives(
             t_txt, t_mt = _extract_target_text_and_type(r)
             if not t_txt:
                 continue
-            matched += 1
             tid = str(r.get("target_id") or r.get("key") or "").strip()
             scope_lvl, raw_lvl_lbl, ag_clean = _normalize_negative_level_and_ag(
                 r.get("negative_level"), r.get("ad_group_id")
@@ -2099,7 +2753,12 @@ def fetch_sp_static_negatives(
                 "orders": int(_safe_num(r.get("orders"))),
                 "clicks": int(_safe_num(r.get("clicks"))),
             }
-            _upsert_tg(rec)
+            if is_archived_st:
+                _upsert_archived(rec)
+                tg_meta["archived_rows"] = tg_meta.get("archived_rows", 0) + 1
+            else:
+                matched += 1
+                _upsert_tg(rec)
         return matched
 
     if pid_str:
@@ -2113,11 +2772,15 @@ def fetch_sp_static_negatives(
 
         if target_tg_cids and tg_schema.get("has_campaign_filter"):
             for cid in target_tg_cids:
+                if tg_meta["calls_made"] > 0:
+                    time.sleep(0.20)
                 tg_meta["called"] = True
+                # BUGFIX-29 (VAL-11): Omit `state` + length=200 to fetch enabled+archived in 1 pass
                 res_t = _call_negative_list_adaptive(
                     tg_tool,
-                    {"profile_id": pid_str, "campaign_id": [cid], "state": "enabled"},
+                    {"profile_id": pid_str, "campaign_id": [cid]},
                     tg_schema,
+                    page_size=200,
                 )
                 tg_meta["calls_made"] += res_t["calls_made"]
                 if res_t["api_error"]:
@@ -2140,9 +2803,9 @@ def fetch_sp_static_negatives(
                                 "profile_id": pid_str,
                                 "campaign_id": [cid],
                                 "negative_level": ["campaign"],
-                                "state": "enabled",
                             },
                             tg_schema,
+                            page_size=200,
                         )
                         tg_meta["calls_made"] += res_tcl["calls_made"]
                         if not res_tcl["api_error"]:
@@ -2152,8 +2815,9 @@ def fetch_sp_static_negatives(
             tg_meta["called"] = True
             res_t = _call_negative_list_adaptive(
                 tg_tool,
-                {"profile_id": pid_str, "portfolio_id": [str(portfolio_id).strip()], "state": "enabled"},
+                {"profile_id": pid_str, "portfolio_id": [str(portfolio_id).strip()]},
                 tg_schema,
+                page_size=200,
             )
             tg_meta["calls_made"] += res_t["calls_made"]
             if res_t["api_error"]:
@@ -2300,18 +2964,20 @@ def fetch_sp_static_negatives(
     save(outdir / "static_negatives_meta.json", finalized)
 
     print(
-        f"[v2.2.3 Static Negatives SP] keywords={len(neg_keywords)} (api_calls={kw_meta['calls_made']}, "
+        f"[v2.3.2 Static Negatives SP] keywords={len(neg_keywords)} (api_calls={kw_meta['calls_made']}, "
         f"truncated={kw_meta['truncated']}), targets={len(neg_targets)} (api_calls={tg_meta['calls_made']}, "
-        f"truncated={tg_meta['truncated']}), op_logs={op_log_count} (pages={sp_op_log_meta.get('pages_fetched', 0)}, "
-        f"noise_dropped={sp_op_log_meta.get('noise_dropped_rows', 0)}, scope={sp_op_log_meta.get('scoped_by', 'n/a')}); "
-        f"coverage={finalized['coverage_status']}.",
+        f"truncated={tg_meta['truncated']}), archived={len(archived_negatives)}, op_logs={op_log_count} "
+        f"(pages={sp_op_log_meta.get('pages_fetched', 0)}, noise_dropped={sp_op_log_meta.get('noise_dropped_rows', 0)}, "
+        f"scope={sp_op_log_meta.get('scoped_by', 'n/a')}); coverage={finalized['coverage_status']}.",
         file=sys.stderr,
     )
     save(outdir / "sp_negative_keywords.json", neg_keywords)
     save(outdir / "sp_negative_targets.json", neg_targets)
+    arch_saved_cnt = _merge_save_archived_negatives(outdir, archived_negatives, merge_existing=False)
     return {
         "sp_negative_keywords": len(neg_keywords),
         "sp_negative_targets": len(neg_targets),
+        "archived_negatives": arch_saved_cnt,
         "sp_negative_op_logs": op_log_count,
     }
 
@@ -2827,6 +3493,7 @@ def probe_shared_brand_and_hsa_intelligence(
     pid_str = str(profile_id)
     acct_param = _account_id_param(sid, profile_id)
     w30 = multi_win["macro_30d"]
+    w14 = multi_win.get("recent_14d")
     w7 = multi_win["recent_7d"]
 
     # Determine primary portfolio_id fallback when --portfolio was omitted
@@ -3098,12 +3765,13 @@ def probe_shared_brand_and_hsa_intelligence(
 
         hsa_neg_kws: list[dict] = []
         hsa_neg_tgs: list[dict] = []
+        sb_sd_archived: list[dict] = []
         seen_sb_kw_ids: set[str] = set()
         seen_sb_tg_ids: set[str] = set()
 
         for cid, meta_h in relevant_hsa_by_cid.items():
             for ag_id, ag_name in hsa_ad_groups_by_cid.get(cid, []):
-                # SB negative keywords (strict required: profile_id, campaign_id=[cid], ad_group_id=[ag_id], accurate="0")
+                # SB negative keywords (strict required: profile_id, campaign_id=[cid], ad_group_id=[ag_id], accurate="0"; omit state -> enabled+archived in 1 call)
                 sb_kw_meta["called"] = True
                 res_sbk = _call_negative_list_adaptive(
                     sb_kw_tool,
@@ -3112,9 +3780,9 @@ def probe_shared_brand_and_hsa_intelligence(
                         "campaign_id": [cid],
                         "ad_group_id": [ag_id],
                         "accurate": "0",
-                        "state": "enabled",
                     },
                     sb_kw_schema,
+                    page_size=200,
                 )
                 sb_kw_meta["calls_made"] += res_sbk["calls_made"]
                 pair_kw_rows: list[dict] = []
@@ -3137,23 +3805,25 @@ def probe_shared_brand_and_hsa_intelligence(
                                     "campaign_id": [cid],
                                     "ad_group_id": [ag_id],
                                     "accurate": "0",
-                                    "state": "enabled",
                                     "match_type": mt_split,
                                 },
                                 sb_kw_schema,
+                                page_size=200,
                             )
                             sb_kw_meta["calls_made"] += res_sp["calls_made"]
                             if not res_sp["api_error"]:
                                 sb_kw_meta["fetched_raw_rows"] += len(res_sp["rows"])
                                 pair_kw_rows.extend(res_sp["rows"])
 
-                    pair_dedup_count = 0
+                    pair_dedup_active_count = 0
+                    pair_dedup_all_count = 0
                     for r in pair_kw_rows:
                         if not isinstance(r, dict):
                             continue
                         st_s = str(r.get("state") or "enabled").strip().lower()
-                        if st_s in ("archived", "deleted", "paused", "removed", "0"):
+                        if st_s in ("paused", "0"):
                             continue
+                        is_arch_sbk = st_s in ("archived", "deleted", "removed")
                         kw_txt = v2p.strip_invisible_unicode(str(r.get("keyword_text") or "")).strip()
                         if not kw_txt:
                             continue
@@ -3162,12 +3832,12 @@ def probe_shared_brand_and_hsa_intelligence(
                             r.get("negative_level") or "组层级", r.get("ad_group_id") or ag_id
                         )
                         mt_norm = _normalize_st_neg_match_type(str(r.get("match_type") or ""), raw_lvl_lbl, is_asin=False)
-                        dedup_k = kid or f"{cid}:{ag_clean}:{mt_norm}:{kw_txt.lower()}"
+                        dedup_k = f"{st_s}:{kid}" if kid else f"{st_s}:{cid}:{ag_clean}:{mt_norm}:{kw_txt.lower()}"
                         if dedup_k in seen_sb_kw_ids:
                             continue
                         seen_sb_kw_ids.add(dedup_k)
-                        pair_dedup_count += 1
-                        hsa_neg_kws.append({
+                        pair_dedup_all_count += 1
+                        rec_sbk = {
                             "keyword_id": kid,
                             "negative_id": kid,
                             "negative_ids": [kid] if kid else [],
@@ -3195,13 +3865,19 @@ def probe_shared_brand_and_hsa_intelligence(
                             "sales": _safe_num(r.get("sales")),
                             "orders": int(_safe_num(r.get("orders"))),
                             "clicks": int(_safe_num(r.get("clicks"))),
-                        })
-                    sb_kw_meta["matched_rows"] += pair_dedup_count
-                    if rf_sbk is not None and pair_dedup_count < rf_sbk:
+                        }
+                        if is_arch_sbk:
+                            sb_sd_archived.append(rec_sbk)
+                            sb_kw_meta["archived_rows"] = sb_kw_meta.get("archived_rows", 0) + 1
+                        else:
+                            pair_dedup_active_count += 1
+                            hsa_neg_kws.append(rec_sbk)
+                    sb_kw_meta["matched_rows"] += pair_dedup_active_count
+                    if rf_sbk is not None and pair_dedup_all_count < rf_sbk:
                         sb_kw_meta["truncated"] = True
                         sb_kw_meta["truncated_queries"] += 1
 
-                # SB negative targets (strict required: profile_id, campaign_id=[cid], ad_group_id=[ag_id])
+                # SB negative targets (strict required: profile_id, campaign_id=[cid], ad_group_id=[ag_id]; omit state -> enabled+archived)
                 sb_tg_meta["called"] = True
                 res_sbt = _call_negative_list_adaptive(
                     sb_tg_tool,
@@ -3209,9 +3885,9 @@ def probe_shared_brand_and_hsa_intelligence(
                         "profile_id": pid_str,
                         "campaign_id": [cid],
                         "ad_group_id": [ag_id],
-                        "state": "enabled",
                     },
                     sb_tg_schema,
+                    page_size=200,
                 )
                 sb_tg_meta["calls_made"] += res_sbt["calls_made"]
                 if res_sbt["api_error"]:
@@ -3229,8 +3905,9 @@ def probe_shared_brand_and_hsa_intelligence(
                         if not isinstance(r, dict):
                             continue
                         st_s = str(r.get("state") or "enabled").strip().lower()
-                        if st_s in ("archived", "deleted", "paused", "removed", "0"):
+                        if st_s in ("paused", "0"):
                             continue
+                        is_arch_sbt = st_s in ("archived", "deleted", "removed")
                         t_txt, t_mt = _extract_target_text_and_type(r)
                         if not t_txt:
                             continue
@@ -3238,12 +3915,11 @@ def probe_shared_brand_and_hsa_intelligence(
                         scope_lvl, raw_lvl_lbl, ag_clean = _normalize_negative_level_and_ag(
                             r.get("negative_level") or "组层级", r.get("ad_group_id") or ag_id
                         )
-                        dedup_k = tid or f"{cid}:{ag_clean}:{t_txt.lower()}"
+                        dedup_k = f"{st_s}:{tid}" if tid else f"{st_s}:{cid}:{ag_clean}:{t_txt.lower()}"
                         if dedup_k in seen_sb_tg_ids:
                             continue
                         seen_sb_tg_ids.add(dedup_k)
-                        sb_tg_meta["matched_rows"] += 1
-                        hsa_neg_tgs.append({
+                        rec_sbt = {
                             "target_id": tid,
                             "negative_id": tid,
                             "negative_ids": [tid] if tid else [],
@@ -3273,7 +3949,13 @@ def probe_shared_brand_and_hsa_intelligence(
                             "sales": _safe_num(r.get("sales")),
                             "orders": int(_safe_num(r.get("orders"))),
                             "clicks": int(_safe_num(r.get("clicks"))),
-                        })
+                        }
+                        if is_arch_sbt:
+                            sb_sd_archived.append(rec_sbt)
+                            sb_tg_meta["archived_rows"] = sb_tg_meta.get("archived_rows", 0) + 1
+                        else:
+                            sb_tg_meta["matched_rows"] += 1
+                            hsa_neg_tgs.append(rec_sbt)
 
         sb_kw_meta["returned_rows"] = len(hsa_neg_kws)
         sb_tg_meta["returned_rows"] = len(hsa_neg_tgs)
@@ -3283,6 +3965,8 @@ def probe_shared_brand_and_hsa_intelligence(
         save(outdir / "hsa_negative_targets.json", hsa_neg_tgs)
         extra_counts["hsa_negative_keywords"] = len(hsa_neg_kws)
         extra_counts["hsa_negative_targets"] = len(hsa_neg_tgs)
+    else:
+        sb_sd_archived = []
 
     # ------------------------------------------------------------------
     # 2b. Official SD Static Negative Targets (`ad_sd_negative_target_profile_list`)
@@ -3297,14 +3981,15 @@ def probe_shared_brand_and_hsa_intelligence(
 
         for sd_cid, meta_sd in relevant_sd_by_cid.items():
             sd_tg_meta["called"] = True
+            # Omit state + length=200 to fetch enabled+archived in 1 pass
             res_sdt = _call_negative_list_adaptive(
                 sd_tg_tool,
                 {
                     "profile_id": pid_str,
                     "campaign_id": str(sd_cid),
-                    "state": "enabled",
                 },
                 sd_tg_schema,
+                page_size=200,
             )
             sd_tg_meta["calls_made"] += res_sdt["calls_made"]
             if res_sdt["api_error"]:
@@ -3322,8 +4007,9 @@ def probe_shared_brand_and_hsa_intelligence(
                 if not isinstance(r, dict):
                     continue
                 st_s = str(r.get("state") or "enabled").strip().lower()
-                if st_s in ("archived", "deleted", "paused", "removed", "0"):
+                if st_s in ("paused", "0"):
                     continue
+                is_arch_sdt = st_s in ("archived", "deleted", "removed")
                 t_txt, t_mt = _extract_target_text_and_type(r)
                 if not t_txt:
                     continue
@@ -3331,12 +4017,11 @@ def probe_shared_brand_and_hsa_intelligence(
                 scope_lvl, raw_lvl_lbl, ag_clean = _normalize_negative_level_and_ag(
                     r.get("negative_level"), r.get("ad_group_id")
                 )
-                dedup_k = tid or f"{sd_cid}:{scope_lvl}:{ag_clean}:{t_txt.lower()}"
+                dedup_k = f"{st_s}:{tid}" if tid else f"{st_s}:{sd_cid}:{scope_lvl}:{ag_clean}:{t_txt.lower()}"
                 if dedup_k in seen_sd_tg_ids:
                     continue
                 seen_sd_tg_ids.add(dedup_k)
-                sd_tg_meta["matched_rows"] += 1
-                sd_neg_tgs.append({
+                rec_sdt = {
                     "target_id": tid,
                     "negative_id": tid,
                     "negative_ids": [tid] if tid else [],
@@ -3366,12 +4051,21 @@ def probe_shared_brand_and_hsa_intelligence(
                     "sales": _safe_num(r.get("sales")),
                     "orders": int(_safe_num(r.get("orders"))),
                     "clicks": int(_safe_num(r.get("clicks"))),
-                })
+                }
+                if is_arch_sdt:
+                    sb_sd_archived.append(rec_sdt)
+                    sd_tg_meta["archived_rows"] = sd_tg_meta.get("archived_rows", 0) + 1
+                else:
+                    sd_tg_meta["matched_rows"] += 1
+                    sd_neg_tgs.append(rec_sdt)
 
         sd_tg_meta["returned_rows"] = len(sd_neg_tgs)
         tools_store[sd_tg_tool] = sd_tg_meta
         save(outdir / "sd_negative_targets.json", sd_neg_tgs)
         extra_counts["sd_negative_targets"] = len(sd_neg_tgs)
+
+    if sb_sd_archived:
+        extra_counts["archived_negatives"] = _merge_save_archived_negatives(outdir, sb_sd_archived, merge_existing=True)
 
     # 2c. BUGFIX-21 (N9): Paginated SB/SD negative operation log supplement (`hsa_negative_op_logs.json`)
     hsa_op_log_meta: dict[str, Any] = {}
@@ -3411,15 +4105,15 @@ def probe_shared_brand_and_hsa_intelligence(
         return extra_counts
 
     # 3. Official `get_sb_campaign_placement_report` (single YYYY-MM-DD - YYYY-MM-DD range call, replaces
-    #    DEPRECATED 7-day `ad_hsa_campaign_placement_reports`) -> hsa_placement_report_7d.json
+    #    DEPRECATED 7-day `ad_hsa_campaign_placement_reports`) -> hsa_placement_report_7d.json + optional hsa_placement_report_14d.json (MCP_SYNC-1)
     #    Live schema (additionalProperties=False): requires profile_id (single str, NO profile_ids),
     #    report_date, page, length, sort_field, sort_type.
-    try:
+    def _fetch_sb_placement_window(win_str: str, fname: str, count_key: str) -> None:
         sb_pl_rows = lx.paginate(
             "get_sb_campaign_placement_report",
             {
                 "profile_id": pid_str,
-                "report_date": w7,
+                "report_date": win_str,
                 "page": 1,
                 "length": 100,
                 "sort_field": "spends",
@@ -3468,7 +4162,7 @@ def probe_shared_brand_and_hsa_intelligence(
                 "ad_format": meta_h["ad_format"],
                 "is_shared_multi_asin_campaign": meta_h["is_shared_multi_asin_campaign"],
                 "ad_product": "SB",
-                "window": w7,
+                "window": win_str,
                 "placement_type": pl_type,
                 "placement": pl_type,
                 "cost": cost_r,
@@ -3500,10 +4194,18 @@ def probe_shared_brand_and_hsa_intelligence(
                 "vctr": round(vctr_val, 2),
             })
         agg_rows.sort(key=lambda x: (str(x["campaign_name"]), -x["spends"]))
-        save(outdir / "hsa_placement_report_7d.json", agg_rows)
-        extra_counts["hsa_placement_report_7d"] = len(agg_rows)
+        save(outdir / fname, agg_rows)
+        extra_counts[count_key] = len(agg_rows)
+
+    try:
+        _fetch_sb_placement_window(w7, "hsa_placement_report_7d.json", "hsa_placement_report_7d")
     except Exception as exc:
-        print(f"Warning: get_sb_campaign_placement_report degraded gracefully: {exc}", file=sys.stderr)
+        print(f"Warning: get_sb_campaign_placement_report(7d) degraded gracefully: {exc}", file=sys.stderr)
+    if w14:
+        try:
+            _fetch_sb_placement_window(w14, "hsa_placement_report_14d.json", "hsa_placement_report_14d")
+        except Exception as exc:
+            print(f"Warning: get_sb_campaign_placement_report(14d) degraded gracefully: {exc}", file=sys.stderr)
 
     return extra_counts
 
@@ -3760,6 +4462,12 @@ def main() -> int:
     parser.add_argument("--db-dir", default=None, help="Optional path to database directory (default: workspace db/)")
     parser.add_argument("--concurrency", type=int, default=DEFAULT_CONCURRENCY,
                         help=f"Parallel report fetches (default: {DEFAULT_CONCURRENCY}; use 1 to serialize)")
+    parser.add_argument("--deal-end-date", default=None,
+                        help="Optional explicit Deal/Promo end date (YYYY-MM-DD); exits PEAK_DAY inertia and triggers post-deal slice")
+    parser.add_argument("--deal-ended", action="store_true", dest="deal_ended",
+                        help="Explicitly declare active/T-1 Deal has ended or ends today (exits PEAK_DAY inertia immediately)")
+    parser.add_argument("--post-deal-max-days", type=int, default=21,
+                        help="Maximum post-deal days within 30d window to fetch optional post-deal independent slice (default: 21)")
     parser.add_argument("--outdir", required=True)
     args = parser.parse_args()
 
@@ -3825,6 +4533,60 @@ def main() -> int:
         build_advanced_specs(sid, msku, asin, window), outdir, max_workers=args.concurrency
     ))
 
+    # Deal, Price & Promotion Markers across xydc-mcp & LingXing-MCP (run BEFORE optional post-deal slice pull!)
+    print(f"[Deal & Promotion] Probing deals, coupons & promotions for ASIN {asin}...")
+    deal_info = probe_deal_and_promotions(
+        asin,
+        country,
+        sid,
+        msku,
+        window,
+        outdir,
+        days=args.days,
+        listing=listing,
+        explicit_deal_end_date=args.deal_end_date,
+        deal_ended_flag=bool(args.deal_ended),
+    )
+    counts["deal_info"] = 1
+    if deal_info.get("is_deal_ending_or_just_ended") or deal_info.get("is_active_deal") or deal_info.get("is_deal_transition"):
+        print(f"[Deal & Promotion] {deal_info.get('summary_badge')}: {deal_info.get('summary_desc')}")
+    elif deal_info.get("has_deal_history"):
+        print(f"[Deal & Promotion] Deal/promotion history: {deal_info.get('summary_desc')}")
+
+    # Optional independent Post-Deal clean window slice (prevents deal+post-deal averaging distortion)
+    post_deal_meta = resolve_post_deal_window(
+        deal_info=deal_info,
+        macro_window=window,
+        max_post_deal_days=args.post_deal_max_days,
+        explicit_deal_end_date=args.deal_end_date,
+    )
+    if post_deal_meta.get("eligible_for_slice_fetch") and post_deal_meta.get("post_deal_window"):
+        pd_win = str(post_deal_meta["post_deal_window"])
+        pd_days = int(post_deal_meta.get("post_deal_days") or 0)
+        multi_win["post_deal"] = pd_win
+        print(
+            f"[Post-Deal Slice] Fetching clean post-deal reports ({pd_win}, {pd_days}d, "
+            f"maturity={post_deal_meta.get('sample_maturity')})..."
+        )
+        try:
+            pd_specs = build_post_deal_specs(
+                profile_id=profile_id,
+                sid=sid,
+                asin=asin,
+                post_deal_window=pd_win,
+                post_deal_days=pd_days,
+                sku=sku,
+                portfolio_id=portfolio_id,
+            )
+            counts.update(run_specs(pd_specs, outdir, max_workers=args.concurrency))
+            post_deal_meta["fetched"] = True
+        except Exception as exc:
+            post_deal_meta["fetched"] = False
+            post_deal_meta["error"] = str(exc)
+            print(f"Warning: optional post-deal slice fetch degraded gracefully: {exc}", file=sys.stderr)
+    else:
+        post_deal_meta["fetched"] = False
+
     product_ads_path = outdir / "product_ads.json"
     product_ads = json.loads(product_ads_path.read_text(encoding="utf-8")) if product_ads_path.exists() else []
     asin_keys = filter_asin_campaigns(product_ads, asin)
@@ -3854,6 +4616,7 @@ def main() -> int:
             outdir=outdir,
             max_workers=args.concurrency,
             static_neg_meta_out=static_negatives_meta,
+            db_dir=args.db_dir,
         )
         counts.update(sp_neg_counts)
     except Exception as exc:
@@ -3996,14 +4759,6 @@ def main() -> int:
     except Exception as exc:
         print(f"[xydc-mcp] Optional rank/traffic intelligence skipped: {exc}", file=sys.stderr)
 
-    # Deal, Price & Promotion Markers across xydc-mcp & LingXing-MCP
-    print(f"[Deal & Promotion] Probing deals, coupons & promotions for ASIN {asin}...")
-    deal_info = probe_deal_and_promotions(asin, country, sid, msku, window, outdir, days=args.days)
-    counts["deal_info"] = 1
-    if deal_info.get("is_active_deal") or deal_info.get("is_deal_transition"):
-        print(f"[Deal & Promotion] {deal_info.get('summary_badge')}: {deal_info.get('summary_desc')}")
-    elif deal_info.get("has_deal_history"):
-        print(f"[Deal & Promotion] Deal/promotion history: {deal_info.get('summary_desc')}")
     meta = {
         "asin": asin,
         "country": country,
@@ -4019,6 +4774,7 @@ def main() -> int:
         "window": window,
         "days": args.days,
         "windows": multi_win,
+        "post_deal_meta": post_deal_meta,
         "listing_found": bool(listing),
         "msku": msku,
         "sku_filter": sku,

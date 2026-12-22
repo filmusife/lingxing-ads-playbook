@@ -21,8 +21,8 @@
 - 关键输出：`name, campaign_id, state, targeting_type, sponsored_type, cost_type, creation_date, daily_budget, bidding, bidding_type, placement_top, placement_product_page, placement_rest_of_search, placement_home, off_amazon_settings, spends, sales, acos, cpc, cvr, ctr, impressions, clicks, orders, direct_orders, indirect_orders, top_of_search_impression_share, is_apply_time, timing_base_value, applied_templates, is_apply_rule, optimization_rule_desc, avg_over_budget_time, last_over_budget_at, campaign_budget_suggestion_percent_time_in_budget, suggestion_budget`；**SB/SBV/SD 新客与品牌字段（`MCP-2` 实时键名）**：`bn_orders, bn_orders_percentage, bn_sales, bn_sales_percentage, bn_cvr, branded_search, dpv, video_5second_views, vtr, vctr`（优先读取 `bn_*`，向下兼容旧键 `ntb_*`/`new_to_brand_*`，注意 `bn_orders == 0` 为真实有效值而非 `DATA_MISSING`）。
 - 注意 `bidding.strategy`：`manual` 为固定竞价，`autoForSales` 为动态竞价-提高和降低（顶展最高可放大 `2.0x`），`legacyForSales` 为动态竞价-仅降低；同时提取 `bidding.shopperCohortBidding`（受众人群溢价比率 `Cohort%`）与结构化 `off_amazon_settings.offAmazonBudgetControlStrategy`。
 
-### 3. `get_sp_campaign_placement_report` (真实全广告位表现报表 — 30d & 7d，含 `OFF AMAZON` 与 B2B)
-直接获取每个活动在 `搜索结果顶部（首页）`、`商品页面`、`其余搜索位置`、`亚马逊企业购 (PLACEMENT_AMAZON_BUSINESS → B2B)` 及 **`OFF AMAZON`（亚马逊站外）** 的真实花费、直接/间接订单、CPC、CVR 与 ACOS（落盘为 `placement_report.json` 与 `placement_report_7d.json` → `real_placement_performance.tsv`）。
+### 3. `get_sp_campaign_placement_report` (真实全广告位表现报表 — 30d / 14d / 7d，含 `OFF AMAZON` 与 B2B)
+直接获取每个活动在 `搜索结果顶部（首页）`、`商品页面`、`其余搜索位置`、`亚马逊企业购 (PLACEMENT_AMAZON_BUSINESS → B2B)` 及 **`OFF AMAZON`（亚马逊站外）** 的真实花费、直接/间接订单、CPC、CVR 与 ACOS（落盘为 `placement_report.json`、可选 `placement_report_14d.json`〔`MCP_SYNC-1 / N16`〕与 `placement_report_7d.json` → `real_placement_performance.tsv` & `placement_audit.tsv` 只读 `14d/7d` 诊断备注）。
 - 必填与参数红线（`MCP-4` 实时 Schema 校准，`additionalProperties=False`）：
   - 必填：`profile_id: "<profile_id>"`（**单字符串**，非数组）、`report_date: "YYYY-MM-DD - YYYY-MM-DD"`、`page: 1`、`length: 200`（上限 `200`）
   - 可选：`portfolio_id: ["<portfolio_id>"]`（字符串数组）
@@ -60,11 +60,12 @@
 ### 11. `query_product_performance_asin_lists` (30d 汇总漏斗 + 逐日 USD 北极星时间序列)
 - **30 天汇总漏斗 (`product_performance.json`)**：`sids="<sid>"`（单字符串）、`search_field="asin"`、`search_value=["B0XXXXXXXX"]`、`start_date`、`end_date`、`offset=0, length=10`。注意所有比率字段（`ad_cvr, nature_cvr, cvr, adv_rate, acoas`）领星统一返回小数比率（如 `'0.2928'` = `29.28%`，`'1.3370'` = `133.70%` 跨期归因回溯），须先判别 `>100%` 归因滞后再夹紧至 `[0, 100%]`。本接口同时返回 `out_stock_date` / `out_stock_date_list`（语义为**预计未来断货日期**，如 `2027-01-19`，**绝非历史断货日**，严禁接入 `CONF_STOCKOUT`）。
 - **逐日 USD 北极星序列 (`product_performance_daily.json`)**：传入 `summary_field="asin"`、`date_view_type="day"`、`date_view_order_type=1`（按日展开 `rdate`，替换旧文档 `is_recently_enum=False` 写法）、`currency_code="USD"`、`length=100`，用于 `macro_scorecard.tsv` 精确计算近 7 天 vs 前 7 天日均总销售额、日均预估毛利 (`predict_gross_profit`)、总单量、自然单 (`nature_order_items`，负值用 `max(0, vol - ad_direct_order_quantity)` 还原)、窗口加权自然转化率 (`avg_nature_cvr_pct = sum(valid_org_units) / sum(valid_org_sessions)`，跳过滞后 `sessions=0` 日并封顶 `≤100%`)、广告转化率 (`ad_cvr`)、Sessions、购物车率 (`buy_box_percentage`) 与小类 BSR（注意剔除拉取当日未完结切片及最近 1-2 天亚马逊业务报告尚未出数的 `0-session` 延迟尾部）。
+- **历史断货每日库存序列 (`sales_stats_stockout_daily_history` → `stockout_daily_history.json`，`v2.3.2 VAL-12 / N18` 只读遥测)**：`additionalProperties=False`，必填 `storeId`（单字符串）、`beginDate` (`YYYY-MM-DD`)、`endDate` (`YYYY-MM-DD`)，可选 `asin` / `msku`；返回 `data.chartList[]`（每日 `{"date": "YYYY-MM-DD", "volume": int}` 真实历史可售库存曲线，彻底区别于预计未来断货日 `out_stock_date_list`）。当前严格仅作 `macro_scorecard.json["historical_stockout_telemetry"]` 只读遥测（严禁进入 `hard_volume_confounders` 触发 verdict 或批量表变动）。
 
 ### 12. `query_order_profit_list` (真实财务毛利、全口径保本 TACOS 与跨店铺对账)
 - 必填（参数类型严格）：`start_date, end_date, currency_type="USD", summary_field="asin", turn_on_summary="0", sort_type="desc", length="20", offset="0", source_service="mcp", external_service_mark=1, search_field="asin", search_value=["B0XXXXXXXX"]`。
 - **多店铺共享 ASIN 与全口径保本核算关键规范**：
-  1. 返回列表中既可能有单店行 `sids: [1132]`，也可能有跨店汇总行 `sids: [1075, 1132]`。代码必须优先精确匹配单元素 `[target_sid]`，保留负毛利率符号，并单独汇总跨店 `omni_shop_summary`；
+  1. 返回列表中既可能有单店行 `sids: [1001]`，也可能有跨店汇总行 `sids: [1001, 1002]`。代码必须优先精确匹配单元素 `[target_sid]`，保留负毛利率符号，并单独汇总跨店 `omni_shop_summary`；
   2. 发货量优先读取 `afn_volume`（fallback `afn_quantity` / `volume`）；当触发 COGS 录入异常（`cogs_per_unit > avg_price * 1.05`）时，基于 `afn_purchase_costs / afn_volume` 实发单均成本同步修正经营毛利 `adjusted_gross_profit`；
   3. 全量提取 `SP + SB + SBV + SD` 广告费、月度/长期仓储费 (`total_stock_fee` / `fba_storage_fee` / `long_term_storage_fee`)、退款额 (`refund_amount`)、件数退货量 (`fba_return_goods_count` → `unit_return_rate_pct`)、退货不可售损耗 (`return_unsellable_purchase_costs`)、促销折让 (`promotion_discount`) 与手续费 (`promotion_fee`)、销毁及调整费 (`shared_fba_disposal_fee` / `adjustments_fee`)，按严格会计恒等式计算 `true_all_in_break_even_tacos = (adjusted_gross_profit + total_ad_cost) / total_sales * 100` 及零广告亏损熔断 (`zero_ad_loss_circuit_breaker`)。
 
@@ -76,30 +77,30 @@
   - **手动变更操作日志（`sp_change_op_logs.json`，`v2.2.8` Item #10，非致命独立拉取）**：传 `ads_type: ["sp"]` 与 `operate_object: ["keyword", "product_target", "auto_target", "campaign", "ad_group"]`（14d 回溯、`max_pages=10`、`log_type="history"`），客户端 `_is_change_op_log_row` 剔除否定行、非目标实体（`product_ad`/`portfolio`/`profile`/`audience`）、失败行及系统超预算状态告警（`["在预算内"] ↔ ["超预算"]`、`IN_BUDGET`/`OUT_OF_BUDGET`/`CAMPAIGN_OUT_OF_BUDGET` 等，保留混合真改预算行），并将 `date_range`/`pages_fetched`/`raw_rows`/`kept_rows`/`noise_dropped_rows`/`cross_scope_dropped_rows`/`truncated`/`scoped_by`/`errors` 写入 `meta.json["sp_change_op_logs_meta"]` 与 `counts["sp_change_op_logs"]`。下游 `v2_policy.is_automated_dayparting_or_rule_op_log` 通过 `module_name` 自动化枚举（`RuleEngine`/`TimingTactics`/`timingTask`/`timingTaskNew`/`GrabPosition`/`StepBudget`/`CustomSet`）与分时/自动规则来源特征剥离领星自动化调价噪音（保留显式修改 `timing_base_value`/`分时基准`、Seller Central `from_source="亚马逊或其他工具"` + `user_name="亚马逊日志"` 及领星 `WebPage` 人工操作）。
 - `sales_operate_log_list`：拉取 Listing 标题、五点、图片、价格等运营修改日志（用于 `macro_scorecard` 剥离 `CONF_LISTING_CONTENT_CHANGE` 非广告外部干扰；注意过滤 `small_image_url` 等系统缩略图元数据字段防误报）。
 
-### 14. 全量静态否定只读查询新接口（`v2.2.1` 2026-12-08 正式上线，5 个接口）与 `[DEPRECATED]` 旧接口对照
+### 14. 全量静态否定只读查询新接口（`v2.2.1` 上线、`v2.3.2 / VAL-11` 2026-12-21 分页与归档真相升级，5 个接口）与 `[DEPRECATED]` 旧接口对照
 
-自 `v2.2.1` 起，领星 OpenMCP 正式上线 5 个 SP/SB/SD 静态否定店铺列表只读查询接口（全部为 **`additionalProperties: false`**）。`fetch_ads_bundle.py` 内置轻量级 **Schema 能力自适应探测（`_probe_tool_schema`）**：每次取数会话对每个接口至多调用一次 `search` 并缓存 `properties` 集合，严格只传当前 Schema 已声明的合法键并自动对齐单字符串/数组类型（**0 HTTP 422**）；一旦领星后续为这 5 个接口补开放 `page`/`length` 或 `portfolio_id`/`campaign_id`/`ad_group_id`，脚本自动切换至完整翻页与按活动精确拉取，无需再改代码。所有截断与覆盖状态如实落盘至 `meta.json["static_negatives_meta"]` 与 `static_negatives_meta.json`。
+自 `v2.2.1` 起，领星 OpenMCP 上线 5 个 SP/SB/SD 静态否定店铺列表只读查询接口（全部为 **`additionalProperties: false`**）；**`2026-12-21 VAL-11` 上游全量开放 `page`（`min=1, def=1`）+ `length`（`1..200, def=100`）完整分页参数**，且 `state` 支持 `"enabled"` / `"archived"` / `"enabled_archived"` 或**省略 `state` 零额外调用同次返回 `enabled` + `archived` 全部记录**。`fetch_ads_bundle.py` 内置轻量级 **Schema 能力自适应探测（`_probe_tool_schema`）**：使用 `length=200` 自动翻页并省略 `state`，按返回 `state` 严格分流写入原活跃否定 JSON（`state=="enabled"`）与只读归档真相表 **`archived_negatives.json`**（`state in ("archived", "deleted", "removed")`），同时优先反查 `db/entity_memory` 中挂起的 `Remove_Negative` 词以彻底消除已归档僵尸建议（`BUGFIX-29`）。注意领星对 `ad_sp_negative_*_profile_list` 实施严格分钟级限流（`data.code=99104, msg="请求太频繁:请一分钟 后重试"`），`lx_client.py` 已接入 `99104`/`"请求太频繁"` 识别与渐进退避，`fetch_ads_bundle.py` 配合温和节流（`~0.25s`）。所有截断、归档行数与覆盖状态如实落盘至 `meta.json["static_negatives_meta"]` 与 `static_negatives_meta.json`。
 
-1. **`ad_sp_negative_keyword_profile_list`**（SP 否定关键词-查询店铺列表 → `sp_negative_keywords.json`）
-   - 实时 Schema（2026-12-08，`additionalProperties: false`）：必填 `profile_id`（单字符串），可选 `negative_level`（`["campaign", "ad_group"]`）、`match_type`（`"negativePhrase"` | `"negativeExact"`）、`state`（`"enabled"`）、`keyword`（字符串）、`accurate`（`"0"` 模糊 / `"1"` 精确 / `"2"` 按单词）。
-   - 当前限制：暂未开放 `page`/`length`/`portfolio_id`/`campaign_id`/`ad_group_id`，单次默认返回 15 条但返回匹配总数 `recordsFiltered`。
-   - 采集与防自锁策略：若 Schema 未开放 `campaign_id`/`portfolio_id`，脚本①先拉 `negative_level=["campaign"], state="enabled"` 按本组合活动过滤；②再从 `keywords.json` 提取本组合 `state=="enabled"` 关键词（优先零曝光/低曝光与核心 exact/phrase/broad 词，预算上限 `≤ 40` 次去重反查），使用 **`accurate="1"`**（实测较 `accurate="0"` 噪音降低 `18x–43x`）配合确定性单复数/连字符近义词变体反查（并在单词截断时补拉 `match_type="negativePhrase"`），按 `keyword_id` 去重并与 `search_terms.json` (`st_negatives[]`/`kw_negatives[]`) 融合。
-   - 返回字段：`keyword_id`, `keyword_text`, `match_type`, `negative_level`（`"活动层级"` / `"组层级"`）, `state`, `campaign_id`, `campaign_name`, `campaign_state`, `ad_group_id`（**活动级为 `"0"`，对所属活动全部广告组生效**）, `ad_group_name`, `portfolio_id`, `portfolio_name`, `created_at`, `creation_date`。
+1. **`ad_sp_negative_keyword_profile_list`**（SP 否定关键词-查询店铺列表 → `sp_negative_keywords.json` + `archived_negatives.json`）
+   - 实时 Schema（2026-12-21 `VAL-11`，`additionalProperties: false`）：必填 `profile_id`（单字符串），可选 `page`（`int, min=1`）、`length`（`int, 1..200`）、`negative_level`（`["campaign", "ad_group"]`）、`match_type`（`"negativePhrase"` | `"negativeExact"`）、`state`（省略即同次返回 `enabled`+`archived`）、`keyword`（字符串）、`accurate`（`"0"` 模糊 / `"1"` 精确 / `"2"` 按单词）。
+   - 当前限制：仍无 `portfolio_id`/`campaign_id`/`ad_group_id`，但已支持 `page`/`length=200` 完整翻页并返回 `recordsFiltered`；**高并发触发分钟级限流 `code=99104`**。
+   - 采集与防自锁策略：脚本①先拉 `negative_level=["campaign"]`（省略 `state`、`length=200`）按本组合活动过滤并分流活跃/归档；②优先注入 `db/entity_memory` 中挂起 `Remove_Negative` 词，再从 `keywords.json` 提取本组合 `state=="enabled"` 关键词（预算上限 `≤ 40` 次去重反查，温和节流防 `99104`），使用 **`accurate="1"`** 省略 `state` + `length=200` 一次捕获活跃与归档真相，按 `keyword_id` 去重并与 `search_terms.json` (`st_negatives[]`/`kw_negatives[]`) 融合。
+   - 返回字段：`keyword_id`, `keyword_text`, `match_type`, `negative_level`（`"活动层级"` / `"组层级"`）, `state`（`"enabled"` / `"archived"`）, `campaign_id`, `campaign_name`, `campaign_state`, `ad_group_id`（**活动级为 `"0"`，对所属活动全部广告组生效**）, `ad_group_name`, `portfolio_id`, `portfolio_name`, `created_at`, `creation_date`。
 
-2. **`ad_sp_negative_target_profile_list`**（SP 否定投放-查询店铺列表 → `sp_negative_targets.json`）
-   - 实时 Schema（2026-12-08，`additionalProperties: false`）：必填 `profile_id`（单字符串），可选 `portfolio_id`（`[str]`）、`campaign_id`（`[str]`）、`ad_group_id`（`[str]`）、`negative_level`（`["campaign", "ad_group"]`）、`negative_type`（`["asinSameAs", "asinBrandSameAs"]`）、`state`、`target`、`accurate`、`report_type`、`negativeDateType`、`report_date`。
-   - 当前限制：暂未开放 `page`/`length`（默认返回 25 条，带 `recordsFiltered`）。脚本按活跃 SP 活动逐 `campaign_id=[cid]` + `state="enabled"` 拉取，遇到 `recordsFiltered > len(rows)` 截断时补拉 `negative_level=["campaign"]` 并如实标注 `truncated=true`。
+2. **`ad_sp_negative_target_profile_list`**（SP 否定投放-查询店铺列表 → `sp_negative_targets.json` + `archived_negatives.json`）
+   - 实时 Schema（2026-12-21 `VAL-11`，`additionalProperties: false`）：必填 `profile_id`（单字符串），可选 `page`、`length`（`1..200`）、`portfolio_id`（`[str]`）、`campaign_id`（`[str]`）、`ad_group_id`（`[str]`）、`negative_level`（`["campaign", "ad_group"]`）、`negative_type`（`["asinSameAs", "asinBrandSameAs"]`）、`state`（省略同次返回 `enabled`+`archived`）、`target`、`accurate`、`report_type`、`negativeDateType`、`report_date`。
+   - 采集策略：按活跃 SP 活动逐 `campaign_id=[cid]`（省略 `state`、`length=200` 自动翻页并温和节流防 `99104`）分流活跃/归档，如实标注 `truncated`。
    - 返回字段：`target_id`, `expression`, `exp_value`, `negative_level`, `state`, `campaign_id`, `campaign_name`, `ad_group_id`, `ad_group_name`, `portfolio_id`, `created_at`。
 
-3. **`ad_sb_negative_keyword_profile_list`**（SB 否定关键词-查询店铺列表 → `hsa_negative_keywords.json`）
-   - 实时 Schema（2026-12-08，`additionalProperties: false`）：**必填 `accurate`（`"0"`）、`profile_id`（单字符串）、`campaign_id`（`[str]`）、`ad_group_id`（`[str]`）**；可选 `match_type`、`state`、`keyword`（单次默认返回 15 条带 `recordsFiltered`，截断时自动分 `negativePhrase`/`negativeExact` 补拉并如实标截断）。
+3. **`ad_sb_negative_keyword_profile_list`**（SB 否定关键词-查询店铺列表 → `hsa_negative_keywords.json` + `archived_negatives.json`）
+   - 实时 Schema（2026-12-21 `VAL-11`，`additionalProperties: false`）：**必填 `accurate`（`"0"`）、`profile_id`（单字符串）、`campaign_id`（`[str]`）、`ad_group_id`（`[str]`）**；可选 `page`、`length`（`1..200`）、`match_type`、`state`（省略同次返回 `enabled`+`archived`）、`keyword`。
    - 仅对真实存在的本地/共享 SB/SBV 活动及其 `ad_group_id` 逐对拉取（跨组合共享 SB 活动缺失本地 `ad_group_id` 时，自动调用一次 `ad_campaign_group_report(sponsored_type=["sb","sbv","hsa"])` 补齐）。
 
-4. **`ad_sb_negative_target_profile_list`**（SB 否定商品-查询店铺列表 → `hsa_negative_targets.json`）
-   - 实时 Schema（2026-12-08，`additionalProperties: false`）：**必填 `profile_id`（单字符串）、`campaign_id`（`[str]`）、`ad_group_id`（`[str]`）**；可选 `negative_type`（单字符串）、`state`、`target`。
+4. **`ad_sb_negative_target_profile_list`**（SB 否定商品-查询店铺列表 → `hsa_negative_targets.json` + `archived_negatives.json`）
+   - 实时 Schema（2026-12-21 `VAL-11`，`additionalProperties: false`）：**必填 `profile_id`（单字符串）、`campaign_id`（`[str]`）、`ad_group_id`（`[str]`）**；可选 `page`、`length`（`1..200`）、`negative_type`（单字符串）、`state`（省略同次返回 `enabled`+`archived`）、`target`。
 
-5. **`ad_sd_negative_target_profile_list`**（SD 否定投放-查询店铺列表 → `sd_negative_targets.json`）
-   - 实时 Schema（2026-12-08，`additionalProperties: false`）：**必填 `profile_id`（单字符串）、`campaign_id`（单字符串 `str`，严禁传数组！）**；可选 `negative_type`（单字符串）、`state`、`target`。仅对真实存在的本地/共享 SD 活动逐 `campaign_id` 拉取。
+5. **`ad_sd_negative_target_profile_list`**（SD 否定投放-查询店铺列表 → `sd_negative_targets.json` + `archived_negatives.json`）
+   - 实时 Schema（2026-12-21 `VAL-11`，`additionalProperties: false`）：**必填 `profile_id`（单字符串）、`campaign_id`（单字符串 `str`，严禁传数组！）**；可选 `page`、`length`（`1..200`）、`negative_type`（单字符串）、`state`（省略同次返回 `enabled`+`archived`）、`target`。仅对真实存在的本地/共享 SD 活动逐 `campaign_id` 拉取。
 
 - **`[DEPRECATED]` `ad_sp_negative_target_list`**（遵循只弃用不删除铁律）：已于领星 OpenMCP 上游下架（调用必返回 `code=102`），自 `v2.2.0` 起停止自动调用；现由上述 **`ad_sp_negative_keyword_profile_list` + `ad_sp_negative_target_profile_list`** 配合 `search_terms.json` (`st_negatives[]`/`kw_negatives[]`) 与 `ad_operation_log_standard(search_type="negative_target")` 全面替代。
 - *历史参数留档（DEPRECATED，仅供回溯参考）*：原 `ad_sp_negative_target_list` 必填 `target_type`（`"keyword"`/`"target"`）且禁传 `state`；现已永久停用。
@@ -107,7 +108,7 @@
 ### 15. 跨组合共享品牌广告探测、`get_sb_campaign_placement_report` 与 `[DEPRECATED]` HSA/SD 旧接口替代对照
 - **跨组合共享 SB / SBV / SD 穿透探测 (`shared_brand_campaigns.json`)**：突破单一 `portfolio_id` 限制，扫描当前店铺下的 `hsa`/`sb`/`sbv`/`sd` 活动，直接读取 **`ad_campaign_report.creative_asins`**（替代已下架 `DEPRECATED: ad_hsa_campaigns`）与 **`ad_campaign_product_report(sponsored_type=["sd"])`**（替代已下架 `DEPRECATED: ad_sd_product_ads`），筛选包含目标 `ASIN` 的跨品共享品牌广告，标记 `"is_shared_multi_asin_campaign": True` 并保留 `bn_*` NTB 字段。
 - **官方 SB/SBV 广告位报表替代方案（`MCP-1 / A-01`）**：
-  - **`get_sb_campaign_placement_report`**（`hsa_placement_report_7d.json`）：替代已下架的 **`DEPRECATED: ad_hsa_campaign_placement_reports`**（`code=102`）！`additionalProperties=False`，必填 **`profile_id: "<pid>"`（单字符串，禁传 `profile_ids`）**、`report_date: "YYYY-MM-DD - YYYY-MM-DD"`（单次区间拉取）、`page: 1`、`length: 100`、`sort_field: "spends"`、`sort_type: "desc"`；返回字段含 `spends`、`sales`、`orders`、`bn_orders`、`bn_orders_percentage`、`bn_sales`、`bn_cvr`、`branded_search`、`dpv`、`vtr`、`vctr`、`video_5second_views`（同步保留 `cost`/`new_to_brand_orders` 兼容别名）。
+  - **`get_sb_campaign_placement_report`**（`hsa_placement_report_7d.json` + 可选 `hsa_placement_report_14d.json`〔`MCP_SYNC-1 / N16`〕）：替代已下架的 **`DEPRECATED: ad_hsa_campaign_placement_reports`**（`code=102`）！`additionalProperties=False`，必填 **`profile_id: "<pid>"`（单字符串，禁传 `profile_ids`）**、`report_date: "YYYY-MM-DD - YYYY-MM-DD"`（单次区间拉取，实测原生支持任意 `7d`/`14d` 窗口）、`page: 1`、`length: 100`、`sort_field: "spends"`、`sort_type: "desc"`；返回字段含 `spends`、`sales`、`orders`、`bn_orders`、`bn_orders_percentage`、`bn_sales`、`bn_cvr`、`branded_search`、`dpv`、`vtr`、`vctr`、`video_5second_views`（同步保留 `cost`/`new_to_brand_orders` 兼容别名）。
   - **`[DEPRECATED]` `ad_hsa_negative_keywords` & `ad_hsa_negative_targets`**：上游已下架（`code=102`，保留条目不删除），现已由 §14 中的 **`ad_sb_negative_keyword_profile_list`**、**`ad_sb_negative_target_profile_list`** 与 **`ad_sd_negative_target_profile_list`** 正式替代（仍落盘 `hsa_negative_keywords.json`、`hsa_negative_targets.json` 并新增 `sd_negative_targets.json`）。
   - 严禁将 `ad_aba_report` 塞入单组合日常抓取循环（该接口返回全美站点数百 MB COS 压缩文件下载链接）。
 

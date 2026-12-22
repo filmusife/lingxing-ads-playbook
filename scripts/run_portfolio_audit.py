@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 from datetime import datetime
@@ -128,7 +129,7 @@ def register_in_portfolio_index(base_dir: Path, portfolio_name: str, asin: str, 
                 insert_idx = i + 1
         if insert_idx > 0:
             new_row = (
-                f"| + | [`{portfolio_name}`]({portfolio_name}/) | `{asin}` | {shop or 'DILU'} "
+                f"| + | [`{portfolio_name}`]({portfolio_name}/) | `{asin}` | {shop or 'AUTO'} "
                 f"| 自动建档-新增组合 | 0 份 | 0 份 | 0 份 | 已就绪 |"
             )
             lines.insert(insert_idx, new_row)
@@ -198,11 +199,11 @@ def resolve_portfolio_name(asin: str, country: str, shop_alias: str | None = Non
 
         if pf_spend:
             best_pf = max(pf_spend.items(), key=lambda kv: kv[1])[0]
-            return best_pf, str(shop.get("alias") or "DILU"), asin
+            return best_pf, str(shop.get("alias") or ""), asin
     except Exception as exc:
         print(f"Warning: auto-probe failed ({exc})", file=sys.stderr)
 
-    return f"{asin}-{country}-portfolio", shop_alias or "DILU", asin
+    return f"{asin}-{country}-portfolio", shop_alias or "", asin
 
 
 def _recover_meta_from_existing_workspace(portfolio_dir: Path) -> dict:
@@ -220,11 +221,22 @@ def main() -> int:
     parser.add_argument("--portfolio", default=None, help="Advertising portfolio name (folder name)")
     parser.add_argument("--asin", default=None, help="Target ASIN (e.g. B0XXXXXXXX)")
     parser.add_argument("--country", default="US", help="Target marketplace/country (default: US)")
-    parser.add_argument("--shop", default=None, help="Shop alias (e.g. dilu)")
+    parser.add_argument("--shop", default=None, help="Shop alias (e.g. shop_a)")
     parser.add_argument("--rules", default=None, help="Optional path to product_rules.json passed to analyze_ads_bundle.py")
     parser.add_argument("--mode", default=None, help="Optional lifecycle stage mode: AUTO|LAUNCH|GROWTH|PROFIT|DEFEND|STOP_LOSS|CLEARANCE (supports +PEAK)")
     parser.add_argument("--peak", action="store_true", help="Explicitly enable PEAK (promo/BFCM/Prime Day) overlay")
     parser.add_argument("--no-peak", action="store_true", dest="no_peak", help="Explicitly disable PEAK overlay")
+    parser.add_argument(
+        "--deal-end-date",
+        default=None,
+        help="Optional explicit Deal/Promo end date (YYYY-MM-DD); exits PEAK_DAY inertia and triggers post-deal independent slice",
+    )
+    parser.add_argument(
+        "--deal-ended",
+        action="store_true",
+        dest="deal_ended",
+        help="Explicitly declare active/T-1 Deal has ended or ends today (exits PEAK_DAY inertia immediately)",
+    )
     parser.add_argument("--target-acos", type=float, default=None, help="Target ACOS threshold (e.g. 25.0)")
     parser.add_argument("--base-dir", default=str(DEFAULT_BASE_DIR), help="Base directory for advertising portfolios")
     parser.add_argument("--concurrency", type=int, default=6, help="Report fetching concurrency")
@@ -265,7 +277,7 @@ def main() -> int:
 
     dirs = ensure_portfolio_structure(portfolio_dir, clean_portfolio_name, asin or "", shop or "")
     if asin:
-        register_in_portfolio_index(base_dir, clean_portfolio_name, asin, shop or "DILU")
+        register_in_portfolio_index(base_dir, clean_portfolio_name, asin, shop or "AUTO")
 
     fetch_script = SKILL_SCRIPTS / "fetch_ads_bundle.py"
     fetch_cmd = [
@@ -286,6 +298,10 @@ def main() -> int:
         fetch_cmd.extend(["--shop", shop])
     if portfolio_name:
         fetch_cmd.extend(["--portfolio", portfolio_name])
+    if args.deal_end_date:
+        fetch_cmd.extend(["--deal-end-date", str(args.deal_end_date).strip()])
+    if args.deal_ended:
+        fetch_cmd.append("--deal-ended")
 
     print(f"[1/2] Fetching live data into: {dirs['work_dir']}")
     res_fetch = subprocess.run(fetch_cmd, text=True)
@@ -318,6 +334,10 @@ def main() -> int:
         analyze_cmd.append("--peak")
     if args.no_peak:
         analyze_cmd.append("--no-peak")
+    if args.deal_end_date:
+        analyze_cmd.extend(["--deal-end-date", str(args.deal_end_date).strip()])
+    if args.deal_ended:
+        analyze_cmd.append("--deal-ended")
     if args.target_acos is not None:
         analyze_cmd.extend(["--target-acos", str(args.target_acos)])
     if shop:

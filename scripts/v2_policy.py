@@ -385,6 +385,34 @@ DEFAULT_RULE_CONFIG: dict[str, Any] = {
     "e4_min_clicks_7d": 15,
     "e4_min_spend_7d": 10.0,
     "e4_max_imp_drop_pct": -50.0,
+    # v2.3.0 Issue #1 / #2c: Post-deal slicing, normalized BE rescue, Stage-2 neg gate, T-0 deal exit
+    "use_normalized_be_for_stage": True,
+    "normal_retail_price": None,
+    "normalized_be_min_gap_pp": 3.0,
+    "stage2_neg_source_min_tcpa_mult": 0.35,
+    "stage2_neg_exact_min_imp_3d": 50,
+    "stage2_neg_exact_max_sp_rank": 48,
+    "deal_end_date": None,
+    "deal_ending_today_exit_peak": True,
+    "post_cooldown_freeze_days": 5,
+    "post_deal_analysis_max_days": 21,
+    # v2.3.0 Issue #2a / #2b / #3: 7d placement bleed, orphan portfolio & broad-price gate, E3b strategy floor
+    "placement_7d_bleed_acos_mult": 1.40,
+    "orphan_portfolio_sp_acos_mult": 1.25,
+    "orphan_portfolio_all_acos_mult": 1.35,
+    "orphan_broad_price_mismatch_ratio": 1.50,
+    "term_market_price": {},
+    "strategy_down_only_safe_cpc_ratio": 0.85,
+    "strategy_down_only_step1_min_cpc_ratio": 0.80,
+    # v2.3.0 Issue #5: Keyword post-change recent window evaluation & 3d bleed threshold
+    "kw_eval_recent_window_priority": True,
+    "kw_deterioration_acos_mult": 1.08,
+    "kw_deterioration_min_delta_pp": 3.0,
+    "kw_3d_bleed_over_acos_mult": 1.35,
+    # v2.3.1 Data-first mismatch/conflict search-term gate (prevent premature Negative_Exact on converting terms)
+    "mismatch_good_data_acos_mult": 1.35,
+    "mismatch_indirect_watch_acos_mult": 1.35,
+    "mismatch_direct_probe_max_acos_mult": 1.50,
 }
 
 
@@ -467,17 +495,42 @@ def resolve_rule_config(rules: dict | None) -> dict[str, Any]:
                                 fv_mc = round(fv_mc * 100.0, 2)
                             cleaned_mc[ck_s] = max(0.5, min(80.0, round(fv_mc, 2)))
                     cfg[k] = cleaned_mc
+            elif k == "term_market_price":
+                if isinstance(v, dict):
+                    cleaned_mp: dict[str, float] = {}
+                    for ck, cv in v.items():
+                        ck_s = strip_invisible_unicode(ck).strip().lower()
+                        if not ck_s:
+                            continue
+                        fv_mp = _safe_float(cv, -1.0)
+                        if fv_mp > 0.0:
+                            cleaned_mp[ck_s] = max(1.0, min(10000.0, round(fv_mp, 2)))
+                    cfg[k] = cleaned_mp
+            elif k == "deal_end_date":
+                s_ded = str(v or "").strip()[:10]
+                if re.fullmatch(r"\d{4}-\d{2}-\d{2}", s_ded):
+                    cfg[k] = s_ded
+                else:
+                    cfg[k] = None
             elif k in ("mode", "peak_mode", "daypart_boost_enabled"):
                 cfg[k] = v
             elif k == "physical_conflict_mode":
                 s_pcm = str(v).strip().lower()
                 cfg[k] = s_pcm if s_pcm in ("exact_probe_first", "strict_negate") else "exact_probe_first"
-            elif k in ("clearance", "strict_domain_conflict_negate", "op_log_cooldown_enabled", "op_log_ignore_dayparting_auto"):
+            elif k in (
+                "clearance",
+                "strict_domain_conflict_negate",
+                "op_log_cooldown_enabled",
+                "op_log_ignore_dayparting_auto",
+                "use_normalized_be_for_stage",
+                "deal_ending_today_exit_peak",
+                "kw_eval_recent_window_priority",
+            ):
                 if isinstance(v, str):
                     cfg[k] = v.strip().lower() not in ("false", "0", "off", "no", "")
                 else:
                     cfg[k] = bool(v)
-            elif k in ("launch_budget_cap", "lead_time_days"):
+            elif k in ("launch_budget_cap", "lead_time_days", "normal_retail_price"):
                 if v not in (None, "", False):
                     fv_opt = _safe_float(v, -1.0)
                     cfg[k] = fv_opt if fv_opt > 0.0 else None
@@ -596,6 +649,27 @@ def resolve_rule_config(rules: dict | None) -> dict[str, Any]:
     cfg["e4_min_clicks_7d"] = max(3, min(200, int(cfg["e4_min_clicks_7d"])))
     cfg["e4_min_spend_7d"] = max(2.0, min(500.0, float(cfg["e4_min_spend_7d"])))
     cfg["e4_max_imp_drop_pct"] = max(-95.0, min(-10.0, float(cfg["e4_max_imp_drop_pct"])))
+
+    # v2.3.0 parameter domain bounds
+    cfg["normalized_be_min_gap_pp"] = max(0.5, min(30.0, float(cfg["normalized_be_min_gap_pp"])))
+    cfg["stage2_neg_source_min_tcpa_mult"] = max(0.05, min(2.0, float(cfg["stage2_neg_source_min_tcpa_mult"])))
+    cfg["stage2_neg_exact_min_imp_3d"] = max(1, min(5000, int(cfg["stage2_neg_exact_min_imp_3d"])))
+    cfg["stage2_neg_exact_max_sp_rank"] = max(1, min(200, int(cfg["stage2_neg_exact_max_sp_rank"])))
+    cfg["post_cooldown_freeze_days"] = max(1, min(14, int(cfg["post_cooldown_freeze_days"])))
+    cfg["post_deal_analysis_max_days"] = max(3, min(28, int(cfg["post_deal_analysis_max_days"])))
+    cfg["placement_7d_bleed_acos_mult"] = max(1.05, min(3.0, float(cfg["placement_7d_bleed_acos_mult"])))
+    cfg["orphan_portfolio_sp_acos_mult"] = max(1.0, min(2.5, float(cfg["orphan_portfolio_sp_acos_mult"])))
+    cfg["orphan_portfolio_all_acos_mult"] = max(1.0, min(3.0, float(cfg["orphan_portfolio_all_acos_mult"])))
+    cfg["orphan_broad_price_mismatch_ratio"] = max(1.15, min(5.0, float(cfg["orphan_broad_price_mismatch_ratio"])))
+    cfg["strategy_down_only_safe_cpc_ratio"] = max(0.60, min(1.05, float(cfg["strategy_down_only_safe_cpc_ratio"])))
+    cfg["strategy_down_only_step1_min_cpc_ratio"] = max(0.55, min(1.00, float(cfg["strategy_down_only_step1_min_cpc_ratio"])))
+    cfg["kw_deterioration_acos_mult"] = max(1.0, min(1.50, float(cfg["kw_deterioration_acos_mult"])))
+    cfg["kw_deterioration_min_delta_pp"] = max(0.5, min(20.0, float(cfg["kw_deterioration_min_delta_pp"])))
+    cfg["kw_3d_bleed_over_acos_mult"] = max(1.05, min(3.0, float(cfg["kw_3d_bleed_over_acos_mult"])))
+    # v2.3.1 Data-first mismatch gate domain bounds
+    cfg["mismatch_good_data_acos_mult"] = max(1.0, min(2.5, float(cfg["mismatch_good_data_acos_mult"])))
+    cfg["mismatch_indirect_watch_acos_mult"] = max(1.0, min(2.5, float(cfg["mismatch_indirect_watch_acos_mult"])))
+    cfg["mismatch_direct_probe_max_acos_mult"] = max(1.0, min(2.5, float(cfg["mismatch_direct_probe_max_acos_mult"])))
     return cfg
 
 
@@ -644,6 +718,7 @@ def get_lever_cooldown_days(
         "bid", "default_bid", "ad_group_bid", "keyword_bid", "target_bid", "lower_bid", "raise_bid", "increase_bid",
         "update_bid", "throttle_tos_bid", "throttle_cannibalization_bid",
         "elevate_to_tos", "boost_ascender_tos", "compensated_base_bid_floor",
+        "compensated_strategy_base_bid_floor",
         "anti_drift_base_bid_throttle", "probe_bid_recovery",
     )
     is_placement = fl in (
@@ -744,10 +819,53 @@ def detect_peak_overlay(
             or (_m == 10 and 7 <= _d <= 11)
         )
 
+    # v2.3.0 Issue #2c: T-0 Deal Ending / Just-Ended immediate transition out of PEAK_DAY -> POST_COOLDOWN
+    mkt_today_dt: date | None = None
+    if isinstance(deal_info, dict) and deal_info.get("marketplace_today"):
+        try:
+            mkt_today_dt = datetime.strptime(str(deal_info["marketplace_today"])[:10], "%Y-%m-%d").date()
+        except Exception:
+            mkt_today_dt = None
+    if mkt_today_dt is None and ref_dt is not None:
+        mkt_today_dt = ref_dt + timedelta(days=1)
+
+    deal_ending_or_ended = bool(deal_info and deal_info.get("is_deal_ending_or_just_ended"))
+    cfg_deal_end_raw = cfg.get("deal_end_date")
+    cfg_deal_end_dt: date | None = None
+    if cfg_deal_end_raw:
+        try:
+            cfg_deal_end_dt = datetime.strptime(str(cfg_deal_end_raw)[:10], "%Y-%m-%d").date()
+        except Exception:
+            cfg_deal_end_dt = None
+    exit_today_flag = bool(cfg.get("deal_ending_today_exit_peak", True))
+    cfg_deal_ended_triggered = False
+    cfg_deal_end_days_after = 0
+    if cfg_deal_end_dt is not None and mkt_today_dt is not None:
+        cfg_deal_end_days_after = (mkt_today_dt - cfg_deal_end_dt).days
+        if (cfg_deal_end_days_after >= 1 or (cfg_deal_end_days_after == 0 and exit_today_flag)) and cfg_deal_end_days_after <= 14:
+            cfg_deal_ended_triggered = True
+
+    if deal_ending_or_ended:
+        det_rsn = str(
+            (deal_info or {}).get("deal_end_detection_reason")
+            or (deal_info or {}).get("summary_badge")
+            or (deal_info or {}).get("scheduled_deal_end_time")
+            or (deal_info or {}).get("last_deal_date")
+            or "T-0秒杀结束/收尾"
+        )
+        return True, "POST_COOLDOWN", f"T-0 感知大促/秒杀已结束或当日收尾 ({det_rsn})，立即退出 PEAK_DAY 转入促后冷却期"
+
+    if cfg_deal_ended_triggered and cfg_deal_end_dt is not None:
+        return (
+            True,
+            "POST_COOLDOWN",
+            f"大促结束日 {cfg_deal_end_dt.isoformat()} 已到/已过 (第 {cfg_deal_end_days_after} 天)，立即退出 PEAK_DAY 转入促后冷却期",
+        )
+
     if explicit_peak is True or peak_cfg is True or str(peak_cfg).upper() == "ON":
         if (
             deal_info
-            and deal_info.get("is_deal_transition")
+            and (deal_info.get("is_deal_transition") or deal_info.get("is_deal_ending_or_just_ended"))
             and not deal_info.get("is_active_deal")
             and not in_cal_peak_day
         ):
@@ -831,19 +949,54 @@ def determine_stage_and_targets(
     cogs_is_estimated = bool(fin.get("cogs_is_estimated"))
     cogs_data_missing = bool(fin.get("cogs_data_missing"))
 
+    # v2.3.0 Patch B: Normalized BE (ex-ended-promo & MCF) rescue from false STOP_LOSS
+    normalized_be = _safe_float(fin.get("normalized_break_even_acos"), 0.0)
+    normalized_cm_unit = _safe_float(fin.get("normalized_cm_unit"), 0.0)
+    normalized_price = _safe_float(fin.get("normalized_price"), 0.0)
+    financial_distortion_detected = bool(fin.get("financial_distortion_detected"))
+    use_norm_be_cfg = bool(cfg.get("use_normalized_be_for_stage", True))
+    refund_lv2_pre = _safe_float(cfg.get("refund_lv2"), 15.0)
+    reviews = int(_safe_float(prof.get("reviews")))
+    is_launch_review_profile = bool(forced_stage == "LAUNCH" or (reviews < 30 and (prof.get("title") or reviews > 0)))
+    min_norm_be_req = 8.0 if is_launch_review_profile else 12.0
+
     # Decision Break-Even (CM%) = all-in break-even when sales exist, else marginal BE
     has_fin_sales = total_sales > 0.0
-    cm_pct = true_all_in_be if has_fin_sales else marginal_be
-    cm_unit = _safe_float(fin.get("cm_unit"))
-    if cm_unit == 0.0 and avg_price > 0 and cm_pct != 0.0:
-        cm_unit = round(avg_price * cm_pct / 100.0, 2)
-
-    ad_unsustainable_zone = bool(
-        has_fin_sales and (pre_ad_contrib <= 0.0 or true_all_in_be < 8.0)
+    stop_loss_rescued_by_normalized_be = bool(
+        use_norm_be_cfg
+        and has_fin_sales
+        and (pre_ad_contrib <= 0.0 or true_all_in_be < 8.0)
+        and financial_distortion_detected
+        and normalized_be >= 8.0
+        and normalized_be >= min_norm_be_req
+        and not cogs_is_estimated
+        and refund_rate < refund_lv2_pre
     )
-    zero_ad_loss_cb = bool(has_fin_sales and (pre_ad_contrib <= 0.0 or true_all_in_be <= 0.0))
+    if stop_loss_rescued_by_normalized_be:
+        decision_be_basis = "normalized_ex_promo_mcf"
+        decision_be_pct = normalized_be
+        cm_pct = normalized_be
+        cm_unit = normalized_cm_unit if normalized_cm_unit > 0.0 else round((normalized_price or avg_price) * cm_pct / 100.0, 2)
+        ad_unsustainable_zone = False
+        zero_ad_loss_cb = False
+        stop_loss_rescue_note = (
+            f"[Patch B 常态保本豁免伪STOP_LOSS] 30d 历史全口径保本 {true_all_in_be:.2f}% 受已结束大促/MCF测评扭曲，"
+            f"剔除后常态保本达 {normalized_be:.2f}% (>={min_norm_be_req:.0f}%, 退款率 {refund_rate:.1f}% < {refund_lv2_pre:.0f}% 且真实COGS)，"
+            f"改以常态保本决策阶段与目标ACOS（报告仍透明披露30d账面亏幅）。"
+        )
+    else:
+        decision_be_basis = "historical_30d_all_in" if has_fin_sales else "marginal_fallback"
+        decision_be_pct = true_all_in_be if has_fin_sales else marginal_be
+        cm_pct = decision_be_pct
+        cm_unit = _safe_float(fin.get("cm_unit"))
+        if cm_unit == 0.0 and avg_price > 0 and cm_pct != 0.0:
+            cm_unit = round(avg_price * cm_pct / 100.0, 2)
+        ad_unsustainable_zone = bool(
+            has_fin_sales and (pre_ad_contrib <= 0.0 or true_all_in_be < 8.0)
+        )
+        zero_ad_loss_cb = bool(has_fin_sales and (pre_ad_contrib <= 0.0 or true_all_in_be <= 0.0))
+        stop_loss_rescue_note = ""
 
-    reviews = int(_safe_float(prof.get("reviews")))
     fulfillable = _safe_float(prof.get("fulfillable"), -1.0)
     dos = _safe_float(prof.get("days_of_supply"), -1.0)
     inv_age_181_plus = _safe_float(prof.get("inv_age_181_plus"), 0.0)
@@ -908,6 +1061,9 @@ def determine_stage_and_targets(
             + (f", 头部词自然位 #{best_core_or}" if best_core_or else "")
             + ")"
         )
+
+    if stop_loss_rescued_by_normalized_be and stop_loss_rescue_note:
+        auto_reasons.append(stop_loss_rescue_note)
 
     stage_mode = forced_stage or auto_stage
     stage_source = "user_cli" if cli_stage else ("rules_json" if rule_stage else "auto_detected")
@@ -1003,44 +1159,47 @@ def determine_stage_and_targets(
             target_acos = round(target_acos * 0.82, 1)
             target_acos_note += f"；触发退款一级警戒 ({refund_rate:.1f}% >= {refund_lv1:.0f}%) × 0.82 -> {target_acos:.1f}%"
 
-        # Apply All-In BE × 0.85 hard ceiling (except LAUNCH and CLEARANCE, §2.1)
+        # Apply Decision BE × 0.85 hard ceiling (except LAUNCH and CLEARANCE, §2.1; uses normalized BE when rescued)
         # BUGFIX-8: Align strictly with SKILL.md §1.1 (STOP_LOSS / ad_unsustainable_zone when BE < 8.0%;
-        # zero_ad_loss_cb ONLY when pre_ad_contrib <= 0 / true_all_in_be <= 0). Eliminate the undocumented
+        # zero_ad_loss_cb ONLY when pre_ad_contrib <= 0 / effective BE <= 0). Eliminate the undocumented
         # [8.0%, 9.41%) cliff where BE >= 8.0% got falsely pushed into STOP_LOSS & zero_ad_loss_cb=True!
+        eff_gate_be = decision_be_pct if stop_loss_rescued_by_normalized_be else true_all_in_be
+        eff_gate_be_lbl = "常态保本(剔除促销/MCF)" if stop_loss_rescued_by_normalized_be else "全口径真实保本"
         if has_fin_sales and stage_mode not in ("LAUNCH", "CLEARANCE", "STOP_LOSS"):
-            if true_all_in_be <= 0.0:
+            if eff_gate_be <= 0.0:
                 ad_unsustainable_zone = True
                 zero_ad_loss_cb = True
                 stage_mode = "STOP_LOSS"
-                stage_reason += " -> 触发全口径保本<=0自动转入 STOP_LOSS"
+                stage_reason += f" -> 触发{eff_gate_be_lbl}<=0自动转入 STOP_LOSS"
                 target_acos = 8.0
-                target_acos_note = "全口径真实保本 <= 0，自动转 STOP_LOSS（广告不可持续区），仅做最小防守"
-            elif true_all_in_be < 8.0:
+                target_acos_note = f"{eff_gate_be_lbl} <= 0，自动转 STOP_LOSS（广告不可持续区），仅做最小防守"
+            elif eff_gate_be < 8.0:
                 ad_unsustainable_zone = True
                 if not forced_stage:
                     stage_mode = "STOP_LOSS"
-                    stage_reason += f" -> 全口径真实保本 {true_all_in_be:.2f}% < 8%，转入 STOP_LOSS"
+                    stage_reason += f" -> {eff_gate_be_lbl} {eff_gate_be:.2f}% < 8%，转入 STOP_LOSS"
                 target_acos = 8.0
-                target_acos_note += f"；全口径真实保本 ({true_all_in_be:.2f}%) < 8% 触发广告不可持续区，转 STOP_LOSS（拒绝硬压至 3%）"
+                target_acos_note += f"；{eff_gate_be_lbl} ({eff_gate_be:.2f}%) < 8% 触发广告不可持续区，转 STOP_LOSS（拒绝硬压至 3%）"
             else:
-                all_in_cap = max(8.0, math.floor(true_all_in_be * 0.85 * 10.0 + 1e-6) / 10.0)
+                all_in_cap = max(8.0, math.floor(eff_gate_be * 0.85 * 10.0 + 1e-6) / 10.0)
                 if target_acos > all_in_cap:
                     target_acos = all_in_cap
-                    target_acos_note += f"；受全口径保本 × 0.85 硬封顶至 {target_acos:.1f}%"
+                    target_acos_note += f"；受{eff_gate_be_lbl} × 0.85 硬封顶至 {target_acos:.1f}%"
 
     # Check explicit < 8% even after rules override (unless CLI explicit or LAUNCH/CLEARANCE)
+    eff_gate_be_post = decision_be_pct if stop_loss_rescued_by_normalized_be else true_all_in_be
     if (
         explicit_target_acos is None
         and stage_mode not in ("LAUNCH", "CLEARANCE", "STOP_LOSS")
         and target_acos < 8.0
     ):
-        if has_fin_sales and true_all_in_be >= 8.0:
+        if has_fin_sales and eff_gate_be_post >= 8.0:
             # Refund LV1 haircut or low rule target on a >= 8% BE product: floor at 8.0% without fake STOP_LOSS / zero_ad_loss_cb
             target_acos = 8.0
-            target_acos_note += "；按 8.0% 最低可运行目标 ACOS 托底（全口径保本 >= 8%，未触发零广告亏损熔断）"
+            target_acos_note += "；按 8.0% 最低可运行目标 ACOS 托底（决策保本 >= 8%，未触发零广告亏损熔断）"
         else:
             ad_unsustainable_zone = True
-            if has_fin_sales and true_all_in_be <= 0.0:
+            if has_fin_sales and eff_gate_be_post <= 0.0:
                 zero_ad_loss_cb = True
             stage_mode = "STOP_LOSS"
             target_acos = 8.0
@@ -1064,15 +1223,45 @@ def determine_stage_and_targets(
     eval_acos_multiplier = 1.20 if (peak_overlay and peak_phase == "PEAK_DAY") else 1.0
     effective_eval_acos = round(target_acos * eval_acos_multiplier, 1)
 
-    # TCPA = Avg Price × Target ACOS (§2.1, scaling anchor for all thresholds)
-    tcpa = max(1.0, round(avg_price * (max(target_acos, 8.0) / 100.0), 2))
+    # TCPA = Avg/Normalized Price × Target ACOS (§2.1, scaling anchor for all thresholds)
+    tcpa_price_ref = normalized_price if (stop_loss_rescued_by_normalized_be and normalized_price > 0.0) else avg_price
+    tcpa = max(1.0, round(tcpa_price_ref * (max(target_acos, 8.0) / 100.0), 2))
 
-    # Stage & Conservative Permissions (§1.1, §2.2, §7.2, §7.9)
+    # Stage & Conservative Permissions (§1.1, §2.2, §7.2, §7.9, v2.3.0 POST_COOLDOWN freeze cap)
     effective_low_stock_days = get_effective_low_stock_days(cfg)
     is_stockout_stage = bool(fulfillable == 0.0)
     is_low_stock_warning = bool(
         not is_stockout_stage
         and ((0.0 < dos < effective_low_stock_days) or (0.0 < fulfillable <= 25.0))
+    )
+    post_cd_freeze_days = int(_safe_float(cfg.get("post_cooldown_freeze_days"), 5))
+    days_since_deal_val: int | None = None
+    if isinstance(deal_info, dict) and deal_info.get("days_since_last_deal") is not None:
+        days_since_deal_val = int(_safe_float(deal_info.get("days_since_last_deal"), 0))
+    elif isinstance(deal_info, dict) and deal_info.get("is_deal_ending_or_just_ended"):
+        days_since_deal_val = 0
+    elif cfg.get("deal_end_date") and anchor_date_str:
+        try:
+            _ded_dt = datetime.strptime(str(cfg["deal_end_date"])[:10], "%Y-%m-%d").date()
+            _anc_dt = datetime.strptime(str(anchor_date_str)[:10], "%Y-%m-%d").date()
+            days_since_deal_val = max(0, (_anc_dt - _ded_dt).days)
+        except Exception:
+            days_since_deal_val = None
+    if days_since_deal_val is None and peak_overlay and peak_phase == "POST_COOLDOWN" and anchor_date_str:
+        try:
+            _anc_dt2 = datetime.strptime(str(anchor_date_str)[:10], "%Y-%m-%d").date()
+            if _anc_dt2.month == 12 and 3 <= _anc_dt2.day <= 14:
+                days_since_deal_val = _anc_dt2.day - 2
+            elif _anc_dt2.month == 7 and 19 <= _anc_dt2.day <= 28:
+                days_since_deal_val = _anc_dt2.day - 18
+            elif _anc_dt2.month == 10 and 12 <= _anc_dt2.day <= 22:
+                days_since_deal_val = _anc_dt2.day - 11
+        except Exception:
+            days_since_deal_val = None
+    post_cooldown_freeze_expansion = bool(
+        peak_overlay
+        and peak_phase == "POST_COOLDOWN"
+        and (days_since_deal_val is None or days_since_deal_val <= post_cd_freeze_days)
     )
     freeze_expansion = bool(
         stage_mode == "STOP_LOSS"
@@ -1081,7 +1270,7 @@ def determine_stage_and_targets(
         or cogs_is_estimated
         or is_stockout_stage
         or is_low_stock_warning
-        or (peak_overlay and peak_phase == "POST_COOLDOWN")
+        or post_cooldown_freeze_expansion
     )
     allow_aggressive_acos_cuts = stage_mode not in ("DEFEND", "LAUNCH") and not (peak_overlay and peak_phase == "PEAK_DAY")
     block_non_p0_neg_and_cuts = bool(peak_overlay and peak_phase == "PEAK_DAY")
@@ -1105,6 +1294,11 @@ def determine_stage_and_targets(
         "cm_pct": round(cm_pct, 2),
         "marginal_break_even_acos": round(marginal_be, 2),
         "true_all_in_break_even_tacos": round(true_all_in_be, 2),
+        "normalized_break_even_acos": round(normalized_be, 2),
+        "decision_be_basis": decision_be_basis,
+        "stop_loss_rescued_by_normalized_be": stop_loss_rescued_by_normalized_be,
+        "stop_loss_rescue_note": stop_loss_rescue_note,
+        "financial_distortion_detected": financial_distortion_detected,
         "tcpa": tcpa,
         "avg_price": round(avg_price, 2),
         "ad_unsustainable_zone": ad_unsustainable_zone,
@@ -1117,9 +1311,12 @@ def determine_stage_and_targets(
         "critical_refund_lv2": critical_refund_lv2,
         "is_low_stock_warning": is_low_stock_warning,
         "effective_low_stock_days": effective_low_stock_days,
+        "post_cooldown_freeze_days": post_cd_freeze_days,
+        "days_since_last_deal": days_since_deal_val,
         "investment_or_clearance_note": investment_or_clearance_note,
         "permissions": {
             "freeze_expansion": freeze_expansion,
+            "post_cooldown_freeze_expansion": post_cooldown_freeze_expansion,
             "allow_aggressive_acos_cuts": allow_aggressive_acos_cuts,
             "block_non_p0_neg_and_cuts": block_non_p0_neg_and_cuts,
             "block_shock_recovery": block_shock_recovery,
@@ -1141,8 +1338,43 @@ def calc_smoothed_cvr(orders: float, clicks: float, cvr_base_ratio: float, prior
     return round(((o + k * base) / (c + k)) * 100.0, 2)
 
 
-def compute_portfolio_base_cvr(camps: list[dict], traffic_prof: dict | None = None) -> float:
-    """Estimate baseline ad CVR ratio in (0.01, 0.50) from enabled campaigns or traffic profile."""
+def compute_portfolio_base_cvr(
+    camps: list[dict],
+    traffic_prof: dict | None = None,
+    *,
+    post_deal_totals: dict[str, Any] | None = None,
+    post_deal_days: int | None = None,
+) -> float:
+    """Estimate baseline ad CVR ratio in (0.01, 0.50) from clean post-deal slice (when mature >= 5d & >= 30 clicks / >= 3 orders),
+    falling back to enabled 30d campaigns or traffic profile."""
+    pd_days = int(
+        _safe_float(
+            post_deal_days if post_deal_days is not None else (post_deal_totals or {}).get("post_deal_days"),
+            0,
+        )
+    )
+    if pd_days >= 5:
+        pd_clk = 0.0
+        pd_ord = 0.0
+        if isinstance(post_deal_totals, dict):
+            pd_clk = _safe_float(post_deal_totals.get("clicks") if post_deal_totals.get("clicks") is not None else post_deal_totals.get("clk"))
+            pd_ord = _safe_float(post_deal_totals.get("orders") if post_deal_totals.get("orders") is not None else post_deal_totals.get("ord"))
+        if pd_clk < 30.0 or pd_ord < 3.0:
+            en_pd_clk = sum(
+                _safe_float(c.get("clk_post_deal") if c.get("clk_post_deal") is not None else c.get("clicks_post_deal"))
+                for c in (camps or [])
+                if c.get("state") == "enabled"
+            )
+            en_pd_ord = sum(
+                _safe_float(c.get("ord_post_deal") if c.get("ord_post_deal") is not None else c.get("orders_post_deal"))
+                for c in (camps or [])
+                if c.get("state") == "enabled"
+            )
+            if en_pd_clk >= 30.0 and en_pd_ord >= 3.0:
+                pd_clk, pd_ord = en_pd_clk, en_pd_ord
+        if pd_clk >= 30.0 and pd_ord >= 3.0:
+            return max(0.01, min(0.50, pd_ord / pd_clk))
+
     tot_ord = sum(_safe_float(c.get("ord")) for c in camps if c.get("state") == "enabled")
     tot_clk = sum(_safe_float(c.get("clk")) for c in camps if c.get("state") == "enabled")
     if tot_clk >= 15 and tot_ord > 0:
@@ -1708,6 +1940,7 @@ def build_portfolio_query_attribution(
                 "sb_rows": 0, "sb_spend": 0.0, "sb_sales": 0.0, "sb_orders": 0, "sb_clicks": 0,
                 "sb_units": 0, "sb_shared_rows": 0, "sb_non_shared_rows": 0,
                 "total_orders": 0, "total_spend": 0.0, "total_sales": 0.0, "total_clicks": 0,
+                "_sp_camps": set(), "_total_camps": set(),
             }
             out[q] = slot
 
@@ -1715,6 +1948,8 @@ def build_portfolio_query_attribution(
         slot["total_spend"] += sp_v
         slot["total_sales"] += sl_v
         slot["total_clicks"] += ck_v
+        if cn and (sp_v > 0.0 or ck_v > 0 or od_v > 0):
+            slot["_total_camps"].add(cn.lower())
         if is_non_sp:
             slot["sb_rows"] += 1
             slot["sb_spend"] += sp_v
@@ -1736,10 +1971,16 @@ def build_portfolio_query_attribution(
             slot["sp_indirect_orders"] += in_v
             slot["sp_direct_sales"] += dsl_v
             slot["sp_indirect_sales"] += isl_v
+            if cn and (sp_v > 0.0 or ck_v > 0 or od_v > 0):
+                slot["_sp_camps"].add(cn.lower())
             if di_v + in_v > 0:
                 slot["sp_has_split"] = True
 
     for slot in out.values():
+        sp_cs = slot.pop("_sp_camps", set())
+        tot_cs = slot.pop("_total_camps", set())
+        slot["sp_campaign_count"] = len(sp_cs)
+        slot["total_campaign_count"] = len(tot_cs)
         slot["sb_all_shared"] = bool(slot["sb_rows"] > 0 and slot["sb_non_shared_rows"] == 0)
     return out
 
@@ -2948,6 +3189,8 @@ def classify_action_lever(action_type: str, item: dict | None = None) -> str:
         return "P0_CIRCUIT_BREAKER"
     if act == "Compensated_Base_Bid_Floor":
         return "EXEMPT_E3_FLOOR"
+    if act == "Compensated_Strategy_Base_Bid_Floor":
+        return "EXEMPT_E3B_STRATEGY_FLOOR"
     if act == "Anti_Drift_Base_Bid_Throttle":
         return "EXEMPT_E4_E5_DRIFT"
     if act in ("Update_Bidding_Strategy", "Archive_Fragmented_Campaign", "Pause_Campaign"):
@@ -2986,7 +3229,15 @@ def is_p0_or_p1_exempt_from_change_budget(item: dict, stage_ctx: dict[str, Any])
     """§5.4: P0/P1 safety, compliance, survival, circuit-breaker, and hold items bypass the global change budget cap."""
     act = str(item.get("action_type") or "")
     lever = classify_action_lever(act, item=item)
-    if lever in ("P0_COMPLIANCE_NEGATIVE", "ROUTINE_NEGATIVE", "P0_CIRCUIT_BREAKER", "HOLD", "EXEMPT_E3_FLOOR", "EXEMPT_E4_E5_DRIFT"):
+    if lever in (
+        "P0_COMPLIANCE_NEGATIVE",
+        "ROUTINE_NEGATIVE",
+        "P0_CIRCUIT_BREAKER",
+        "HOLD",
+        "EXEMPT_E3_FLOOR",
+        "EXEMPT_E3B_STRATEGY_FLOOR",
+        "EXEMPT_E4_E5_DRIFT",
+    ):
         return True
     if act in ("Emergency_Placement_Throttle", "High_Refund_Throttle_Budget"):
         return True
@@ -3029,7 +3280,7 @@ def attach_action_plan_metadata(
             v_days = 7
         elif lever in ("P0_COMPLIANCE_NEGATIVE", "ROUTINE_NEGATIVE"):
             v_days = 3
-        elif lever in ("PLACEMENT", "STRATEGY_STATE", "EXEMPT_E3_FLOOR"):
+        elif lever in ("PLACEMENT", "STRATEGY_STATE", "EXEMPT_E3_FLOOR", "EXEMPT_E3B_STRATEGY_FLOOR"):
             v_days = 5
         else:
             v_days = 3
@@ -3052,6 +3303,8 @@ def attach_action_plan_metadata(
             out["expected_effect"] = "3天内恢复有效曝光池（日均曝光回到基线 >=40%），恢复出单流速"
         elif act == "Compensated_Base_Bid_Floor":
             out["expected_effect"] = "下调 TOS 同时保持有效顶展竞价稳定，防止休克断流"
+        elif act == "Compensated_Strategy_Base_Bid_Floor":
+            out["expected_effect"] = "切换仅降低(Down Only)去除 1.5x~2.0x 动态放大同时托底基础竞价，防止有效出价跌穿拍卖底线休克断流"
         elif act == "Probe_Conflict_To_Exact":
             out["expected_effect"] = "3~7天在精准观察池低价独立测试市场接纳度，验证是否具备跨界真实直接转化"
         elif act in ("Harvest_To_Exact", "Converge_Harvest_To_Exact", "Harvest_ASIN", "Unpause_Keyword"):
@@ -3079,6 +3332,8 @@ def attach_action_plan_metadata(
             )
         elif act in ("Harvest_To_Exact", "Converge_Harvest_To_Exact", "Harvest_ASIN", "Unpause_Keyword"):
             out["rollback_rule"] = f"若精准仓14天累计花费>={scaled_thresholds.get('fail_test_spend', 20.0):.0f}美元0单或CPC暴涨>=+40%，回调竞价或暂停"
+        elif act == "Compensated_Strategy_Base_Bid_Floor":
+            out["rollback_rule"] = f"切仅降低并托底后若3天日均曝光跌>=70%则按倒推公式二次探底；若7天花费>={cb_7d:.0f}美元0单或ACOS>={target_acos * 2.0:.0f}%则回调竞价"
         elif lever == "HOLD":
             out["rollback_rule"] = f"观察期内若触发失血熔断(7d>=${cb_7d:.0f} 0单或3d>=${cb_3d:.0f} 0单)或真休克(ΔImp<=-70%)则穿透冷却纠偏"
         else:
@@ -3132,9 +3387,15 @@ def enforce_single_lever_and_change_budget(
     # Lever hierarchy within a campaign: STRATEGY_STATE > PLACEMENT > BUDGET > BID
     lever_order = {"STRATEGY_STATE": 4, "PLACEMENT": 3, "BUDGET": 2, "BID": 1}
     camp_primary_lever: dict[str, str] = {}
+    strategy_down_only_camps: set[str] = set()
     for item in adjustments:
         cn = str(item.get("campaign") or "").strip()
-        lv = classify_action_lever(str(item.get("action_type") or ""))
+        act_p = str(item.get("action_type") or "").strip()
+        lv = classify_action_lever(act_p)
+        if cn and act_p == "Update_Bidding_Strategy":
+            rec_s = str(item.get("recommended_value") or "").lower()
+            if "down only" in rec_s or "仅降低" in rec_s:
+                strategy_down_only_camps.add(cn)
         if not cn or cn in ("ALL_NON_EXACT", "Portfolio/All_Active_SP") or lv not in lever_order:
             continue
         prev_lv = camp_primary_lever.get(cn)
@@ -3177,6 +3438,19 @@ def enforce_single_lever_and_change_budget(
                 continue
             if "[例外 E3" not in rsn:
                 item["reason"] = f"[例外 E3·降TOS托底再平衡] {rsn}"
+            single_lever_kept.append(item)
+            continue
+        if lv == "EXEMPT_E3B_STRATEGY_FLOOR":
+            if camp_primary_lever.get(cn) != "STRATEGY_STATE" or cn not in strategy_down_only_camps:
+                def_item = dict(item)
+                def_item["defer_reason"] = (
+                    f"SINGLE_LEVER_HOLD: 本期 {cn} 未执行切仅降低策略(由 {camp_primary_lever.get(cn)} 主导)，"
+                    "E3b 策略托底随切策略顺延下期"
+                )
+                deferred_queue.append(def_item)
+                continue
+            if "[例外 E3b" not in rsn:
+                item["reason"] = f"[例外 E3b·切仅降低托底再平衡] {rsn}"
             single_lever_kept.append(item)
             continue
         if lv == "EXEMPT_E4_E5_DRIFT":
@@ -3308,6 +3582,15 @@ def enforce_single_lever_and_change_budget(
         for it in candidate_kept
         if classify_action_lever(str(it.get("action_type") or "")) == "STRATEGY_STATE"
     }
+    surviving_strategy_down_only_camps = {
+        str(it.get("campaign") or "").strip()
+        for it in candidate_kept
+        if str(it.get("action_type") or "").strip() == "Update_Bidding_Strategy"
+        and (
+            "down only" in str(it.get("recommended_value") or "").lower()
+            or "仅降低" in str(it.get("recommended_value") or "")
+        )
+    }
 
     final_kept: list[dict] = []
     for it in candidate_kept:
@@ -3322,6 +3605,14 @@ def enforce_single_lever_and_change_budget(
             def_it["defer_reason"] = (
                 f"PAIRED_PLACEMENT_DEFERRED: 本期 {cn} 的展位溢价下调因全局变更预算顺延，"
                 "E3 托底补偿同步顺延下期（严禁未降TOS却单独抬高基础竞价）"
+            )
+            deferred_queue.append(def_it)
+            continue
+        if lv == "EXEMPT_E3B_STRATEGY_FLOOR" and cn not in surviving_strategy_down_only_camps:
+            def_it = dict(it)
+            def_it["defer_reason"] = (
+                f"PAIRED_STRATEGY_DEFERRED: 本期 {cn} 的切仅降低策略因全局变更预算顺延，"
+                "E3b 策略托底补偿同步顺延下期（严禁未切仅降低却单独抬高基础竞价）"
             )
             deferred_queue.append(def_it)
             continue
@@ -4022,6 +4313,7 @@ def build_theme_cluster_efficiency_map(
 
     # 2. Parse optional xydc_kw_info (supports both {"keywords": {kw: {...}}} and flat {kw: {...}})
     query_market_cvr: dict[str, float] = {}
+    query_market_price: dict[str, float] = {}
     kw_info_src: dict[str, Any] = {}
     if isinstance(xydc_kw_info, dict):
         if isinstance(xydc_kw_info.get("keywords"), dict):
@@ -4044,6 +4336,17 @@ def build_theme_cluster_efficiency_map(
             if m_cvr_raw <= 1.0:
                 m_cvr_raw = round(m_cvr_raw * 100.0, 2)
             query_market_cvr[kl] = max(0.5, min(80.0, round(m_cvr_raw, 2)))
+        for pk in ("avg_price", "avgPrice", "median_price", "medianPrice", "market_price", "price"):
+            if info_v.get(pk) is not None and str(info_v.get(pk)).strip() not in ("", "--", "None", "null"):
+                mp_v = _safe_float(info_v.get(pk), -1.0)
+                if mp_v > 0.0:
+                    query_market_price[kl] = round(mp_v, 2)
+                    break
+    for rk_p, rv_p in (rc.get("term_market_price") or {}).items():
+        rk_l = strip_invisible_unicode(rk_p).strip().lower()
+        rv_f = _safe_float(rv_p, -1.0)
+        if rk_l and rv_f > 0.0:
+            query_market_price[rk_l] = round(rv_f, 2)
 
     # 3. Aggregate per-cluster channel metrics + per-query SP stats
     clusters: dict[str, dict[str, Any]] = {}
@@ -4198,6 +4501,7 @@ def build_theme_cluster_efficiency_map(
         "clusters": clusters,
         "query_to_cluster": query_to_cluster,
         "query_market_cvr": query_market_cvr,
+        "query_market_price": query_market_price,
         "query_sp_stats": query_sp_stats,
         "portfolio_sp_cvr": portfolio_sp_cvr,
         "has_active_sp_discovery": has_active_sp_discovery,
@@ -4227,13 +4531,21 @@ def evaluate_harvest_three_layer_gate(
     scaled_thresholds: dict[str, Any] | None = None,
     cfg: dict[str, Any] | None = None,
     source_context: str = "branch_d",
+    base_target_acos: float | None = None,
+    aba_rank: int | None = None,
+    volume_tier: str = "",
+    own_price: float = 0.0,
+    term_market_price: float | None = None,
+    bucket: str = "",
 ) -> dict[str, Any]:
-    """Item #8: Unified 3-Layer Business Verification Gate for SP Exact Harvesting / Unpausing / Blindspots.
+    """Item #8 + v2.3.0 Issue #2b: Unified Multi-Layer Business Verification Gate for SP Exact Harvesting / Unpausing / Blindspots.
 
     - Layer 1 (`L1_CROSS_TYPE_SBV`): Blocks cross-type SB/SBV/SD (14d attribution) -> SP Exact harvesting
       unless THIS query has real SP direct conversion proof (gracefully bypassed if portfolio has 0 SP discovery).
-    - Layer 2 (`L2_THEME_CLUSTER_SP_INEFFICIENT` / `L2_LOW_MARKET_CVR`): Evaluates theme-cluster SP Exact &
-      SP Discovery efficiency vs portfolio SP baseline, plus optional Xiyou/rules `market_cvr` break-even CPC check.
+    - Layer 1.5 (`L15_PORTFOLIO_QUERY_INEFFICIENT`): Evaluates portfolio-wide cross-campaign cumulative spend/clicks/orders/
+      true ACOS & Bayesian CVR_adj anchored to un-inflated `base_target_acos` (prevents single-campaign 1-order flukes).
+    - Layer 2 (`L2_THEME_CLUSTER_SP_INEFFICIENT` / `L2_LOW_MARKET_CVR` / `L2_BROAD_GENERIC_PRICE_MISMATCH`):
+      Evaluates theme-cluster SP efficiency, market CVR, and broad generic head-term / price-band mismatch.
     - Layer 3 (`L3_TOP_ORGANIC_ALREADY_COVERED`): Prevents forcing high-CPC SP Exact on terms already holding
       stable Top-5 organic rank + high organic share (>=65%) that are profitably covered by low-cost discovery/SBV.
 
@@ -4246,10 +4558,13 @@ def evaluate_harvest_three_layer_gate(
     pa = port_attr if isinstance(port_attr, dict) else {}
 
     t_acos = max(1.0, _safe_float(eval_target_acos, 25.0))
+    econ_t_acos = max(1.0, _safe_float(base_target_acos, t_acos)) if base_target_acos is not None else t_acos
     prior_k = _safe_float(st.get("cvr_prior_k"), _safe_float(rc.get("cvr_prior_k"), 20.0))
     fail_clicks = int(_safe_float(st.get("fail_test_clicks"), 25))
+    tcpa_g = max(1.0, _safe_float(st.get("tcpa"), round(max(1.0, _safe_float(avg_price, 25.0)) * econ_t_acos / 100.0, 2)))
     portfolio_sp_cvr = _safe_float(te.get("portfolio_sp_cvr"), _safe_float(st.get("cvr_base_pct"), 8.0))
     has_sp_disc = bool(te.get("has_active_sp_discovery", True))
+    ctx_low = str(source_context or "branch_d").strip().lower()
 
     # Resolve cluster for query
     clusters = te.get("clusters") if isinstance(te.get("clusters"), dict) else {}
@@ -4270,7 +4585,7 @@ def evaluate_harvest_three_layer_gate(
                     break
     cl_data = clusters.get(cluster) if cluster else None
 
-    # Gather SP direct proof for this query (merge query_sp_stats + port_attr)
+    # Gather portfolio-wide SP & cross-campaign query stats (merge query_sp_stats + port_attr + orig)
     q_sp_lu = (te.get("query_sp_stats") or {}).get(ql) or {}
     sp_clk = max(int(_safe_float(q_sp_lu.get("clicks"))), int(_safe_float(pa.get("sp_clicks"))))
     sp_dir_ord = max(int(_safe_float(q_sp_lu.get("direct_orders"))), int(_safe_float(pa.get("sp_direct_orders"))))
@@ -4283,6 +4598,37 @@ def evaluate_harvest_three_layer_gate(
     sp_cvr_adj = calc_smoothed_cvr(sp_dir_ord, sp_clk, max(0.01, portfolio_sp_cvr / 100.0), prior_k) if sp_clk > 0 else 0.0
     sp_acos = round((sp_spend / sp_dir_sales) * 100.0, 1) if (sp_spend > 0.0 and sp_dir_sales > 0.0) else (999.0 if sp_spend > 0.0 else 0.0)
 
+    port_sp_spend = max(sp_spend, 0.0 if orig_is_non_sp else _safe_float(orig_spend))
+    port_sp_clicks = max(sp_clk, 0 if orig_is_non_sp else int(_safe_float(orig_clicks)))
+    port_sp_dir_ord = max(sp_dir_ord, 0 if orig_is_non_sp else int(_safe_float(orig_orders)))
+    port_sp_dir_sales = max(sp_dir_sales, 0.0 if orig_is_non_sp else _safe_float(orig_sales))
+    port_all_spend = max(port_sp_spend, _safe_float(pa.get("total_spend")), _safe_float(orig_spend))
+    port_all_clicks = max(port_sp_clicks, int(_safe_float(pa.get("total_clicks"))), int(_safe_float(orig_clicks)))
+    port_all_orders = max(port_sp_dir_ord, int(_safe_float(pa.get("total_orders"))), int(_safe_float(orig_orders)))
+    port_all_sales = max(port_sp_dir_sales, _safe_float(pa.get("total_sales")), _safe_float(orig_sales))
+    port_sp_acos = (
+        round((port_sp_spend / port_sp_dir_sales) * 100.0, 1)
+        if (port_sp_spend > 0.0 and port_sp_dir_sales > 0.0)
+        else (999.0 if port_sp_spend > 0.0 else 0.0)
+    )
+    port_all_acos = (
+        round((port_all_spend / port_all_sales) * 100.0, 1)
+        if (port_all_spend > 0.0 and port_all_sales > 0.0)
+        else (999.0 if port_all_spend > 0.0 else 0.0)
+    )
+    eff_ord_port = port_sp_dir_ord if (port_sp_clicks > 0 and not orig_is_non_sp) else port_all_orders
+    eff_clk_port = port_all_clicks
+    port_raw_cvr = round((eff_ord_port / eff_clk_port) * 100.0, 2) if eff_clk_port > 0 else 0.0
+    port_cvr_adj = (
+        calc_smoothed_cvr(eff_ord_port, eff_clk_port, max(0.01, portfolio_sp_cvr / 100.0), prior_k)
+        if eff_clk_port > 0
+        else 0.0
+    )
+    camp_cnt = max(
+        int(_safe_float(pa.get("total_campaign_count"))),
+        int(_safe_float(pa.get("sp_campaign_count"))),
+    )
+
     metrics: dict[str, Any] = {
         "cluster": cluster,
         "portfolio_sp_cvr": portfolio_sp_cvr,
@@ -4290,6 +4636,15 @@ def evaluate_harvest_three_layer_gate(
         "sp_direct_orders": sp_dir_ord,
         "sp_cvr_adj": sp_cvr_adj,
         "sp_acos": sp_acos,
+        "port_all_spend": round(port_all_spend, 2),
+        "port_all_clicks": port_all_clicks,
+        "port_all_orders": port_all_orders,
+        "port_sp_acos": port_sp_acos,
+        "port_all_acos": port_all_acos,
+        "port_raw_cvr": port_raw_cvr,
+        "port_cvr_adj": port_cvr_adj,
+        "campaign_count": camp_cnt,
+        "econ_target_acos": econ_t_acos,
         "org_rank": org_rank,
         "organic_share_pct": organic_share_pct,
     }
@@ -4300,7 +4655,7 @@ def evaluate_harvest_three_layer_gate(
         has_sp_proof = (
             sp_dir_ord >= 1
             and sp_cvr_adj >= min_sp_cvr
-            and (sp_spend <= 0.0 or sp_acos <= t_acos * 1.15)
+            and (sp_spend <= 0.0 or sp_acos <= econ_t_acos * 1.15)
         )
         if not has_sp_proof:
             sp_desc = (
@@ -4314,6 +4669,55 @@ def evaluate_harvest_three_layer_gate(
                 "reason": (
                     f"[L1跨广告类型门禁拦截] 源仓为SB/SBV/SD(14天归因)，不可直接当作SP精准(7天归因)转化效率搬运；"
                     f"{sp_desc}，建议继续由SBV承接观察、待SP侧验证直接转化后再开精准仓"
+                ),
+                "cluster": cluster,
+                "metrics": metrics,
+            }
+
+    # ---- Layer 1.5 (v2.3.0 Issue #2b): Portfolio-Wide Cross-Campaign Cumulative Efficiency Gate ----
+    # Runs for BOTH SP and non-SP callers (anchored to un-inflated base_target_acos, immune to PEAK_DAY ×1.2!)
+    if not (ctx_low == "blindspot" and port_all_clicks == 0 and port_all_spend <= 0.0):
+        sp_acos_mult = _safe_float(rc.get("orphan_portfolio_sp_acos_mult"), 1.25)
+        all_acos_mult = _safe_float(rc.get("orphan_portfolio_all_acos_mult"), 1.35)
+        min_sp_bleed_usd = max(15.0, round(1.5 * tcpa_g, 2))
+        min_all_bleed_usd = max(20.0, round(2.0 * tcpa_g, 2))
+
+        port_acos_bleed = bool(
+            (port_sp_spend >= min_sp_bleed_usd and (port_sp_dir_ord == 0 or port_sp_acos > econ_t_acos * sp_acos_mult))
+            or (port_all_spend >= min_all_bleed_usd and (port_all_orders == 0 or port_all_acos > econ_t_acos * all_acos_mult))
+        )
+        fluke_low_cvr = bool(
+            eff_clk_port >= max(25, fail_clicks)
+            and eff_ord_port <= 1
+            and (
+                port_cvr_adj < max(3.5, round(portfolio_sp_cvr * 0.50, 2))
+                or port_raw_cvr < min(2.5, round(portfolio_sp_cvr * 0.35, 2))
+            )
+        )
+        multi_camp_dispersion_bleed = bool(
+            camp_cnt >= 3
+            and port_all_spend >= min_all_bleed_usd
+            and eff_ord_port <= 1
+            and (port_all_acos > econ_t_acos * 1.15 or port_raw_cvr < 2.0)
+        )
+        if port_acos_bleed or fluke_low_cvr or multi_camp_dispersion_bleed:
+            camp_tag = f"跨 {camp_cnt} 个活动" if camp_cnt >= 2 else "全组合累计"
+            ac_disp = f"{port_all_acos:.1f}%" if port_all_sales > 0 else "-- (0单)"
+            why_tags: list[str] = []
+            if port_acos_bleed:
+                why_tags.append(f"全盘真实ACOS {ac_disp} 超常规目标线({econ_t_acos:.1f}%×{sp_acos_mult:.2f}/{all_acos_mult:.2f})")
+            if fluke_low_cvr:
+                why_tags.append(f"高点击单量偶然({eff_clk_port}点击/{eff_ord_port}单, 裸CVR {port_raw_cvr:.2f}%, 贝叶斯CVR_adj {port_cvr_adj:.2f}%)")
+            if multi_camp_dispersion_bleed:
+                why_tags.append(f"多仓分散失血({camp_cnt}活动仅{eff_ord_port}单)")
+            return {
+                "allowed": False,
+                "blocked_layer": "L15_PORTFOLIO_QUERY_INEFFICIENT",
+                "reason": (
+                    f"[L1.5全组合跨活动累计效率拦截] '{ql}' {camp_tag}累计花费 ${port_all_spend:.2f}、"
+                    f"{eff_clk_port}点击仅 {eff_ord_port} 直接单（全盘ACOS {ac_disp}，裸CVR {port_raw_cvr:.2f}%，"
+                    f"贝叶斯CVR_adj {port_cvr_adj:.2f}% vs 全盘SP基准 {portfolio_sp_cvr:.1f}%）：{'；'.join(why_tags)}，"
+                    "严禁凭单活动1单或大促放宽线误判为孤儿资产复活/收割"
                 ),
                 "cluster": cluster,
                 "metrics": metrics,
@@ -4348,7 +4752,7 @@ def evaluate_harvest_three_layer_gate(
         ex_low_cvr_bleed = (
             ex_clk >= min_ex_clk
             and ex_cvr < cvr_floor_ex
-            and (ex_od == 0 or ex_acos > t_acos * 1.15 or (orig_is_non_sp and ex_acos > t_acos * 1.05))
+            and (ex_od == 0 or ex_acos > econ_t_acos * 1.15 or (orig_is_non_sp and ex_acos > econ_t_acos * 1.05))
         )
         ex_worse_than_disc = (
             ex_clk >= min_ex_clk
@@ -4356,7 +4760,7 @@ def evaluate_harvest_three_layer_gate(
             and di_cpc > 0.0
             and ex_cpc > di_cpc * 1.20
             and ex_cvr <= di_cvr
-            and ex_acos > t_acos
+            and ex_acos > econ_t_acos
         )
         if ex_low_cvr_bleed or ex_worse_than_disc:
             return {
@@ -4374,8 +4778,8 @@ def evaluate_harvest_three_layer_gate(
         disc_inefficient = (
             di_clk >= 15
             and di_cvr < round(portfolio_sp_cvr * 0.55, 2)
-            and (di_od == 0 or di_acos > t_acos * 1.30)
-            and (orig_is_non_sp or orig_orders == 0)
+            and (di_od == 0 or di_acos > econ_t_acos * 1.30)
+            and (orig_is_non_sp or orig_orders == 0 or (orig_orders <= 1 and di_clk >= max(25, fail_clicks)))
         )
         if disc_inefficient:
             return {
@@ -4396,7 +4800,7 @@ def evaluate_harvest_three_layer_gate(
         market_cvr = cl_data.get("market_cvr")
     if market_cvr is not None and _safe_float(market_cvr) > 0.0:
         mcvr_f = _safe_float(market_cvr)
-        be_cpc_market = round((t_acos / 100.0) * max(1.0, _safe_float(avg_price, 25.0)) * (mcvr_f / 100.0), 2)
+        be_cpc_market = round((econ_t_acos / 100.0) * max(1.0, _safe_float(avg_price, 25.0)) * (mcvr_f / 100.0), 2)
         ref_exact_cpc = expected_exact_cpc if expected_exact_cpc > 0.0 else orig_cpc
         metrics["market_cvr"] = mcvr_f
         metrics["market_be_cpc"] = be_cpc_market
@@ -4406,12 +4810,83 @@ def evaluate_harvest_three_layer_gate(
                 "blocked_layer": "L2_LOW_MARKET_CVR",
                 "reason": (
                     f"[L2市场CVR经济性拦截] 词群 '{cluster or ql}' 市场基准CVR仅 {mcvr_f:.1f}% "
-                    f"(低于全盘SP基准 {portfolio_sp_cvr:.1f}%)，按目标ACOS {t_acos:.1f}% 推算保本CPC仅 ${be_cpc_market:.2f} "
+                    f"(低于全盘SP基准 {portfolio_sp_cvr:.1f}%)，按目标ACOS {econ_t_acos:.1f}% 推算保本CPC仅 ${be_cpc_market:.2f} "
                     f"< 预期SP精准CPC ${ref_exact_cpc:.2f}，不建议单铺SP精准仓"
                 ),
                 "cluster": cluster,
                 "metrics": metrics,
             }
+
+    # L2C (v2.3.0 Issue #2b): Broad Generic Head-Term & Price-Band Mismatch Gate
+    is_brand_q = str(bucket or "").strip().lower() == "brand"
+    if not is_brand_q:
+        eff_own_price = _safe_float(own_price) or _safe_float(avg_price)
+        q_mp_lu = te.get("query_market_price") if isinstance(te.get("query_market_price"), dict) else {}
+        eff_term_price = _safe_float(
+            term_market_price
+            if term_market_price is not None
+            else (q_mp_lu.get(ql) if ql in q_mp_lu else (rc.get("term_market_price") or {}).get(ql)),
+            0.0,
+        )
+        price_ratio_thr = _safe_float(rc.get("orphan_broad_price_mismatch_ratio"), 1.50)
+        if eff_own_price > 0.0 and eff_term_price > 0.0 and eff_own_price >= eff_term_price * price_ratio_thr:
+            metrics["own_price"] = round(eff_own_price, 2)
+            metrics["term_market_price"] = round(eff_term_price, 2)
+            if (
+                eff_clk_port >= 15
+                and (port_cvr_adj < round(portfolio_sp_cvr * 0.65, 2) or port_all_acos > econ_t_acos or eff_ord_port <= 1)
+            ) or (ctx_low in ("audit_neg_case_b", "audit_neg_case_c") and eff_ord_port <= 1):
+                return {
+                    "allowed": False,
+                    "blocked_layer": "L2_BROAD_GENERIC_PRICE_MISMATCH",
+                    "reason": (
+                        f"[L2大泛词/价格带错配拦截] 本品售价 ${eff_own_price:.2f} 显著高于 '{ql}' 市场主流价带 ${eff_term_price:.2f} "
+                        f"({eff_own_price / eff_term_price:.2f}x >= {price_ratio_thr:.2f}x)，且全组合仅 {eff_ord_port}单/{eff_clk_port}点击"
+                        f"(CVR_adj {port_cvr_adj:.2f}% / ACOS {port_all_acos:.1f}%)，属高客单打低价泛词错配，阻断复活/收割"
+                    ),
+                    "cluster": cluster,
+                    "metrics": metrics,
+                }
+
+        q_content_toks = [t for t in _canonicalize_theme_tokens(ql) if len(t) >= 2]
+        v_tier_u = str(volume_tier or "").strip().upper()
+        is_mega_head = (aba_rank is not None and 0 < int(aba_rank) < 5000) or v_tier_u == "MEGA_HEAD"
+        is_core_head = is_mega_head or (aba_rank is not None and 0 < int(aba_rank) < 30000) or v_tier_u == "CORE_HEAD"
+        is_short_generic = 1 <= len(q_content_toks) <= 3
+        if is_core_head or is_short_generic:
+            if (
+                eff_own_price >= 50.0
+                and eff_clk_port >= 20
+                and eff_ord_port <= 1
+                and (
+                    port_raw_cvr < 3.0
+                    or port_cvr_adj < max(4.0, round(portfolio_sp_cvr * 0.55, 2))
+                    or port_all_acos > econ_t_acos * 1.10
+                )
+            ):
+                return {
+                    "allowed": False,
+                    "blocked_layer": "L2_BROAD_GENERIC_PRICE_MISMATCH",
+                    "reason": (
+                        f"[L2高客单打大泛词意图错配拦截] 本品高客单(${eff_own_price:.2f})在泛品类大词 '{ql}' "
+                        f"({v_tier_u or f'ABA#{aba_rank}' if aba_rank else '短泛词'}) 累计 {eff_clk_port}点击仅 {eff_ord_port}单 "
+                        f"(裸CVR {port_raw_cvr:.2f}%, CVR_adj {port_cvr_adj:.2f}%, 全盘ACOS {port_all_acos:.1f}%)，"
+                        "存在明显大泛词意图/价格带错配，阻断仅凭偶然1单复活/收割进精准仓"
+                    ),
+                    "cluster": cluster,
+                    "metrics": metrics,
+                }
+            if is_mega_head and eff_clk_port >= max(25, fail_clicks) and eff_ord_port <= 1 and port_raw_cvr < 2.5:
+                return {
+                    "allowed": False,
+                    "blocked_layer": "L2_BROAD_GENERIC_PRICE_MISMATCH",
+                    "reason": (
+                        f"[L2超级大泛词低转化拦截] 头部大泛词 '{ql}' ({v_tier_u or f'ABA#{aba_rank}'}) 累计 "
+                        f"{eff_clk_port}点击仅 {eff_ord_port}单 (裸CVR {port_raw_cvr:.2f}% < 2.5%)，不适合作为孤儿词复活/硬铺精准仓"
+                    ),
+                    "cluster": cluster,
+                    "metrics": metrics,
+                }
 
     # ---- Layer 3: Top-5 Stable Organic + High Organic Share Guard ----
     top_or_cap = int(_safe_float(rc.get("harvest_top_organic_rank_cap"), 5))
@@ -4430,13 +4905,11 @@ def evaluate_harvest_three_layer_gate(
         pa_sp_acos = round((_safe_float(pa.get("sp_spend")) / _safe_float(pa.get("sp_sales"))) * 100.0, 1) if _safe_float(pa.get("sp_sales")) > 0.0 else 999.0
         pa_sb_acos = round((_safe_float(pa.get("sb_spend")) / _safe_float(pa.get("sb_sales"))) * 100.0, 1) if _safe_float(pa.get("sb_sales")) > 0.0 else 999.0
         covered_profitably = (
-            (orig_orders >= 1 and orig_acos <= t_acos)
-            or (pa_sp_ord >= 1 and pa_sp_acos <= t_acos)
-            or (pa_sb_ord >= 1 and pa_sb_acos <= t_acos)
+            (orig_orders >= 1 and orig_acos <= econ_t_acos)
+            or (pa_sp_ord >= 1 and pa_sp_acos <= econ_t_acos)
+            or (pa_sb_ord >= 1 and pa_sb_acos <= econ_t_acos)
             or (sbv_rank is not None and int(sbv_rank) <= 10)
         )
-        would_inflate_cpc = bool(expected_exact_cpc > 0.0 and orig_cpc > 0.0 and expected_exact_cpc > orig_cpc * 1.15)
-        ctx_low = str(source_context or "branch_d").strip().lower()
 
         if ctx_low in ("branch_c_else_throttle", "branch_c_else_elevate") and orig_orders == 0:
             return {
@@ -5281,3 +5754,1678 @@ def aggregate_manual_op_log_events(events: list[dict]) -> list[dict[str, Any]]:
         reverse=True,
     )
     return summaries
+
+
+# ---------------------------------------------------------------------------
+# v2.3.0 Issue #2a: 7d Real-Placement Bleed, Dedicated ROS/PP & Manual Split Guard
+# ---------------------------------------------------------------------------
+
+_PL_TOS_NAME_RE = re.compile(r"(?:顶部|首屏|\btos\b|top[\s_-]*of[\s_-]*search)", re.IGNORECASE)
+_PL_ROS_NAME_RE = re.compile(r"(?:其余位置|其他位置|搜索其余|其余|\bros\b|rest[\s_-]*of[\s_-]*search)", re.IGNORECASE)
+_PL_PP_NAME_RE = re.compile(r"(?:商品页|详情页|\bpp\b|product[\s_-]*page)", re.IGNORECASE)
+
+
+def evaluate_campaign_placement_context(
+    camp: dict[str, Any],
+    *,
+    camps: list[dict] | None = None,
+    kws: list[dict] | None = None,
+    manual_op_log_agg: list[dict] | None = None,
+    ledger: list[dict] | None = None,
+    eval_target_acos: float = 25.0,
+    scaled_thresholds: dict[str, Any] | None = None,
+    cfg: dict[str, Any] | None = None,
+    ref_date: date | str | None = None,
+) -> dict[str, Any]:
+    """v2.3.0 Issue #2a: Evaluate 7d real-placement bleed & 30d/7d divergence, intentional ROS/PP
+    dedicated campaign positioning, and 14d manual campaign-split / keyword-evacuation signals.
+
+    Prevents exact-campaign placement templates from pushing TOS up into active 7d TOS bleeding
+    or tearing down deliberate ROS/PP-dedicated split campaigns using stale 30d averages.
+    """
+    c = camp or {}
+    rc = cfg if isinstance(cfg, dict) else DEFAULT_RULE_CONFIG
+    st = scaled_thresholds if isinstance(scaled_thresholds, dict) else {}
+    cname = str(c.get("name") or c.get("campaign_name") or "").strip()
+    cname_low = cname.lower()
+
+    target_acos = max(1.0, _safe_float(eval_target_acos, 25.0))
+    bleed_mult = _safe_float(rc.get("placement_7d_bleed_acos_mult"), 1.40)
+    fail_clicks = int(_safe_float(st.get("fail_test_clicks"), 25))
+    tcpa = max(1.0, _safe_float(st.get("tcpa"), 8.0))
+    ref_dt = _coerce_date(ref_date) or date.today()
+
+    rp30 = c.get("real_placements_30d") if isinstance(c.get("real_placements_30d"), dict) else {}
+    rp7 = c.get("real_placements_7d") if isinstance(c.get("real_placements_7d"), dict) else {}
+
+    def _slot_metrics(rp: dict[str, Any], slot_k: str) -> tuple[float, int, int, float, float, float]:
+        s = rp.get(slot_k) if isinstance(rp.get(slot_k), dict) else {}
+        sp = _safe_float(s.get("spend"))
+        clk = int(_safe_float(s.get("clicks")))
+        od = int(_safe_float(s.get("orders")))
+        sl = _safe_float(s.get("sales"))
+        ac = _safe_float(s.get("acos"))
+        if ac <= 0.0 and sp > 0.0:
+            ac = round(sp / sl * 100.0, 1) if sl > 0.0 else 999.0
+        sh = _safe_float(s.get("spend_share"))
+        cvr = _safe_float(s.get("cvr"))
+        if cvr <= 0.0 and clk > 0 and od > 0:
+            cvr = round(od / clk * 100.0, 2)
+        return sp, clk, od, ac, sh, cvr
+
+    min_0ord_clk_7d = max(10, int(round(fail_clicks * 0.40)))
+    min_0ord_sp_7d = max(8.0, round(1.0 * tcpa, 2))
+    min_over_sp_7d = max(10.0, round(1.2 * tcpa, 2))
+
+    def _is_slot_7d_bleeding(slot_k: str) -> tuple[bool, str]:
+        sp7, clk7, od7, ac7, _sh7, _cvr7 = _slot_metrics(rp7, slot_k)
+        if od7 == 0 and (clk7 >= min_0ord_clk_7d or sp7 >= min_0ord_sp_7d):
+            return True, f"近7d {slot_k} 失血0单({clk7}点击/${sp7:.2f})"
+        if od7 >= 1 and sp7 >= min_over_sp_7d and ac7 > target_acos * bleed_mult:
+            return True, f"近7d {slot_k} 超标失血(${sp7:.2f}/{od7}单, ACOS {ac7:.1f}% > {target_acos * bleed_mult:.1f}%)"
+        return False, ""
+
+    tos_7d_bleed, tos_7d_rsn = _is_slot_7d_bleeding("TOS")
+    pp_7d_bleed, pp_7d_rsn = _is_slot_7d_bleeding("PP")
+    ros_7d_bleed, ros_7d_rsn = _is_slot_7d_bleeding("ROS")
+
+    tos30_sp, _tos30_clk, tos30_od, tos30_ac, _tos30_sh, tos30_cvr = _slot_metrics(rp30, "TOS")
+    tos7_sp, tos7_clk, tos7_od, tos7_ac, _tos7_sh, tos7_cvr = _slot_metrics(rp7, "TOS")
+    pp30_sp, _pp30_clk, pp30_od, pp30_ac, pp30_sh, _pp30_cvr = _slot_metrics(rp30, "PP")
+    pp7_sp, _pp7_clk, pp7_od, pp7_ac, pp7_sh, _pp7_cvr = _slot_metrics(rp7, "PP")
+    ros30_sp, _ros30_clk, ros30_od, ros30_ac, ros30_sh, _ros30_cvr = _slot_metrics(rp30, "ROS")
+    ros7_sp, _ros7_clk, ros7_od, ros7_ac, ros7_sh, _ros7_cvr = _slot_metrics(rp7, "ROS")
+
+    tos_30d_stale_diverged = bool(
+        tos30_od >= 2
+        and tos7_clk >= 8
+        and (
+            tos7_od == 0
+            or (tos30_cvr > 0.0 and tos7_cvr < tos30_cvr * 0.40)
+            or tos7_ac > target_acos * bleed_mult
+        )
+    )
+    tos_div_rsn = ""
+    if tos_30d_stale_diverged:
+        t7_ac_s = f"{tos7_ac:.1f}%" if tos7_od > 0 else "0单"
+        tos_div_rsn = (
+            f"30d与7d顶展严重背离(30d {tos30_od}单/ACOS {tos30_ac:.1f}% vs 7d {tos7_clk}点击/{tos7_od}单/{t7_ac_s})，30d老均值失效"
+        )
+
+    real_tos_profitable_7d_safe = bool(
+        tos30_od >= 3
+        and 0.0 < tos30_ac <= target_acos * 1.05
+        and not tos_7d_bleed
+        and not tos_30d_stale_diverged
+    )
+
+    # Dedicated ROS / PP positioning detection
+    tos_pct = _safe_float(c.get("tos"))
+    pp_pct = _safe_float(c.get("pp"))
+    ros_pct = _safe_float(c.get("ros"))
+    has_tos_nm = bool(_PL_TOS_NAME_RE.search(cname))
+    has_ros_nm = bool(_PL_ROS_NAME_RE.search(cname))
+    has_pp_nm = bool(_PL_PP_NAME_RE.search(cname))
+
+    dedicated_reasons: list[str] = []
+    ros_ded_hits: list[str] = []
+    if ros_pct >= 30.0 and tos_pct <= 10.0 and ros_pct >= tos_pct + 30.0 and not ros_7d_bleed:
+        ros_ded_hits.append(f"溢价结构专吃ROS(TOS={int(tos_pct)}%/ROS={int(ros_pct)}%)")
+    if has_ros_nm and not has_tos_nm:
+        ros_ded_hits.append(f"活动名含其余位置专吃标识('{cname}')")
+    if (
+        ros_pct >= 20.0
+        and tos_pct <= 10.0
+        and ((rp7 and ros7_sh >= 50.0) or (not rp7 and ros30_sh >= 50.0))
+        and not ros_7d_bleed
+        and (ros7_od >= 1 or ros30_od >= 2)
+    ):
+        ros_ded_hits.append(f"ROS花费占比主导({ros7_sh if rp7 else ros30_sh:.0f}%)且稳定出单")
+
+    pp_ded_hits: list[str] = []
+    if pp_pct >= 30.0 and tos_pct <= 10.0 and pp_pct >= tos_pct + 30.0 and not pp_7d_bleed:
+        pp_ded_hits.append(f"溢价结构专吃PP(TOS={int(tos_pct)}%/PP={int(pp_pct)}%)")
+    if has_pp_nm and not has_tos_nm and not has_ros_nm:
+        pp_ded_hits.append(f"活动名含商品页专吃标识('{cname}')")
+    if (
+        pp_pct >= 20.0
+        and tos_pct <= 10.0
+        and ((rp7 and pp7_sh >= 50.0) or (not rp7 and pp30_sh >= 50.0))
+        and not pp_7d_bleed
+        and (pp7_od >= 1 or pp30_od >= 2)
+    ):
+        pp_ded_hits.append(f"PP花费占比主导({pp7_sh if rp7 else pp30_sh:.0f}%)且稳定出单")
+
+    if ros_ded_hits and (not pp_ded_hits or ros_pct >= pp_pct):
+        dedicated_slot = "ROS"
+        dedicated_reasons = ros_ded_hits
+    elif pp_ded_hits:
+        dedicated_slot = "PP"
+        dedicated_reasons = pp_ded_hits
+    else:
+        dedicated_slot = "NONE"
+
+    # Manual campaign split / keyword evacuation detection (14d window)
+    split_signals: list[str] = []
+
+    # Signal 1: Paused keywords in this campaign now enabled in a sibling SP campaign (newer <=21d or higher TOS/TOS-named)
+    if kws and cname_low:
+        paused_canons_here: dict[str, str] = {}
+        for k in kws:
+            if not isinstance(k, dict):
+                continue
+            kcn = str(k.get("campaign_name") or k.get("campaign") or "").strip().lower()
+            if kcn != cname_low:
+                continue
+            if str(k.get("state") or "").strip().lower() != "paused":
+                continue
+            kt = strip_invisible_unicode(k.get("keyword_text") or k.get("targeting_text") or "").strip()
+            kc = normalize_close_variant(kt)
+            if kc:
+                paused_canons_here[kc] = kt
+
+        if paused_canons_here:
+            camp_meta_low = {
+                str(co.get("name") or co.get("campaign_name") or "").strip().lower(): co
+                for co in (camps or [])
+                if isinstance(co, dict) and (co.get("name") or co.get("campaign_name"))
+            }
+            migrated_dests: dict[str, list[str]] = defaultdict(list)
+            for k in kws:
+                if not isinstance(k, dict):
+                    continue
+                kcn_raw = str(k.get("campaign_name") or k.get("campaign") or "").strip()
+                kcn = kcn_raw.lower()
+                if not kcn or kcn == cname_low:
+                    continue
+                if str(k.get("state") or "").strip().lower() != "enabled":
+                    continue
+                other_c = camp_meta_low.get(kcn) or {}
+                if other_c and (str(other_c.get("state") or "enabled").lower().strip() != "enabled" or is_non_sp_campaign(other_c, kcn_raw)):
+                    continue
+                kt = strip_invisible_unicode(k.get("keyword_text") or k.get("targeting_text") or "").strip()
+                kc = normalize_close_variant(kt)
+                if kc and kc in paused_canons_here:
+                    other_tos = _safe_float(other_c.get("tos"))
+                    other_age, _ = estimate_campaign_age_days(other_c, ref_date=ref_dt) if other_c else (None, "")
+                    is_newer_or_tos_dest = bool(
+                        (other_age is not None and other_age <= 21)
+                        or other_tos >= tos_pct + 15.0
+                        or _PL_TOS_NAME_RE.search(kcn_raw)
+                    )
+                    if is_newer_or_tos_dest:
+                        migrated_dests[kcn_raw].append(kt)
+            if migrated_dests:
+                top_dest, moved_terms = sorted(migrated_dests.items(), key=lambda kv: -len(kv[1]))[0]
+                split_signals.append(
+                    f"检测到近期人工拆仓搬词：原活动已暂停词({', '.join(moved_terms[:3])})已在关联精准仓 '{top_dest}' 启用承接"
+                )
+
+    # Signal 2 & 3: Recent <=14d manual op-log / ledger placement edits or keyword pauses on this campaign
+    lookback_14d = 14
+    all_change_rows: list[dict[str, Any]] = []
+    for src_rows in (manual_op_log_agg or [], ledger or []):
+        for row in src_rows:
+            if isinstance(row, dict):
+                all_change_rows.append(row)
+
+    manual_pl_notes: list[str] = []
+    manual_kw_pause_cnt = 0
+    seen_pl_sig: set[tuple[str, str]] = set()
+    seen_kw_pause: set[str] = set()
+    for ch in all_change_rows:
+        ch_camp = str(ch.get("campaign") or "").strip().lower()
+        if ch_camp != cname_low:
+            continue
+        if "DAYPARTING_SNAPSHOT_DRIFT_ARCHIVED" in str(ch.get("effect_verdict") or ""):
+            continue
+        ch_dt = _coerce_date(
+            ch.get("latest_changed_date")
+            or ch.get("changed_date")
+            or ch.get("change_date")
+            or ch.get("latest_changed_at")
+            or ch.get("changed_at")
+            or ch.get("adjusted_at")
+        )
+        if ch_dt is None:
+            continue
+        age_d = (ref_dt - ch_dt).days
+        if not (0 <= age_d <= lookback_14d):
+            continue
+        fld = str(ch.get("field") or "").strip().lower()
+        ov_raw = ch.get("first_old_val") if ch.get("first_old_val") is not None else ch.get("old_val")
+        nv_raw = ch.get("latest_new_val") if ch.get("latest_new_val") is not None else ch.get("new_val")
+        if fld in ("tos", "pp", "ros"):
+            ov_n = _safe_float(ov_raw, -1.0)
+            nv_n = _safe_float(nv_raw, -1.0)
+            sig_pl = (fld, ch_dt.isoformat())
+            if sig_pl not in seen_pl_sig and nv_n >= 0.0:
+                if fld == "tos" and nv_n <= 10.0 and (ov_n < 0.0 or nv_n < ov_n):
+                    seen_pl_sig.add(sig_pl)
+                    manual_pl_notes.append(f"{ch_dt.isoformat()}人工下调TOS至{int(round(nv_n))}%")
+                elif fld in ("ros", "pp") and nv_n >= 25.0 and (ov_n < 0.0 or nv_n > ov_n):
+                    seen_pl_sig.add(sig_pl)
+                    manual_pl_notes.append(f"{ch_dt.isoformat()}人工上调{fld.upper()}至{int(round(nv_n))}%")
+        elif fld == "state":
+            et = str(ch.get("entity_type") or "").strip().lower()
+            nv_s = str(nv_raw or "").strip().lower()
+            if et.startswith("keyword") and nv_s in ("paused", "暂停", "archived"):
+                ent_nm = str(ch.get("entity_text") or ch.get("entity_name") or "").strip().lower()
+                if ent_nm and ent_nm not in seen_kw_pause:
+                    seen_kw_pause.add(ent_nm)
+                    manual_kw_pause_cnt += 1
+
+    if manual_pl_notes:
+        split_signals.append(f"近14d人工展位分工操作({'; '.join(manual_pl_notes[:2])})")
+    if manual_kw_pause_cnt >= 1:
+        split_signals.append(f"近14d人工暂停该活动 {manual_kw_pause_cnt} 个投放词(历史30d展位均值已过时)")
+
+    is_manual_split = bool(split_signals)
+
+    block_tos_reasons: list[str] = []
+    if tos_7d_bleed and tos_7d_rsn:
+        block_tos_reasons.append(tos_7d_rsn)
+    if tos_30d_stale_diverged and tos_div_rsn:
+        block_tos_reasons.append(tos_div_rsn)
+    if dedicated_slot in ("ROS", "PP"):
+        block_tos_reasons.append(f"专吃{dedicated_slot}定位({'；'.join(dedicated_reasons[:2])})")
+    if is_manual_split:
+        block_tos_reasons.extend(split_signals[:2])
+
+    block_tos_raise = bool(block_tos_reasons)
+    preserve_ros = bool(
+        (dedicated_slot == "ROS" and not ros_7d_bleed)
+        or (ros30_od >= 2 and 0.0 < ros30_ac <= target_acos * 1.15 and not ros_7d_bleed)
+        or (ros7_od >= 2 and 0.0 < ros7_ac <= target_acos * 1.15 and not ros_7d_bleed)
+    )
+    preserve_pp = bool(
+        (dedicated_slot == "PP" and not pp_7d_bleed)
+        or (pp30_od >= 2 and 0.0 < pp30_ac <= target_acos * 1.15 and not pp_7d_bleed)
+        or (pp7_od >= 2 and 0.0 < pp7_ac <= target_acos * 1.15 and not pp_7d_bleed)
+    )
+
+    return {
+        "tos_7d_bleeding": tos_7d_bleed,
+        "tos_7d_bleed_reason": tos_7d_rsn,
+        "tos_30d_stale_diverged": tos_30d_stale_diverged,
+        "tos_30d_stale_reason": tos_div_rsn,
+        "pp_7d_bleeding": pp_7d_bleed,
+        "pp_7d_bleed_reason": pp_7d_rsn,
+        "ros_7d_bleeding": ros_7d_bleed,
+        "ros_7d_bleed_reason": ros_7d_rsn,
+        "real_tos_profitable_7d_safe": real_tos_profitable_7d_safe,
+        "dedicated_slot": dedicated_slot,
+        "dedicated_slot_reasons": dedicated_reasons,
+        "is_manual_split": is_manual_split,
+        "split_signals": split_signals,
+        "block_tos_raise": block_tos_raise,
+        "block_tos_raise_reasons": block_tos_reasons,
+        "preserve_ros": preserve_ros,
+        "preserve_pp": preserve_pp,
+    }
+
+
+# ---------------------------------------------------------------------------
+# v2.3.0 Issue #3 + #4: Bidding Strategy Switch (Up&Down -> Down Only) Floor Guard & E3b
+# ---------------------------------------------------------------------------
+
+def _floor_cents_pol(val: float) -> float:
+    return round(math.floor(float(val) * 100.0 + 1e-9) / 100.0, 2)
+
+
+def _ceil_cents_pol(val: float) -> float:
+    return round(math.ceil(float(val) * 100.0 - 1e-9) / 100.0, 2)
+
+
+def _build_bid_step_up_path(cur_bid: float, target_bid: float, step_up_mult: float) -> str:
+    if cur_bid <= 0.0 or target_bid <= cur_bid + 0.005:
+        return ""
+    pts = [f"${cur_bid:.2f}"]
+    v = round(cur_bid, 2)
+    guard = 0
+    while v < target_bid - 0.005 and guard < 8:
+        guard += 1
+        nxt = _floor_cents_pol(v * step_up_mult)
+        if nxt <= v:
+            nxt = round(v + 0.02, 2)
+        nxt = min(round(target_bid, 2), nxt)
+        pts.append(f"${nxt:.2f}")
+        v = nxt
+    pts.append("切仅降低")
+    return " → ".join(pts)
+
+
+def evaluate_strategy_down_only_floor(
+    camp: dict[str, Any],
+    active_entities: list[dict[str, Any]],
+    *,
+    is_fragile: bool = False,
+    freeze_expansion: bool = False,
+    cfg: dict[str, Any] | None = None,
+    scaled_thresholds: dict[str, Any] | None = None,
+    blocked_terms: set[str] | None = None,
+) -> dict[str, Any]:
+    """v2.3.0 Issue #3 + #4: Symmetric auction-floor audit before switching `Up & Down` -> `Down Only`.
+
+    Strictly prioritizes individual active keywords/targets with own bids (`is_inherited == False`);
+    ONLY falls back to `CampaignDefaultBid` when the campaign has zero own-bid active entities.
+
+    Returns 3 regimes:
+    - `A_SAFE_DIRECT_SWITCH`: All active carriers cover safe clearing line (`>= safe_cpc_ratio * ref_cpc`)
+      under `Down Only` (or campaign has 0 orders in 30d & 7d -> pure stop-loss).
+    - `B_ONE_STEP_E3B_FLOOR`: Moderate gap recoverable in 1 step (`<= +20%` / `+15%` fragile) -> allow switch
+      THIS cycle paired with statutory exception E3b (`Compensated_Strategy_Base_Bid_Floor`).
+    - `C_EXTREME_LOW_BASE_BLOCK`: Extreme low-base leverage structure (a full single upward step still leaves
+      effective Down-Only ceiling `< step1_min_cpc_ratio * ref_cpc`) -> block switch this cycle, emit Step-1
+      `Raise_Bid` items with multi-step `planned_path`, and defer switch to `next_cycle_queue.tsv`.
+    """
+    c = camp or {}
+    rc = cfg if isinstance(cfg, dict) else DEFAULT_RULE_CONFIG
+    st = scaled_thresholds if isinstance(scaled_thresholds, dict) else {}
+    cname = str(c.get("name") or c.get("campaign_name") or "").strip()
+
+    safe_cpc_ratio = _safe_float(rc.get("strategy_down_only_safe_cpc_ratio"), 0.85)
+    step1_min_ratio = _safe_float(rc.get("strategy_down_only_step1_min_cpc_ratio"), 0.80)
+    step_up_mult = 1.15 if is_fragile else 1.20
+    fail_clicks = int(_safe_float(st.get("fail_test_clicks"), 25))
+    kw_floor_def = float(rc.get("bid_floor_kw_fragile" if is_fragile else "bid_floor_kw", 0.30 if is_fragile else 0.25))
+    asin_floor_def = float(rc.get("bid_floor_asin_fragile" if is_fragile else "bid_floor_asin", 0.42 if is_fragile else 0.36))
+
+    c_ord_30 = int(_safe_float(c.get("ord")))
+    c_ord_7 = int(_safe_float(c.get("ord_7d")))
+    c_cpc_ref = _safe_float(c.get("cpc_7d")) if int(_safe_float(c.get("clk_7d"))) >= 5 else _safe_float(c.get("cpc"))
+    if c_cpc_ref <= 0.0:
+        c_cpc_ref = _safe_float(c.get("cpc")) or _safe_float(c.get("cpc_3d"))
+
+    # Zero-order bleeding campaign -> pure stop-loss, safe direct switch
+    if c_ord_30 == 0 and c_ord_7 == 0:
+        return {
+            "regime": "A_SAFE_DIRECT_SWITCH",
+            "allow_switch_now": True,
+            "e3b_floor_items": [],
+            "prep_raise_items": [],
+            "deferred_strategy_note": "",
+            "planned_path": "",
+            "entity_diagnostics": [],
+            "used_default_bid_fallback": False,
+        }
+
+    tos_pct = max(0.0, _safe_float(c.get("tos")))
+    pp_pct = max(0.0, _safe_float(c.get("pp")))
+    ros_pct = max(0.0, _safe_float(c.get("ros")))
+    tos_mult = 1.0 + tos_pct / 100.0
+    pp_mult = 1.0 + pp_pct / 100.0
+    ros_mult = 1.0 + ros_pct / 100.0
+
+    # Spend-weighted placement multiplier from real placement report (7d preferred, fallback 30d)
+    rp_pref = (
+        c.get("real_placements_7d")
+        if isinstance(c.get("real_placements_7d"), dict) and c.get("real_placements_7d")
+        else (c.get("real_placements_30d") if isinstance(c.get("real_placements_30d"), dict) else {})
+    )
+    w_num = 0.0
+    w_den = 0.0
+    tos_sp_sh = -1.0
+    for sk, sm in (("TOS", tos_mult), ("PP", pp_mult), ("ROS", ros_mult)):
+        s_obj = rp_pref.get(sk) if isinstance(rp_pref.get(sk), dict) else {}
+        sp_s = _safe_float(s_obj.get("spend"))
+        if sp_s > 0.0:
+            w_num += sp_s * sm
+            w_den += sp_s
+        if sk == "TOS" and s_obj:
+            tos_sp_sh = _safe_float(s_obj.get("spend_share"), -1.0)
+    w_mult = (w_num / w_den) if w_den > 0.0 else 0.0
+
+    blocked_low = {str(x).strip().lower() for x in (blocked_terms or set()) if x}
+    valid_ents = [
+        e for e in (active_entities or [])
+        if isinstance(e, dict)
+        and _safe_float(e.get("cur_bid")) > 0.0
+        and str(e.get("target_entity") or "").strip().lower() not in blocked_low
+    ]
+    own_bid_ents = [e for e in valid_ents if not bool(e.get("is_inherited"))]
+    has_any_own_bid = len(own_bid_ents) >= 1
+
+    # Select volume-bearing / converting carriers
+    carriers: list[dict[str, Any]] = []
+    for e in valid_ents:
+        o30 = int(_safe_float(e.get("ord_30d")))
+        o7 = int(_safe_float(e.get("ord_7d")))
+        k30 = int(_safe_float(e.get("clk_30d")))
+        k7 = int(_safe_float(e.get("clk_7d")))
+        is_pure_bleed = bool(o30 == 0 and o7 == 0 and k30 >= fail_clicks)
+        if o30 >= 1 or o7 >= 1 or (k7 >= 5 and not is_pure_bleed):
+            carriers.append(e)
+    if not carriers and valid_ents:
+        sorted_by_sp = sorted(
+            valid_ents,
+            key=lambda x: (_safe_float(x.get("spend_7d")), _safe_float(x.get("spend_30d"))),
+            reverse=True,
+        )
+        tot_sp = sum(_safe_float(x.get("spend_30d")) for x in sorted_by_sp)
+        acc_sp = 0.0
+        for e in sorted_by_sp:
+            carriers.append(e)
+            acc_sp += _safe_float(e.get("spend_30d"))
+            if tot_sp > 0.0 and acc_sp >= tot_sp * 0.80:
+                break
+            if len(carriers) >= 8:
+                break
+
+    used_default_bid_fallback = False
+    if not has_any_own_bid:
+        # Campaign has ZERO own-bid active entities (either empty or 100% inherited from ad-group default_bid)
+        if carriers:
+            rep_bid = min(_safe_float(x.get("cur_bid")) for x in carriers)
+            rep_cpc = max(
+                [c_cpc_ref]
+                + [
+                    _safe_float(x.get("cpc_7d")) if int(_safe_float(x.get("clk_7d"))) >= 5 else _safe_float(x.get("cpc_30d"))
+                    for x in carriers
+                ]
+            )
+            carriers = [{
+                "target_entity": "CampaignDefaultBid",
+                "match_type": "bidding",
+                "entity_kind": "campaign_default",
+                "cur_bid": rep_bid,
+                "is_inherited": True,
+                "cpc_7d": rep_cpc,
+                "clk_7d": max(5, int(_safe_float(c.get("clk_7d")))),
+                "cpc_30d": c_cpc_ref or rep_cpc,
+                "clk_30d": max(5, int(_safe_float(c.get("clk")))),
+                "ord_30d": c_ord_30,
+                "ord_7d": c_ord_7,
+                "bid_floor": kw_floor_def,
+            }]
+            used_default_bid_fallback = True
+        else:
+            def_b = _safe_float(c.get("default_bid"))
+            if def_b > 0.0 and c_cpc_ref > 0.0:
+                carriers = [{
+                    "target_entity": "CampaignDefaultBid",
+                    "match_type": "bidding",
+                    "entity_kind": "campaign_default",
+                    "cur_bid": def_b,
+                    "is_inherited": True,
+                    "cpc_7d": c_cpc_ref,
+                    "clk_7d": max(5, int(_safe_float(c.get("clk_7d")))),
+                    "cpc_30d": c_cpc_ref,
+                    "clk_30d": max(5, int(_safe_float(c.get("clk")))),
+                    "ord_30d": c_ord_30,
+                    "ord_7d": c_ord_7,
+                    "bid_floor": kw_floor_def,
+                }]
+                used_default_bid_fallback = True
+
+    entity_diags: list[dict[str, Any]] = []
+    tier_b_ents: list[dict[str, Any]] = []
+    tier_c_ents: list[dict[str, Any]] = []
+
+    for e in carriers:
+        cur_bid = round(_safe_float(e.get("cur_bid")), 2)
+        if cur_bid <= 0.0:
+            continue
+        ent_name = str(e.get("target_entity") or "").strip()
+        ent_mt = str(e.get("match_type") or "exact").strip()
+        ent_kind = str(e.get("entity_kind") or "keyword").strip().lower()
+        is_asin_ent = ent_mt.lower() == "asinsameas" or bool(re.fullmatch(r"b0[0-9a-z]{8}", ent_name.lower()))
+        ent_floor = _safe_float(e.get("bid_floor")) or (asin_floor_def if is_asin_ent else kw_floor_def)
+
+        clk7 = int(_safe_float(e.get("clk_7d")))
+        clk30 = int(_safe_float(e.get("clk_30d")))
+        cpc7 = _safe_float(e.get("cpc_7d"))
+        cpc30 = _safe_float(e.get("cpc_30d"))
+        ref_cpc = cpc7 if (clk7 >= 5 and cpc7 > 0.0) else (cpc30 if (clk30 >= 5 and cpc30 > 0.0) else (c_cpc_ref or cpc7 or cpc30))
+        if ref_cpc <= 0.0:
+            continue
+
+        if is_asin_ent or ent_kind == "product_target":
+            eff_mult = pp_mult
+            old_dyn = 1.5
+        elif 0.0 <= tos_sp_sh < 20.0 and w_mult > 0.0:
+            eff_mult = w_mult
+            old_dyn = 1.5
+        else:
+            eff_mult = max(tos_mult, w_mult) if w_mult > 0.0 else tos_mult
+            old_dyn = 2.0
+
+        down_only_ceil = round(cur_bid * eff_mult, 2)
+        safe_line = round(ref_cpc * safe_cpc_ratio, 2)
+        raw_needed = max(ent_floor, _ceil_cents_pol(safe_line / eff_mult))
+        max_rebal = _floor_cents_pol(cur_bid * old_dyn)
+        cpc_cap = max(ent_floor, round(ref_cpc / eff_mult, 2))
+        needed_floor = round(min(raw_needed, max_rebal, cpc_cap), 2)
+        max_step1 = _floor_cents_pol(cur_bid * step_up_mult)
+        if max_step1 <= cur_bid and cur_bid < needed_floor:
+            max_step1 = round(min(needed_floor, cur_bid + 0.02), 2)
+
+        step1_ceil = round(max_step1 * eff_mult, 2)
+        if down_only_ceil >= safe_line or cur_bid >= needed_floor:
+            tier = "OK"
+        elif needed_floor <= max_step1 or step1_ceil >= round(ref_cpc * step1_min_ratio, 2):
+            tier = "ONE_STEP_FLOOR"
+        else:
+            tier = "EXTREME_LOW_BASE"
+
+        e3b_target = round(min(needed_floor, max_step1), 2) if tier == "ONE_STEP_FLOOR" else needed_floor
+        step1_prep_bid = round(min(needed_floor, max_step1), 2)
+        step_path = _build_bid_step_up_path(cur_bid, needed_floor, step_up_mult) if tier == "EXTREME_LOW_BASE" else ""
+
+        diag = {
+            "target_entity": ent_name,
+            "match_type": ent_mt,
+            "entity_kind": ent_kind,
+            "is_inherited": bool(e.get("is_inherited")),
+            "is_apply_time": bool(e.get("is_apply_time")),
+            "timing_template_name": str(e.get("timing_template_name") or ""),
+            "cur_bid": cur_bid,
+            "ref_cpc": round(ref_cpc, 2),
+            "eff_mult": round(eff_mult, 3),
+            "down_only_ceil": down_only_ceil,
+            "safe_line": safe_line,
+            "needed_floor": needed_floor,
+            "max_step1": max_step1,
+            "step1_ceil": step1_ceil,
+            "e3b_target": e3b_target,
+            "step1_prep_bid": step1_prep_bid,
+            "planned_path": step_path,
+            "ord_30d": int(_safe_float(e.get("ord_30d"))),
+            "ord_7d": int(_safe_float(e.get("ord_7d"))),
+            "tier": tier,
+        }
+        entity_diags.append(diag)
+        if tier == "ONE_STEP_FLOOR":
+            tier_b_ents.append(diag)
+        elif tier == "EXTREME_LOW_BASE":
+            tier_c_ents.append(diag)
+
+    def _timing_suffix(d: dict[str, Any], rec_val: float) -> tuple[str, str]:
+        if not d.get("is_apply_time"):
+            return "", ""
+        tn = d.get("timing_template_name") or "分时策略"
+        return (
+            f" [领星分时基准:${d['cur_bid']:.2f}]",
+            f" 请同步将领星分时基准值(timing_base_value)更新为 ${rec_val:.2f}(模板'{tn}')。",
+        )
+
+    # Regime C: Extreme low-base leverage structure (or freeze_expansion blocking needed E3b floor)
+    if tier_c_ents or (tier_b_ents and freeze_expansion):
+        affected = tier_c_ents + tier_b_ents
+        prep_raise_items: list[dict[str, Any]] = []
+        path_fragments: list[str] = []
+        for d in affected:
+            if d["step1_prep_bid"] > d["cur_bid"]:
+                if d["planned_path"]:
+                    path_fragments.append(f"{d['target_entity']}: {d['planned_path']}")
+                else:
+                    path_fragments.append(f"{d['target_entity']}: ${d['cur_bid']:.2f}→${d['step1_prep_bid']:.2f}→切仅降低")
+            if not freeze_expansion and d["step1_prep_bid"] > d["cur_bid"]:
+                t_cur, t_rec = _timing_suffix(d, d["step1_prep_bid"])
+                inh_note = "（原继承默认竞价，现改设独立基础竞价防误伤同组词）" if (d["is_inherited"] and not used_default_bid_fallback) else ""
+                prep_raise_items.append({
+                    "action_type": "Raise_Bid",
+                    "campaign": cname,
+                    "target_entity": d["target_entity"],
+                    "match_type": d["match_type"],
+                    "current_bid_num": d["cur_bid"],
+                    "current_value": (
+                        f"当前基础竞价 ${d['cur_bid']:.2f}{t_cur} "
+                        f"(成交CPC=${d['ref_cpc']:.2f}, 仅降低天花板=${d['down_only_ceil']:.2f}, 30d={d['ord_30d']}单)"
+                    ),
+                    "recommended_value": f"${d['step1_prep_bid']:.2f}",
+                    "planned_path": d["planned_path"] or f"${d['cur_bid']:.2f} → ${d['step1_prep_bid']:.2f} → 切仅降低",
+                    "reason": (
+                        f"【切仅降低前置垫高基价·第1步】活动属极端低基价靠动态杠杆跑量结构"
+                        f"（当前基价 ${d['cur_bid']:.2f} 仅覆盖成交CPC ${d['ref_cpc']:.2f} 的 "
+                        f"{d['down_only_ceil'] / max(0.01, d['ref_cpc']) * 100:.0f}%，直接切仅降低天花板骤降至 ${d['down_only_ceil']:.2f} 必熄火）；"
+                        f"本期先拦截切策略并按步长上限上调主力词基价至 ${d['step1_prep_bid']:.2f}（目标安全线 ${d['needed_floor']:.2f}），"
+                        f"达安全线后再执行 Dynamic Bids - Down Only。{inh_note}{t_rec}"
+                    ).strip(),
+                })
+
+        sample_desc = "；".join(
+            f"{d['target_entity']}(基价${d['cur_bid']:.2f}/CPC${d['ref_cpc']:.2f}/仅降低天花板${d['down_only_ceil']:.2f}→需${d['needed_floor']:.2f})"
+            for d in affected[:3]
+        )
+        agg_path = " ; ".join(path_fragments[:3])
+        if freeze_expansion and not tier_c_ents:
+            def_note = (
+                f"STRATEGY_SWITCH_LOW_BASE_BLOCK: 本期处于扩量冻结状态无法同步执行 E3b 托底加价，直接切仅降低将致主力词断流"
+                f"({sample_desc})，顺延切策略至下期评估"
+            )
+        elif freeze_expansion:
+            def_note = (
+                f"STRATEGY_SWITCH_LOW_BASE_BLOCK: 极端低基价依赖动态杠杆结构({sample_desc})，"
+                "直切仅降低必断流熄火；当前处于扩量冻结状态暂不自动提价，切策略顺延下期并请先清理低效失血词"
+            )
+        else:
+            def_note = (
+                f"STRATEGY_SWITCH_LOW_BASE_BLOCK: 极端低基价依赖动态杠杆结构({sample_desc})，"
+                f"单步+{int(round((step_up_mult - 1.0) * 100))}%仍低于安全拍卖线，本期拦截直切并先分步垫高主力词基价，达安全线后再切仅降低"
+            )
+
+        return {
+            "regime": "C_EXTREME_LOW_BASE_BLOCK",
+            "allow_switch_now": False,
+            "e3b_floor_items": [],
+            "prep_raise_items": prep_raise_items,
+            "deferred_strategy_note": def_note,
+            "planned_path": agg_path,
+            "entity_diagnostics": entity_diags,
+            "used_default_bid_fallback": used_default_bid_fallback,
+        }
+
+    # Regime B: Moderate gap recoverable in 1 step -> Allow switch + E3b floor
+    if tier_b_ents:
+        e3b_items: list[dict[str, Any]] = []
+        for d in tier_b_ents:
+            if d["e3b_target"] <= d["cur_bid"]:
+                continue
+            t_cur, t_rec = _timing_suffix(d, d["e3b_target"])
+            new_ceil = round(d["e3b_target"] * d["eff_mult"], 2)
+            inh_note = "（原继承默认竞价，现改设独立基础竞价防误伤同组词）" if (d["is_inherited"] and not used_default_bid_fallback) else ""
+            e3b_items.append({
+                "action_type": "Compensated_Strategy_Base_Bid_Floor",
+                "campaign": cname,
+                "target_entity": d["target_entity"],
+                "match_type": d["match_type"],
+                "current_bid_num": d["cur_bid"],
+                "current_value": (
+                    f"当前基础竞价 ${d['cur_bid']:.2f}{t_cur} "
+                    f"(成交CPC=${d['ref_cpc']:.2f}, 切仅降低后原天花板=${d['down_only_ceil']:.2f})"
+                ),
+                "recommended_value": f"${d['e3b_target']:.2f}",
+                "reason": (
+                    f"[例外 E3b·切仅降低托底再平衡] 活动从“提高和降低”切换为“仅降低”去除动态放大后，"
+                    f"原基价 ${d['cur_bid']:.2f} 有效天花板仅 ${d['down_only_ceil']:.2f} < 安全拍卖线 ${d['safe_line']:.2f}"
+                    f"(成交CPC ${d['ref_cpc']:.2f})；单步托底补偿基础竞价至 ${d['e3b_target']:.2f}"
+                    f"（切后有效天花板 ${new_ceil:.2f}）防止断流休克。{inh_note}{t_rec}"
+                ).strip(),
+            })
+        return {
+            "regime": "B_ONE_STEP_E3B_FLOOR",
+            "allow_switch_now": True,
+            "e3b_floor_items": e3b_items,
+            "prep_raise_items": [],
+            "deferred_strategy_note": "",
+            "planned_path": "",
+            "entity_diagnostics": entity_diags,
+            "used_default_bid_fallback": used_default_bid_fallback,
+        }
+
+    # Regime A: All carriers safe under Down Only -> Direct switch
+    return {
+        "regime": "A_SAFE_DIRECT_SWITCH",
+        "allow_switch_now": True,
+        "e3b_floor_items": [],
+        "prep_raise_items": [],
+        "deferred_strategy_note": "",
+        "planned_path": "",
+        "entity_diagnostics": entity_diags,
+        "used_default_bid_fallback": used_default_bid_fallback,
+    }
+
+
+# ---------------------------------------------------------------------------
+# v2.3.0 Issue #5: Post-Change Keyword Evaluation Window & Fixed 7d Exemption
+# ---------------------------------------------------------------------------
+
+def _extract_event_date(row: dict[str, Any]) -> date | None:
+    for k in ("latest_changed_date", "changed_date", "change_date", "latest_changed_at", "changed_at", "adjusted_at"):
+        dt = _coerce_date(row.get(k))
+        if dt is not None:
+            return dt
+    return None
+
+
+def build_entity_regime_change_index(
+    op_log_events: list[dict] | None,
+    ledger: list[dict] | None = None,
+    ref_date: date | str | None = None,
+    camps: list[dict] | None = None,
+    *,
+    lookback_days: int = 14,
+) -> dict[str, Any]:
+    """v2.3.0 Issue #5: Index major 14d structural changes from op-logs & ledger (entity restarts,
+    material bid edits >=8%/$0.03, campaign placement cuts/raises >=15pp, strategy switches, and
+    ad-group default_bid changes) so keyword evaluation isolates post-change performance."""
+    ref_dt = _coerce_date(ref_date) or date.today()
+    lb = max(3, min(30, int(_safe_float(lookback_days, 14))))
+
+    camp_by_id: dict[str, str] = {}
+    for c in (camps or []):
+        if not isinstance(c, dict):
+            continue
+        cn = str(c.get("name") or c.get("campaign_name") or "").strip()
+        cid = str(c.get("id") or c.get("campaign_id") or "").strip()
+        if cn and cid and cid not in ("0", "None"):
+            camp_by_id[cid] = cn
+
+    entity_events: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
+    entity_fallback: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    adgroup_events: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+    campaign_events: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    seen_sigs: set[tuple[str, str, str, str, str]] = set()
+
+    def _ingest_row(row: dict[str, Any]) -> None:
+        if not isinstance(row, dict):
+            return
+        if "DAYPARTING_SNAPSHOT_DRIFT_ARCHIVED" in str(row.get("effect_verdict") or ""):
+            return
+        ev_dt = _extract_event_date(row)
+        if ev_dt is None:
+            return
+        days_since = (ref_dt - ev_dt).days
+        if not (0 <= days_since <= lb):
+            return
+
+        cn = str(row.get("campaign") or "").strip()
+        if not cn:
+            cid = str(row.get("campaign_id") or "").strip()
+            cn = camp_by_id.get(cid, "")
+        cn_low = cn.lower()
+        if not cn_low:
+            return
+
+        fld = str(row.get("field") or "").strip().lower()
+        et = str(row.get("entity_type") or "").strip().lower()
+        ent_txt = strip_invisible_unicode(
+            row.get("entity_text") or row.get("entity_name") or ""
+        ).strip()
+        mt = str(row.get("match_type") or "").strip().lower()
+        if not mt and "[" in ent_txt and ent_txt.endswith("]"):
+            m_mt = re.search(r"^(.*?)\s*\[([^\]]+)\]\s*$", ent_txt)
+            if m_mt:
+                ent_txt = m_mt.group(1).strip()
+                mt = m_mt.group(2).strip().lower()
+        ent_low = ent_txt.lower()
+
+        ov_raw = row.get("first_old_val") if row.get("first_old_val") is not None else row.get("old_val")
+        nv_raw = row.get("latest_new_val") if row.get("latest_new_val") is not None else row.get("new_val")
+
+        change_type = ""
+        is_restart = False
+        is_cost_red = False
+        is_bid_up = False
+        desc = ""
+        scope = "campaign"
+
+        if et.startswith(("keyword", "target")) or (fld in ("bid", "state") and ent_low and ent_low != cn_low and not et.startswith(("campaign", "ad_group"))):
+            scope = "entity"
+            if fld == "state":
+                nv_s = str(nv_raw or "").strip().lower()
+                ov_s = str(ov_raw or "").strip().lower()
+                if nv_s in ("enabled", "启用", "active") and ov_s not in ("enabled", "启用", "active"):
+                    change_type = "RESTART"
+                    is_restart = True
+                    desc = f"词重启({ov_s or 'paused'}→enabled, {days_since}d前)"
+            elif fld == "bid":
+                ov_n = _safe_float(ov_raw, -1.0)
+                nv_n = _safe_float(nv_raw, -1.0)
+                if ov_n > 0.0 and nv_n > 0.0:
+                    diff = nv_n - ov_n
+                    pct = abs(diff) / ov_n
+                    if abs(diff) >= 0.03 or pct >= 0.08:
+                        if diff < 0.0:
+                            change_type = "BID_DOWN"
+                            is_cost_red = True
+                            desc = f"降词价(${ov_n:.2f}→${nv_n:.2f}, {days_since}d前)"
+                        else:
+                            change_type = "BID_UP"
+                            is_bid_up = True
+                            desc = f"提词价(${ov_n:.2f}→${nv_n:.2f}, {days_since}d前)"
+        elif et.startswith("ad_group") or fld == "default_bid":
+            scope = "ad_group"
+            if fld in ("default_bid", "bid"):
+                ov_n = _safe_float(ov_raw, -1.0)
+                nv_n = _safe_float(nv_raw, -1.0)
+                if ov_n > 0.0 and nv_n > 0.0 and (abs(nv_n - ov_n) >= 0.03 or abs(nv_n - ov_n) / ov_n >= 0.08):
+                    if nv_n < ov_n:
+                        change_type = "DEFAULT_BID_DOWN"
+                        is_cost_red = True
+                        desc = f"降组默认价(${ov_n:.2f}→${nv_n:.2f}, {days_since}d前)"
+                    else:
+                        change_type = "DEFAULT_BID_UP"
+                        is_bid_up = True
+                        desc = f"提组默认价(${ov_n:.2f}→${nv_n:.2f}, {days_since}d前)"
+        else:
+            scope = "campaign"
+            if fld == "state":
+                nv_s = str(nv_raw or "").strip().lower()
+                ov_s = str(ov_raw or "").strip().lower()
+                if nv_s in ("enabled", "启用", "active") and ov_s not in ("enabled", "启用", "active"):
+                    change_type = "CAMPAIGN_RESTART"
+                    is_restart = True
+                    desc = f"活动重启({days_since}d前)"
+            elif fld in ("tos", "pp", "ros"):
+                ov_n = _safe_float(ov_raw, -1.0)
+                nv_n = _safe_float(nv_raw, -1.0)
+                if ov_n >= 0.0 and nv_n >= 0.0 and abs(nv_n - ov_n) >= 15.0:
+                    if nv_n < ov_n:
+                        change_type = "PLACEMENT_CUT"
+                        is_cost_red = True
+                        desc = f"砍{fld.upper()}({int(round(ov_n))}%→{int(round(nv_n))}%, {days_since}d前)"
+                    else:
+                        change_type = "PLACEMENT_UP"
+                        is_bid_up = True
+                        desc = f"提{fld.upper()}({int(round(ov_n))}%→{int(round(nv_n))}%, {days_since}d前)"
+            elif fld in ("bidding_strategy", "strategy"):
+                nv_s = str(nv_raw or "").strip().lower()
+                change_type = "STRATEGY_CHANGE"
+                if "down" in nv_s or "仅降低" in nv_s or "legacy" in nv_s:
+                    is_cost_red = True
+                desc = f"改竞价策略(→{nv_raw}, {days_since}d前)"
+
+        if not change_type:
+            return
+        sig = (scope, cn_low, ent_low if scope != "campaign" else "", change_type, ev_dt.isoformat())
+        if sig in seen_sigs:
+            return
+        seen_sigs.add(sig)
+
+        rec = {
+            "scope": scope,
+            "campaign": cn,
+            "match_type": mt,
+            "entity_text": ent_txt,
+            "field": fld,
+            "change_type": change_type,
+            "changed_date": ev_dt.isoformat(),
+            "days_since": days_since,
+            "is_restart": is_restart,
+            "is_cost_reduction": is_cost_red,
+            "is_bid_up": is_bid_up,
+            "desc": desc,
+        }
+        if scope == "entity" and ent_low:
+            entity_events[(cn_low, mt, ent_low)].append(rec)
+            entity_fallback[(cn_low, ent_low)].append(rec)
+        elif scope == "ad_group":
+            adgroup_events[(cn_low, ent_low)].append(rec)
+            adgroup_events[(cn_low, "")].append(rec)
+        else:
+            campaign_events[cn_low].append(rec)
+
+    for r in (op_log_events or []):
+        _ingest_row(r)
+    for r in (ledger or []):
+        _ingest_row(r)
+
+    return {
+        "ref_date": ref_dt.isoformat(),
+        "lookback_days": lb,
+        "entity_events": dict(entity_events),
+        "entity_fallback": dict(entity_fallback),
+        "adgroup_events": dict(adgroup_events),
+        "campaign_events": dict(campaign_events),
+    }
+
+
+def lookup_entity_regime_change(
+    index: dict[str, Any] | None,
+    campaign: str,
+    match_type: str = "",
+    entity_text: str = "",
+    *,
+    is_inherited: bool = False,
+    ad_group_name: str = "",
+) -> dict[str, Any]:
+    """Resolve combined recent (<=14d) regime-change summary for one keyword/target entity."""
+    empty = {
+        "has_recent_change": False,
+        "days_since_change": None,
+        "is_recent_restart": False,
+        "has_cost_reduction_change": False,
+        "has_bid_up_change": False,
+        "change_types": [],
+        "change_summary": "",
+        "events": [],
+    }
+    if not isinstance(index, dict) or not campaign:
+        return empty
+    cn_l = str(campaign).strip().lower()
+    mt_l = str(match_type or "").strip().lower()
+    ent_l = strip_invisible_unicode(entity_text).strip().lower()
+    ag_l = str(ad_group_name or "").strip().lower()
+
+    evs: list[dict[str, Any]] = []
+    ent_map = index.get("entity_events") or {}
+    ent_fb = index.get("entity_fallback") or {}
+    if ent_l:
+        hit = ent_map.get((cn_l, mt_l, ent_l)) if mt_l else None
+        if hit:
+            evs.extend(hit)
+        elif (cn_l, ent_l) in ent_fb:
+            evs.extend(ent_fb[(cn_l, ent_l)])
+    if is_inherited:
+        ag_map = index.get("adgroup_events") or {}
+        if ag_l and (cn_l, ag_l) in ag_map:
+            evs.extend(ag_map[(cn_l, ag_l)])
+        elif (cn_l, "") in ag_map:
+            evs.extend(ag_map[(cn_l, "")])
+    camp_map = index.get("campaign_events") or {}
+    if cn_l in camp_map:
+        evs.extend(camp_map[cn_l])
+
+    if not evs:
+        return empty
+    evs_sorted = sorted(evs, key=lambda x: (int(x.get("days_since", 99)), x.get("change_type", "")))
+    days_min = min(int(e["days_since"]) for e in evs_sorted)
+    is_rst = any(bool(e.get("is_restart")) for e in evs_sorted)
+    has_cut = any(bool(e.get("is_cost_reduction")) for e in evs_sorted)
+    has_up = any(bool(e.get("is_bid_up")) for e in evs_sorted)
+    ctypes = list(dict.fromkeys(str(e.get("change_type") or "") for e in evs_sorted if e.get("change_type")))
+    descs = list(dict.fromkeys(str(e.get("desc") or "") for e in evs_sorted if e.get("desc")))
+    return {
+        "has_recent_change": True,
+        "days_since_change": days_min,
+        "is_recent_restart": is_rst,
+        "has_cost_reduction_change": has_cut,
+        "has_bid_up_change": has_up,
+        "change_types": ctypes,
+        "change_summary": "；".join(descs[:3]),
+        "events": evs_sorted,
+    }
+
+
+def is_3d_bleeding(
+    spend_3d: float,
+    orders_3d: int,
+    sales_3d: float,
+    *,
+    cb_bleed_3d: float,
+    eval_target_acos: float,
+    direct_orders_3d: int | None = None,
+    direct_sales_3d: float | None = None,
+    recalc_by_direct: bool = False,
+    cfg: dict[str, Any] | None = None,
+) -> tuple[bool, float, int]:
+    """v2.3.0 Issue #5: Distinguish profitable 3d volume scaling (e.g. $31.26 / 4 ord / 17.4% ACOS)
+    from genuine 3d bleeding (0 orders OR over-ACOS > target * kw_3d_bleed_over_acos_mult).
+
+    Returns `(is_bleeding, acos_3d_eff, eff_ord_3d)`.
+    """
+    rc = cfg if isinstance(cfg, dict) else DEFAULT_RULE_CONFIG
+    sp3 = max(0.0, _safe_float(spend_3d))
+    if recalc_by_direct and direct_orders_3d is not None:
+        eff_ord = int(_safe_float(direct_orders_3d))
+        eff_sales = max(0.0, _safe_float(direct_sales_3d))
+    else:
+        eff_ord = int(_safe_float(orders_3d))
+        eff_sales = max(0.0, _safe_float(sales_3d))
+    ac3 = round((sp3 / eff_sales) * 100.0, 1) if (sp3 > 0.0 and eff_sales > 0.0) else (999.0 if sp3 > 0.0 else 0.0)
+    over_mult = _safe_float(rc.get("kw_3d_bleed_over_acos_mult"), 1.35)
+    t_ac = max(1.0, _safe_float(eval_target_acos, 25.0))
+    cb3 = max(1.0, _safe_float(cb_bleed_3d, 12.0))
+    bleeding = bool(sp3 >= cb3 and (eff_ord == 0 or ac3 > t_ac * over_mult))
+    return bleeding, ac3, eff_ord
+
+
+def select_keyword_eval_window(
+    *,
+    sp_30d: float,
+    sl_30d: float,
+    ord_30d: int,
+    clk_30d: int,
+    cpc_30d: float,
+    sp_14d: float = 0.0,
+    sl_14d: float = 0.0,
+    ord_14d: int = 0,
+    clk_14d: int = 0,
+    cpc_14d: float = 0.0,
+    sp_7d: float = 0.0,
+    sl_7d: float = 0.0,
+    ord_7d: int = 0,
+    clk_7d: int = 0,
+    cpc_7d: float = 0.0,
+    sp_3d: float = 0.0,
+    sl_3d: float = 0.0,
+    ord_3d: int = 0,
+    clk_3d: int = 0,
+    cpc_3d: float = 0.0,
+    eval_target_acos: float = 25.0,
+    scaled_thresholds: dict[str, Any] | None = None,
+    regime_change: dict[str, Any] | None = None,
+    cfg: dict[str, Any] | None = None,
+    has_14d_data: bool = True,
+) -> dict[str, Any]:
+    """v2.3.0 Issue #5: Select post-change / recent evaluation window for keyword over-ACOS diagnosis.
+
+    1. Strips pre-change 30d legacy debt when a material restart/cut occurred in the last 14d
+       (<=3d -> 3d, 4~7d -> 7d, 8~14d -> 14d).
+    2. Catches 30d-masked recent deterioration (14d/7d hard over-ACOS OR sustained drift >= +delta_pp
+       above prior_16d while both 14d & 7d exceed target * kw_deterioration_acos_mult).
+    """
+    rc = cfg if isinstance(cfg, dict) else DEFAULT_RULE_CONFIG
+    st = scaled_thresholds if isinstance(scaled_thresholds, dict) else {}
+    reg = regime_change if isinstance(regime_change, dict) else {}
+
+    t_ac = max(1.0, _safe_float(eval_target_acos, 25.0))
+    tcpa = max(1.0, _safe_float(st.get("tcpa"), 8.0))
+    min_act_sp = _safe_float(st.get("min_action_spend"), 5.0)
+    min_over_sp = _safe_float(st.get("min_over_acos_spend_30d"), 8.0)
+    act_bleed_7d = _safe_float(st.get("active_bleed_spend_7d"), 3.0)
+    cb_bleed_7d = _safe_float(st.get("cb_bleed_spend_7d"), 12.0)
+    cb_bleed_3d = _safe_float(st.get("cb_bleed_spend_3d"), 12.0)
+    min_attr_hold = int(_safe_float(st.get("min_attribution_hold_days"), _safe_float(rc.get("min_attribution_hold_days"), 2)))
+
+    recent_prio = bool(rc.get("kw_eval_recent_window_priority", True))
+    det_mult = _safe_float(rc.get("kw_deterioration_acos_mult"), 1.08)
+    det_delta_pp = _safe_float(rc.get("kw_deterioration_min_delta_pp"), 3.0)
+
+    def _ac(sp: float, sl: float) -> float:
+        if sp <= 0.0:
+            return 0.0
+        return round((sp / sl) * 100.0, 1) if sl > 0.0 else 999.0
+
+    def _cpc(sp: float, ck: int, raw: float) -> float:
+        if ck > 0 and sp > 0.0:
+            return round(sp / ck, 2)
+        return round(_safe_float(raw), 2)
+
+    ac_30 = _ac(sp_30d, sl_30d)
+    ac_14 = _ac(sp_14d, sl_14d)
+    ac_7 = _ac(sp_7d, sl_7d)
+    ac_3 = _ac(sp_3d, sl_3d)
+    c30 = _cpc(sp_30d, clk_30d, cpc_30d)
+    c14 = _cpc(sp_14d, clk_14d, cpc_14d)
+    c7 = _cpc(sp_7d, clk_7d, cpc_7d)
+    c3 = _cpc(sp_3d, clk_3d, cpc_3d)
+
+    prior16_sp = max(0.0, round(sp_30d - sp_14d, 2)) if has_14d_data else 0.0
+    prior16_sl = max(0.0, round(sl_30d - sl_14d, 2)) if has_14d_data else 0.0
+    prior16_ord = max(0, int(ord_30d) - int(ord_14d)) if has_14d_data else 0
+    prior16_ac = _ac(prior16_sp, prior16_sl)
+
+    bleed_3d, _, _ = is_3d_bleeding(
+        sp_3d, ord_3d, sl_3d, cb_bleed_3d=cb_bleed_3d, eval_target_acos=t_ac, cfg=rc,
+    )
+
+    is_rst = bool(reg.get("is_recent_restart"))
+    has_cut = bool(reg.get("has_cost_reduction_change"))
+    days_ch = reg.get("days_since_change")
+    ch_sum = str(reg.get("change_summary") or "")
+
+    primary_win = "30d"
+    win_reason = "无近14d重大结构改动，默认30d基准"
+    if (is_rst or has_cut) and days_ch is not None:
+        d_int = int(days_ch)
+        if d_int <= 3:
+            primary_win = "3d"
+            win_reason = f"改后{d_int}d切3d主窗剥离旧账({ch_sum})"
+        elif d_int <= 7:
+            primary_win = "7d" if (sp_7d > 0.0 or clk_7d > 0) else "3d"
+            win_reason = f"改后{d_int}d切{primary_win}主窗剥离旧账({ch_sum})"
+        else:
+            primary_win = "14d" if (has_14d_data and (sp_14d > 0.0 or clk_14d > 0)) else "7d"
+            win_reason = f"改后{d_int}d切{primary_win}主窗剥离旧账({ch_sum})"
+
+    win_map = {
+        "3d": (sp_3d, sl_3d, int(ord_3d), int(clk_3d), c3, ac_3),
+        "7d": (sp_7d, sl_7d, int(ord_7d), int(clk_7d), c7, ac_7),
+        "14d": (sp_14d, sl_14d, int(ord_14d), int(clk_14d), c14, ac_14),
+        "30d": (sp_30d, sl_30d, int(ord_30d), int(clk_30d), c30, ac_30),
+    }
+    ev_sp, ev_sl, ev_ord, ev_clk, ev_cpc, ev_ac = win_map[primary_win]
+
+    post_change_healthy = False
+    skip_30d_legacy_cut = False
+    if (is_rst or has_cut) and days_ch is not None:
+        d_int = int(days_ch)
+        if d_int < min_attr_hold and not (sp_3d >= cb_bleed_3d and ord_3d == 0):
+            post_change_healthy = True
+            skip_30d_legacy_cut = True
+        elif not bleed_3d and ev_ord >= 1 and 0.0 < ev_ac <= t_ac * 1.05:
+            if ev_ord >= 2 or (c30 > 0.0 and 0.0 < ev_cpc <= c30 * 0.95) or ev_ac <= t_ac * 0.85:
+                post_change_healthy = True
+                skip_30d_legacy_cut = True
+
+    # Catch 30d-masked recent deterioration (14d / 7d)
+    recent_det = False
+    det_reason = ""
+    force_cut_review = False
+    if recent_prio and not post_change_healthy:
+        recovered_7d = bool(ord_7d >= 2 and 0.0 < ac_7 <= t_ac * 1.05 and not bleed_3d)
+        # Rule 1: 14d hard over-ACOS (without 7d clear recovery)
+        if has_14d_data and sp_14d >= min_over_sp and ord_14d >= 1 and ac_14 > t_ac * 1.15 and not recovered_7d:
+            recent_det = True
+            force_cut_review = True
+            det_reason = f"近14d硬超标(ACOS {ac_14:.1f}% > {t_ac * 1.15:.1f}%, 花费${sp_14d:.1f}/{ord_14d}单)"
+            if primary_win == "30d" and clk_14d >= 8:
+                primary_win = "14d"
+                win_reason = f"高波动近期优先切14d主窗({det_reason})"
+        # Rule 2: 7d hard over-ACOS or 7d 0-order bleed
+        elif (sp_7d >= max(min_act_sp, round(1.2 * tcpa, 2)) and ord_7d >= 1 and ac_7 > t_ac * 1.20) or (sp_7d >= cb_bleed_7d and ord_7d == 0):
+            recent_det = True
+            force_cut_review = True
+            det_reason = (
+                f"近7d 0单失血(${sp_7d:.1f}>=${cb_bleed_7d:.1f})"
+                if ord_7d == 0
+                else f"近7d硬超标(ACOS {ac_7:.1f}% > {t_ac * 1.20:.1f}%, 花费${sp_7d:.1f}/{ord_7d}单)"
+            )
+            if primary_win == "30d" and clk_7d >= 8:
+                primary_win = "7d"
+                win_reason = f"高波动近期优先切7d主窗({det_reason})"
+        # Rule 3: Sustained deterioration drift (30d <= target*1.15 masking 14d & 7d worsening)
+        elif (
+            has_14d_data
+            and sp_14d >= min_over_sp
+            and sp_7d >= act_bleed_7d
+            and ord_14d >= 1
+            and ord_7d >= 1
+            and ac_14 > t_ac * det_mult
+            and ac_7 > t_ac * det_mult
+            and (
+                (prior16_sl > 0.0 and (ac_14 - prior16_ac) >= det_delta_pp)
+                or (ac_14 - ac_30) >= (det_delta_pp * 0.5)
+            )
+        ):
+            recent_det = True
+            force_cut_review = True
+            p16_s = f", 前16d {prior16_ac:.1f}%" if prior16_sl > 0.0 else ""
+            det_reason = (
+                f"持续恶化漂移(30d {ac_30:.1f}%掩盖近14d {ac_14:.1f}%/近7d {ac_7:.1f}% > {t_ac * det_mult:.1f}%{p16_s})"
+            )
+            if primary_win == "30d" and clk_14d >= 8:
+                primary_win = "14d"
+                win_reason = f"近期恶化漂移切14d主窗({det_reason})"
+
+    ev_sp, ev_sl, ev_ord, ev_clk, ev_cpc, ev_ac = win_map[primary_win]
+
+    return {
+        "primary_window": primary_win,
+        "window_reason": win_reason,
+        "eval_spend": round(ev_sp, 2),
+        "eval_sales": round(ev_sl, 2),
+        "eval_orders": ev_ord,
+        "eval_clicks": ev_clk,
+        "eval_cpc": ev_cpc,
+        "eval_acos": ev_ac,
+        "prior_16d_spend": prior16_sp,
+        "prior_16d_sales": prior16_sl,
+        "prior_16d_orders": prior16_ord,
+        "prior_16d_acos": prior16_ac,
+        "acos_30d": ac_30,
+        "acos_14d": ac_14,
+        "acos_7d": ac_7,
+        "acos_3d": ac_3,
+        "post_change_healthy": post_change_healthy,
+        "recent_deteriorating": recent_det,
+        "deterioration_reason": det_reason,
+        "force_cut_review": force_cut_review,
+        "skip_30d_legacy_cut": skip_30d_legacy_cut,
+        "is_3d_bleed": bleed_3d,
+    }
+
+
+def should_exempt_keyword_from_cut(
+    *,
+    ord_7d: int,
+    acos_7d: float,
+    sp_7d: float,
+    cpc_7d: float,
+    ord_3d: int,
+    acos_3d: float,
+    sp_3d: float,
+    cpc_3d: float = 0.0,
+    ord_14d: int = 0,
+    acos_14d: float = 0.0,
+    sp_14d: float = 0.0,
+    cpc_14d: float = 0.0,
+    cpc_30d: float = 0.0,
+    eval_target_acos: float = 25.0,
+    scaled_thresholds: dict[str, Any] | None = None,
+    regime_change: dict[str, Any] | None = None,
+    cfg: dict[str, Any] | None = None,
+    is_3d_bleed_override: bool | None = None,
+    sales_3d: float = 0.0,
+    direct_orders_3d: int | None = None,
+    direct_sales_3d: float | None = None,
+    recalc_by_direct: bool = False,
+) -> tuple[bool, str, str]:
+    """v2.3.0 Issue #5: Fixed 7d/recent-recovery exemption gate (replaces rigid `ord_7d>=2 and sp_3d<cb_bleed_3d`).
+
+    Fixes both legacy misjudgments:
+    - Misjudgment 1: Protects recently restarted / cost-reduced keywords with 1 healthy order (`E-2` / `E-5`).
+    - Misjudgment 2: Uses `is_3d_bleeding` so profitable 3d high-spend scaling (`E-3`, e.g. $31/4ord/17.4%)
+      NEVER breaks the 7d protection shield.
+
+    Returns `(exempt: bool, rule_code: str, reason: str)`.
+    """
+    rc = cfg if isinstance(cfg, dict) else DEFAULT_RULE_CONFIG
+    st = scaled_thresholds if isinstance(scaled_thresholds, dict) else {}
+    reg = regime_change if isinstance(regime_change, dict) else {}
+
+    t_ac = max(1.0, _safe_float(eval_target_acos, 25.0))
+    cb_3d = max(1.0, _safe_float(st.get("cb_bleed_spend_3d"), 12.0))
+    cb_7d = max(1.0, _safe_float(st.get("cb_bleed_spend_7d"), 12.0))
+    min_attr_hold = int(_safe_float(st.get("min_attribution_hold_days"), _safe_float(rc.get("min_attribution_hold_days"), 2)))
+
+    if is_3d_bleed_override is not None:
+        bleed_3d = bool(is_3d_bleed_override)
+        eff_ord_3d = int(_safe_float(direct_orders_3d if (recalc_by_direct and direct_orders_3d is not None) else ord_3d))
+        ac_3d_eff = _safe_float(acos_3d)
+    elif sales_3d > 0.0 or (recalc_by_direct and direct_orders_3d is not None):
+        bleed_3d, ac_3d_eff, eff_ord_3d = is_3d_bleeding(
+            sp_3d, ord_3d, sales_3d,
+            cb_bleed_3d=cb_3d, eval_target_acos=t_ac,
+            direct_orders_3d=direct_orders_3d, direct_sales_3d=direct_sales_3d,
+            recalc_by_direct=recalc_by_direct, cfg=rc,
+        )
+    else:
+        eff_ord_3d = int(_safe_float(ord_3d))
+        ac_3d_eff = _safe_float(acos_3d)
+        over_m = _safe_float(rc.get("kw_3d_bleed_over_acos_mult"), 1.35)
+        bleed_3d = bool(sp_3d >= cb_3d and (eff_ord_3d == 0 or ac_3d_eff <= 0.0 or ac_3d_eff > t_ac * over_m))
+
+    is_rst = bool(reg.get("is_recent_restart"))
+    has_cut = bool(reg.get("has_cost_reduction_change"))
+    days_ch = reg.get("days_since_change")
+
+    # (E-6) Post-change attribution buffer (only bypassed by extreme 3d 0-order circuit breaker)
+    if (is_rst or has_cut) and days_ch is not None and 0 <= int(days_ch) < min_attr_hold:
+        if not (sp_3d >= cb_3d and eff_ord_3d == 0):
+            return (
+                True,
+                "E6_ATTR_HOLD",
+                f"改后仅第{int(days_ch)}天(<{min_attr_hold}d归因缓冲)且无3d 0单暴冲，豁免30d旧账砍价",
+            )
+
+    if bleed_3d:
+        return False, "", ""
+
+    # (E-1) Standard 7d healthy conversion (>=2 orders, ACOS <= target*1.05)
+    if ord_7d >= 2 and 0.0 < acos_7d <= t_ac * 1.05:
+        return (
+            True,
+            "E1_7D_HEALTHY",
+            f"近7d稳定盈利({ord_7d}单, ACOS {acos_7d:.1f}% <= {t_ac * 1.05:.1f}%)且无3d失血，豁免30d旧账降价",
+        )
+
+    # (E-3) 3d profitable scaling (>=2 orders, ACOS <= target*1.05)
+    if eff_ord_3d >= 2 and 0.0 < ac_3d_eff <= t_ac * 1.05:
+        return (
+            True,
+            "E3_3D_PROFITABLE_SCALING",
+            f"近3d高盈利放量({eff_ord_3d}单, 花费${sp_3d:.2f}, ACOS {ac_3d_eff:.1f}% <= {t_ac * 1.05:.1f}%)，豁免30d旧账降价",
+        )
+
+    # (E-2) Post-change / restart single-order recovery (protects newly restarted / cut terms with 1 healthy order)
+    if is_rst or has_cut:
+        if ord_7d >= 1 and 0.0 < acos_7d <= t_ac * 1.05 and ((cpc_30d > 0.0 and 0.0 < cpc_7d <= cpc_30d * 0.95) or acos_7d <= t_ac * 0.85):
+            return (
+                True,
+                "E2_POST_CHANGE_1ORD_RECOVERY",
+                f"改后/重启近期已见效(7d {ord_7d}单, ACOS {acos_7d:.1f}%, CPC ${cpc_7d:.2f} vs 30d ${cpc_30d:.2f})，豁免30d旧账降价",
+            )
+        if eff_ord_3d >= 1 and 0.0 < ac_3d_eff <= t_ac * 1.05 and ((cpc_30d > 0.0 and 0.0 < cpc_3d <= cpc_30d * 0.95) or ac_3d_eff <= t_ac * 0.85):
+            return (
+                True,
+                "E2_POST_CHANGE_1ORD_RECOVERY",
+                f"改后/重启近3d已见效({eff_ord_3d}单, ACOS {ac_3d_eff:.1f}%, CPC ${cpc_3d:.2f})，豁免30d旧账降价",
+            )
+
+    # (E-4) Post-change 14d healthy (protects terms after placement/bid cut whose 14d is healthy & 7d not bleeding)
+    if has_cut and ord_14d >= 2 and 0.0 < acos_14d <= t_ac * 1.05:
+        ok_7d = (ord_7d == 0 and sp_7d < cb_7d) or (ord_7d >= 1 and 0.0 < acos_7d <= t_ac * 1.15)
+        if ok_7d:
+            return (
+                True,
+                "E4_POST_CHANGE_14D_HEALTHY",
+                f"降价/砍溢价后14d已转健康({ord_14d}单, ACOS {acos_14d:.1f}% <= {t_ac * 1.05:.1f}%)且近7d未失血，豁免30d旧账降价",
+            )
+
+    # (E-5) Generic no-log low-volume recovery (1 strong order + clear CPC drop)
+    if (
+        ord_7d == 1
+        and 0.0 < acos_7d <= t_ac * 0.80
+        and cpc_30d > 0.0
+        and 0.0 < cpc_7d <= cpc_30d * 0.85
+        and sp_7d < cb_7d
+    ):
+        return (
+            True,
+            "E5_LOW_VOL_7D_RECOVERY",
+            f"近7d低量高质回暖(1单, ACOS {acos_7d:.1f}% <= {t_ac * 0.80:.1f}%, CPC ${cpc_7d:.2f}较30d降>15%)，豁免30d旧账降价",
+        )
+
+    return False, "", ""
+
+
+# ---------------------------------------------------------------------------
+# v2.3.1 Data-First Mismatch / Physical-Conflict Term Decision Gate
+# ---------------------------------------------------------------------------
+
+def evaluate_mismatch_term_data_gate(
+    *,
+    compliance_level: str,
+    bucket: str = "",
+    orders: int = 0,
+    direct_orders: int = 0,
+    indirect_orders: int = 0,
+    clicks: int = 0,
+    spend: float = 0.0,
+    sales: float = 0.0,
+    direct_sales: float = 0.0,
+    indirect_sales: float = 0.0,
+    eval_target_acos: float = 25.0,
+    scaled_thresholds: dict[str, Any] | None = None,
+    halo_info: dict[str, Any] | None = None,
+    cfg: dict[str, Any] | None = None,
+    is_active_keyword: bool = False,
+    already_falsified_exact: bool = False,
+    is_non_sp: bool = False,
+) -> dict[str, Any]:
+    """v2.3.1 Data-first gate for all policy/mismatch/physical-conflict search terms & active keywords.
+
+    Core principles:
+      0. LEVEL_0_POLICY (prohibited/restricted terms): ABSOLUTE ZERO EXEMPTION -> immediate P0 negate/pause
+         regardless of orders, clicks, spend, or ACOS.
+      1. Non-Level-0 mismatch (`LEVEL_1_ATTR_CONFLICT`, `LEVEL_1_HARD_DOMAIN`, `competitor_brand`, `is_not*`)
+         MUST check live conversion performance BEFORE emitting destructive `Negative_Exact` / `Pause_Keyword`:
+         - Direct/unsplit converting (`orders >= 1` & not `is_halo_blocked`):
+           * Poor efficiency (`spend >= max($15, 1.5*tcpa)` & `eff_dir_acos > target * 1.8`) -> `NEGATE_POOR_DATA`.
+           * Otherwise NEVER negate!
+             - Under `LEVEL_1_ATTR_CONFLICT` (`exact_probe_first`, not `block_boost`, search term):
+               * Ultra-small 1-order sample (`clicks < conflict_probe_min_clicks` & `eff_dir_ord == 1` & healthy)
+                 -> `WATCH_TAG_ONLY` (`watch_disposition="TAG_WATCH_KEEP_IN_SOURCE"`).
+               * `(clicks >= conflict_probe_min_clicks or eff_dir_ord >= 2)` & `eff_dir_acos <= target * probe_max_mult`
+                 -> `PROBE_EXACT_OR_WATCH` (`watch_disposition="PROBED_TO_EXACT"`).
+               * Else -> `WATCH_TAG_ONLY` (`TAG_WATCH_KEEP_IN_SOURCE`).
+             - All other non-Level-0 direct converters -> `WATCH_TAG_ONLY` (`TAG_WATCH_KEEP_IN_SOURCE`).
+         - Pure-indirect / cross-SKU halo converting (`orders >= 1` & `is_halo_blocked`):
+           * Low sample (`clicks < conflict_fail_clicks` & `spend < conflict_fail_spend`) -> NEVER negate AND NEVER
+             harvest/probe (`WATCH_INDIRECT_CONVERTING`, `watch_disposition="WATCH_INDIRECT_VARIANT_HALO"`).
+           * Sample reached (`clicks >= conflict_fail_clicks` or `spend >= conflict_fail_spend`):
+             - Falsified (`tot_acos > target * ind_watch_mult` or `is_cross_sku_price_mismatch` or `spend >= max($15, 1.8*tcpa)`)
+               -> `NEGATE_FALSIFIED_HALO` (`is_p0=True`, `allow_negate=True`).
+             - Else (profitable same-band sibling variant) -> `WATCH_INDIRECT_CONVERTING`.
+         - Zero orders (`orders == 0`): preserves existing 0-order falsification / probe / hard-domain thresholds.
+    """
+    level = str(compliance_level or "CLEAN").strip().upper()
+    bkt = str(bucket or "").strip()
+    rc = cfg if isinstance(cfg, dict) else DEFAULT_RULE_CONFIG
+    st = scaled_thresholds if isinstance(scaled_thresholds, dict) else {}
+    hi = halo_info if isinstance(halo_info, dict) else {}
+
+    t_acos = max(1.0, _safe_float(eval_target_acos, 25.0))
+    tcpa = max(1.0, _safe_float(st.get("tcpa"), 8.0))
+    c_probe_clicks = max(1, int(_safe_float(st.get("conflict_probe_min_clicks"), _safe_float(rc.get("conflict_probe_min_clicks"), 3))))
+    c_fail_clicks = max(5, int(_safe_float(st.get("conflict_fail_clicks"), _safe_float(rc.get("conflict_fail_clicks"), 12))))
+    c_fail_spend_def = max(
+        _safe_float(rc.get("conflict_fail_spend_floor"), 10.0),
+        round(_safe_float(rc.get("conflict_fail_spend_mult"), 1.2) * tcpa, 2),
+    )
+    c_fail_spend = max(3.0, _safe_float(st.get("conflict_fail_spend"), c_fail_spend_def))
+    good_mult = max(1.0, _safe_float(rc.get("mismatch_good_data_acos_mult"), 1.35))
+    ind_watch_mult = max(1.0, _safe_float(rc.get("mismatch_indirect_watch_acos_mult"), 1.35))
+    probe_max_mult = max(1.0, _safe_float(rc.get("mismatch_direct_probe_max_acos_mult"), 1.50))
+
+    phys_mode = str(rc.get("physical_conflict_mode", "exact_probe_first")).strip().lower()
+    strict_domain = bool(rc.get("strict_domain_conflict_negate", True))
+    is_strict_level = (
+        level == "LEVEL_0_POLICY"
+        or (level == "LEVEL_1_HARD_DOMAIN" and (strict_domain or phys_mode == "strict_negate"))
+        or (level == "LEVEL_1_ATTR_CONFLICT" and phys_mode == "strict_negate")
+    )
+    is_attr_probe_mode = bool(
+        level == "LEVEL_1_ATTR_CONFLICT"
+        and not is_strict_level
+        and bkt != "competitor_brand"
+    )
+
+    od = int(max(0, round(_safe_float(orders, 0))))
+    di = int(max(0, round(_safe_float(direct_orders, 0))))
+    ind = int(max(0, round(_safe_float(indirect_orders, 0))))
+    ck = int(max(0, round(_safe_float(clicks, 0))))
+    sp = max(0.0, _safe_float(spend, 0.0))
+    sl = max(0.0, _safe_float(sales, 0.0))
+    dsl = max(0.0, _safe_float(direct_sales, 0.0))
+    isl = max(0.0, _safe_float(indirect_sales, 0.0))
+
+    has_sp_split = bool(hi.get("has_sp_split")) if ("has_sp_split" in hi) else ((not is_non_sp) and ((di + ind) > 0))
+    is_pure_indirect = bool(hi.get("is_pure_indirect")) if ("is_pure_indirect" in hi) else ((not is_non_sp) and di == 0 and ind > 0)
+    is_halo_blocked = bool(hi.get("block_positive_harvest")) if ("block_positive_harvest" in hi) else is_pure_indirect
+    block_boost = bool(hi.get("block_weight_boost")) if ("block_weight_boost" in hi) else is_pure_indirect
+    is_price_mismatch = bool(hi.get("is_cross_sku_price_mismatch")) if hi else False
+
+    if hi and hi.get("effective_direct_orders") is not None:
+        eff_dir_ord = int(max(0, round(_safe_float(hi.get("effective_direct_orders"), 0))))
+    elif is_pure_indirect:
+        eff_dir_ord = 0
+    elif has_sp_split:
+        eff_dir_ord = di
+    else:
+        eff_dir_ord = od
+
+    if hi and hi.get("effective_direct_sales") is not None:
+        eff_dir_sales = max(0.0, _safe_float(hi.get("effective_direct_sales"), 0.0))
+    elif is_pure_indirect:
+        eff_dir_sales = 0.0
+    elif dsl > 0.0:
+        eff_dir_sales = dsl
+    elif has_sp_split and (di + ind) > 0:
+        eff_dir_sales = max(0.0, round(sl - isl, 2)) if (isl > 0.0 and sl >= isl) else round(sl * di / max(1, di + ind), 2)
+    else:
+        eff_dir_sales = sl
+
+    tot_acos = round((sp / sl) * 100.0, 1) if (sp > 0.0 and sl > 0.0) else (999.0 if sp > 0.0 else 0.0)
+    eff_dir_acos = round((sp / eff_dir_sales) * 100.0, 1) if (sp > 0.0 and eff_dir_sales > 0.0) else (999.0 if sp > 0.0 else 0.0)
+    cvr_pct = round((od / ck) * 100.0, 1) if ck > 0 else 0.0
+
+    is_mismatch = bool(
+        level != "CLEAN"
+        or bkt in ("is_not", "competitor_brand")
+        or bkt.startswith("is_not")
+    )
+    verb_cn = "暂停" if is_active_keyword else "精准否定"
+    bkt_disp = bkt or level or "is_not"
+
+    def _pack(
+        verdict: str,
+        *,
+        is_p0: bool = False,
+        allow_negate: bool = False,
+        allow_probe_exact: bool = False,
+        should_watch: bool = False,
+        watch_disposition: str = "",
+        strategy_tag: str = "",
+        reason: str = "",
+    ) -> dict[str, Any]:
+        return {
+            "verdict": verdict,
+            "is_p0": is_p0,
+            "allow_negate": allow_negate,
+            "allow_probe_exact": allow_probe_exact,
+            "should_watch": should_watch,
+            "watch_disposition": watch_disposition,
+            "strategy_tag": strategy_tag,
+            "reason": reason,
+            "tot_acos": tot_acos,
+            "eff_dir_ord": eff_dir_ord,
+            "eff_dir_sales": eff_dir_sales,
+            "eff_dir_acos": eff_dir_acos,
+            "cvr_pct": cvr_pct,
+            "conflict_probe_min_clicks": c_probe_clicks,
+            "conflict_fail_clicks": c_fail_clicks,
+            "conflict_fail_spend": c_fail_spend,
+        }
+
+    # 0. LEVEL_0_POLICY: Absolute zero exemption regardless of orders/clicks/spend
+    if level == "LEVEL_0_POLICY":
+        return _pack(
+            "NEGATE_P0_POLICY",
+            is_p0=True,
+            allow_negate=True,
+            strategy_tag="POLICY_BLOCKED_P0",
+            reason=(
+                f"[Level 0 合规高压红线·零豁免] 触碰亚马逊/类目违禁敏感词 ({bkt_disp})，"
+                f"累计 {ck} 点击 {od} 订单（花费 ${sp:.2f}），无论是否出单零豁免立即{verb_cn}阻断合规风险。"
+            ),
+        )
+
+    if not is_mismatch:
+        return _pack("NOT_MISMATCH")
+
+    # 1. Converting non-Level-0 mismatch with direct / unsplit orders (NOT halo blocked)
+    if od >= 1 and not is_halo_blocked:
+        poor_direct_spend_floor = max(15.0, round(1.5 * tcpa, 2))
+        is_poor_direct = bool(
+            sp >= poor_direct_spend_floor
+            and (eff_dir_sales <= 0.0 or eff_dir_acos > t_acos * 1.8)
+        )
+        if is_poor_direct:
+            ac_disp = f"{eff_dir_acos:.1f}%" if eff_dir_sales > 0.0 else "--(0直接销额)"
+            return _pack(
+                "NEGATE_POOR_DATA",
+                is_p0=False,
+                allow_negate=True,
+                strategy_tag="HARD_MISFIT",
+                reason=(
+                    f"[错配词高耗低效证伪] 冲突词 ({bkt_disp}) 虽有 {eff_dir_ord} 直接单，"
+                    f"但累计花费已达 ${sp:.2f}（≥${poor_direct_spend_floor:.2f}）且直接 ACOS={ac_disp} > 1.8×目标({t_acos * 1.8:.1f}%)，"
+                    f"转化效率过低已由数据证伪，执行{verb_cn}止血。"
+                ),
+            )
+
+        is_healthy_good = bool((eff_dir_sales > 0.0 and eff_dir_acos <= t_acos * good_mult) or sp < c_fail_spend)
+        is_healthy_probe = bool(eff_dir_sales > 0.0 and eff_dir_acos <= t_acos * probe_max_mult)
+        ac_d_txt = f"{eff_dir_acos:.1f}%" if eff_dir_sales > 0.0 else "--"
+
+        if is_attr_probe_mode and not block_boost and not is_active_keyword:
+            if ck < c_probe_clicks and eff_dir_ord == 1 and is_healthy_good:
+                return _pack(
+                    "WATCH_TAG_ONLY",
+                    should_watch=True,
+                    watch_disposition="TAG_WATCH_KEEP_IN_SOURCE",
+                    strategy_tag="CONFLICT_CONVERTING_WATCH",
+                    reason=(
+                        f"[数据优先·原仓标记观察] 属性冲突词 ({bkt_disp}) 仅 {ck} 点击即出 {eff_dir_ord} 直接单"
+                        f"（花费 ${sp:.2f}，直接ACOS {ac_d_txt}，CVR {cvr_pct:.1f}%），转化数据优异但点击样本尚小（<{c_probe_clicks}点击）；"
+                        f"严禁直接否定，暂不占用精准仓名额，留在原仓标记持续观察。"
+                    ),
+                )
+            if (ck >= c_probe_clicks or eff_dir_ord >= 2) and is_healthy_probe:
+                return _pack(
+                    "PROBE_EXACT_OR_WATCH",
+                    allow_probe_exact=True,
+                    should_watch=True,
+                    watch_disposition="PROBED_TO_EXACT",
+                    strategy_tag="CONFLICT_CONVERTING_PROBE",
+                    reason=(
+                        f"[数据优先·移入精准仓观察] 属性冲突词 ({bkt_disp}) 已有 {eff_dir_ord} 直接单"
+                        f"（{ck}点击，花费 ${sp:.2f}，直接ACOS {ac_d_txt} ≤ {probe_max_mult:.2f}×目标），"
+                        f"转化表现健康且达观察样本，严禁直接否定；移入精准仓小额隔离验证复购与退货（若精准仓受限则留在原仓继续观察）。"
+                    ),
+                )
+            return _pack(
+                "WATCH_TAG_ONLY",
+                should_watch=True,
+                watch_disposition="TAG_WATCH_KEEP_IN_SOURCE",
+                strategy_tag="CONFLICT_CONVERTING_WATCH",
+                reason=(
+                    f"[数据优先·原仓标记观察] 属性冲突词 ({bkt_disp}) 已有 {eff_dir_ord} 直接单"
+                    f"（{ck}点击，花费 ${sp:.2f}，直接ACOS {ac_d_txt}），未达高耗证伪线（1.8×目标且≥${poor_direct_spend_floor:.2f}），"
+                    f"暂不否定，留在原仓持续跟踪数据。"
+                ),
+            )
+
+        return _pack(
+            "WATCH_TAG_ONLY",
+            should_watch=True,
+            watch_disposition="TAG_WATCH_KEEP_IN_SOURCE",
+            strategy_tag="CONFLICT_CONVERTING_WATCH",
+            reason=(
+                f"[数据优先·原仓标记观察] 错配/冲突词 ({bkt_disp}) 已有 {eff_dir_ord} 直接单"
+                f"（{ck}点击，花费 ${sp:.2f}，直接ACOS {ac_d_txt}，CVR {cvr_pct:.1f}%），"
+                f"数据转化有效且未达高耗证伪线，按数据优先原则严禁直接{verb_cn}，标记持续观察。"
+            ),
+        )
+
+    # 2. Converting non-Level-0 mismatch with pure-indirect / SB cross-SKU halo
+    if od >= 1 and is_halo_blocked:
+        sample_reached = bool(ck >= c_fail_clicks or sp >= c_fail_spend)
+        high_halo_spend = max(15.0, round(1.8 * tcpa, 2))
+        halo_falsified = bool(
+            sample_reached
+            and (tot_acos > t_acos * ind_watch_mult or is_price_mismatch or sp >= high_halo_spend)
+        )
+        ac_t_txt = f"{tot_acos:.1f}%" if sl > 0.0 else "--"
+        ind_disp = ind if (di + ind) > 0 else od
+        if halo_falsified:
+            return _pack(
+                "NEGATE_FALSIFIED_HALO",
+                is_p0=True,
+                allow_negate=True,
+                strategy_tag="HARD_MISFIT",
+                reason=(
+                    f"[错配词纯间接耗散证伪] 冲突词 ({bkt_disp}) 已达证伪样本（{ck}点击/${sp:.2f} vs 门槛 {c_fail_clicks}点击/${c_fail_spend:.2f}）"
+                    f"且本品直接转化不足（归因 direct={di}/indirect={ind_disp}，总ACOS {ac_t_txt}），数据证实持续消耗本品预算，执行{verb_cn}止血防串流。"
+                ),
+            )
+        sample_note = (
+            f"样本极小（{ck}点击/${sp:.2f}，远未达证伪门槛 {c_fail_clicks}点击/${c_fail_spend:.2f}）"
+            if not sample_reached
+            else f"同价带变体互带总投产健康（总ACOS {ac_t_txt} ≤ {t_acos * ind_watch_mult:.1f}%，花费 ${sp:.2f} < ${high_halo_spend:.2f}）"
+        )
+        return _pack(
+            "WATCH_INDIRECT_CONVERTING",
+            should_watch=True,
+            watch_disposition="WATCH_INDIRECT_VARIANT_HALO",
+            strategy_tag="CONFLICT_INDIRECT_WATCH",
+            reason=(
+                f"[数据优先·间接/变体出单观察] 错配/冲突词 ({bkt_disp}) 仅 {ck} 点击即出 {od} 单"
+                f"（总ACOS {ac_t_txt}，花费 ${sp:.2f}，归因 direct={di}/indirect={ind_disp}），{sample_note}；"
+                f"按数据优先原则严禁直接{verb_cn}，同时不收割进本品精准仓，持续观察是否转本品直接单或迁移至实际成交变体。"
+            ),
+        )
+
+    # 3. Zero-order non-Level-0 mismatch: preserve existing 0-order probe / fail / hard-domain thresholds
+    if is_attr_probe_mode:
+        if already_falsified_exact or ck >= c_fail_clicks or sp >= c_fail_spend:
+            fail_why = (
+                "已在精准仓测试证伪暂停"
+                if already_falsified_exact
+                else f"已达观察证伪门槛（{ck}点击 ≥ {c_fail_clicks} 或花费 ${sp:.2f} ≥ ${c_fail_spend:.2f}，0直接单）"
+            )
+            return _pack(
+                "NEGATE_FALSIFIED_0ORD",
+                is_p0=True,
+                allow_negate=True,
+                strategy_tag="HARD_MISFIT",
+                reason=f"[物理冲突观察证伪] 属性冲突词 ({bkt_disp}) {fail_why}，数据证实市场不买单，执行{verb_cn}彻底止血。",
+            )
+        if ck >= c_probe_clicks and not is_active_keyword:
+            return _pack(
+                "PROBE_0ORD_TO_EXACT",
+                allow_probe_exact=True,
+                strategy_tag="PHYSICAL_CONFLICT_PROBE_CANDIDATE",
+                reason=(
+                    f"[物理冲突精准观察] 属性冲突词 ({bkt_disp}) 当前仅 {ck} 点击 / 花费 ${sp:.2f}（0单），"
+                    f"未达证伪门槛（{c_fail_clicks}点击或 ${c_fail_spend:.2f}）；先小额隔离入精准仓观察真实转化，达证伪门槛再转否定。"
+                ),
+            )
+        return _pack(
+            "HOLD_LOW_SAMPLE",
+            strategy_tag="NORMAL",
+            reason=f"属性冲突词 ({bkt_disp}) 当前仅 {ck} 点击 / ${sp:.2f}（0单），未达观察/证伪门槛，继续积累样本。",
+        )
+
+    # Strict hard domain / competitor_brand / strict_negate with 0 orders
+    if is_active_keyword or ck >= 8 or sp >= max(6.0, round(0.8 * tcpa, 2)):
+        return _pack(
+            "NEGATE_HARD_0ORD",
+            is_p0=True,
+            allow_negate=True,
+            strategy_tag="HARD_MISFIT",
+            reason=(
+                f"物理冲突/跨品类硬错配或竞品品牌词 ({bkt_disp})，已累积 {ck} 点击 0 订单（花费 ${sp:.2f}），"
+                f"无论在任何位置展示均无法形成正向转化，果断{verb_cn}彻底止血。"
+            ),
+        )
+    return _pack(
+        "HOLD_LOW_SAMPLE",
+        strategy_tag="NORMAL",
+        reason=f"错配词 ({bkt_disp}) 当前仅 {ck} 点击 / ${sp:.2f}（0单），暂未达否定门槛。",
+    )

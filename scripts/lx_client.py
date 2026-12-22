@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import threading
 import time
 import urllib.error
@@ -214,10 +215,36 @@ _searched_lock = threading.Lock()
 
 
 def _is_rate_limited(res: Any) -> bool:
+    """BUGFIX-29 (N14): Detect LingXing rate-limit payloads including `code=99104` / `"请求太频繁"` / `"频繁请求"` / HTTP 429."""
     raw_str = str(res)
     if "工具参数" in raw_str or "刷新工具列表" in raw_str:
         return False
-    return "频繁请求" in raw_str or '"code":429' in raw_str or "rate limit" in raw_str.lower()
+    if isinstance(res, dict):
+        top_code = str(res.get("code") or "").strip()
+        if top_code in ("429", "99104"):
+            return True
+        data_obj = res.get("data")
+        if isinstance(data_obj, dict) and str(data_obj.get("code") or "").strip() in ("429", "99104"):
+            return True
+    if any(tok in raw_str for tok in ("请求太频繁", "频繁请求", "请一分钟", '"code":429', '"code": 429', "'code': 429", '"code":99104', '"code": 99104', "'code': 99104", "code=99104")):
+        return True
+    if "rate limit" in raw_str.lower():
+        return True
+    return bool(re.search(r"""['"]?code['"]?\s*[:=]\s*['"]?(?:429|99104)\b""", raw_str))
+
+
+def _rate_limit_backoff_seconds(res: Any, attempt: int) -> float:
+    """Adaptive cooldown backoff: minute-bucket `99104`/`请求太频繁` uses longer progressive waits than generic throttles."""
+    raw_str = str(res)
+    is_minute_bucket = (
+        "99104" in raw_str
+        or "请求太频繁" in raw_str
+        or "请一分钟" in raw_str
+        or (isinstance(res, dict) and (str(res.get("code") or "") == "99104" or (isinstance(res.get("data"), dict) and str(res["data"].get("code") or "") == "99104")))
+    )
+    if is_minute_bucket:
+        return min(20.0, 4.0 * (attempt + 1))
+    return 2.0 * (attempt + 1)
 
 
 def _needs_schema_refresh(res: Any) -> bool:
@@ -247,7 +274,7 @@ def action(tool_id: str, params: dict | None = None) -> Any:
                 time.sleep(0.5)
             continue
         if _is_rate_limited(res):
-            time.sleep(2.0 * (attempt + 1))
+            time.sleep(_rate_limit_backoff_seconds(res, attempt))
             continue
         return res
     if _is_rate_limited(res):
